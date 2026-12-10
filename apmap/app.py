@@ -28,7 +28,7 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
                          exp_popup_region, has_exp_badge, has_pickup_text, pickup_region,
                          pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
-from bsm.mount import (MountMonitor, detect_mobile_mount_state, detect_mount_state, mount_crop,
+from bsm.mount import (MountMonitor, MountState, detect_flight_keycaps, detect_mobile_mount_state, detect_mount_state, mount_crop,
                        mount_from_text, mount_text_bands, mount_text_region)
 from bsm.poi import FILES, POIIndex
 from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
@@ -877,6 +877,10 @@ class SweepSampler:
                     return state
             if not self.ocr.unavailable:
                 return None
+        # 只能飞的坐骑：右侧「提升高度 Space / 降低高度 Ctrl」键帽在 .57h 左右，落在 mount_crop（.68h 起）之外，
+        # 底部技能栏形状也和能跑能飞的坐骑不同。先在整块文字区里找飞行键帽（安装版没有 winrt，只走这条路）。
+        if detect_flight_keycaps(view, size[1]):
+            return MountState(True)
         mx, my = mount_crop(*size)
         return detect_mount_state(view[max(0, my - y):, max(0, mx - x):], size)
 

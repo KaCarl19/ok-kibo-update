@@ -27,14 +27,19 @@ def world_text(names):
     return sum(any(word in name for name in names) for word in WORLD_WORDS) >= 3
 
 
+# 标题画面进入按钮：现版本是「开始旅程」。Claude
+ENTRY_WORDS = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "开始旅程", "重新连接", "重新连接游戏")
+
+
 def decision(boxes, world, allow_paid=False, close_monthly=False):
-    names = [box.name.replace(" ", "").strip() for box in boxes]
+    # 标题按钮前后有装饰点，OCR 会读成「·开始旅程」（2026-12-10 1.0.4 实测停在标题画面）。Claude
+    names = [box.name.replace(" ", "").strip().strip("·•∙.。・-—") for box in boxes]
     text = "\n".join(names)  # 分隔各框，避免「10」+「元素…」拼出假价格。
     if any(word in text for word in ("密码", "验证码", "输入账号", "输入帐号", "输入手机号")):
         return "需要手动登录", None
     close = ("×", "✕", "关闭")
     # 大世界 HUD 已可见且没有弹窗按钮 → 就绪。任务栏文字（如「元素微粒转化」）不能当氪金词（2026-12-08 误判）。
-    entry = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "重新连接", "重新连接游戏")
+    entry = ENTRY_WORDS
     if world and not any(name in entry + ("×", "✕", "关闭") for name in names):
         return "就绪", None
     import re
@@ -79,13 +84,23 @@ def decision(boxes, world, allow_paid=False, close_monthly=False):
             return "点击", SimpleNamespace(base=(1920, 1080), x=1846, y=27, width=36, height=36, name="关闭地图")
         return "未知", None
     else:
-        targets = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "重新连接", "重新连接游戏")
+        targets = ENTRY_WORDS
         if world and not any(name in targets for name in names):
             return "就绪", None
     for name, box in zip(names, boxes):
         if name in targets:
             return "点击", box
+    if not world and targets == ENTRY_WORDS and title_screen(text):
+        # 「开始旅程」是发光白字，背景是动画，OCR 常常读不到（2026-12-10 实测 4 帧里只读到 1 次）。
+        # 认出标题画面固定的版权行后点按钮的位置（1080p 下约 960,884）。Claude
+        from types import SimpleNamespace
+        return "点击", SimpleNamespace(base=(1920, 1080), x=930, y=870, width=60, height=28, name="开始旅程")
     return "未知", None
+
+
+def title_screen(text):
+    """标题画面：底部版权行和左上角版本号（不含氪金词，前面已排除）。"""
+    return sum(word in text for word in ("游戏著作权人", "ICP备", "AppVer", "适龄提示")) >= 2
 
 
 def _game_in(folder, depth=2):
@@ -269,6 +284,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
     next_shot = 0
     next_note = time.monotonic() + 10
     deadline = time.monotonic() + 180
+    next_front_note = 0
     while time.monotonic() < deadline:
         check()
         info = agent.call("window_info")
@@ -296,6 +312,12 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                 if notify is not None and time.monotonic() >= next_note:
                     notify("还没认出大世界画面：请关掉菜单/地图/对话，回到能看到小地图的大世界（最多等 3 分钟）")
                     next_note = time.monotonic() + 30
+                if box is not None and not info.get("foreground"):
+                    # 启动器拉起游戏后，子会话前台常常还是启动器：游戏不在前台就不点，先把游戏窗口放到前台。Claude
+                    agent.try_call("front")
+                    if notify is not None and time.monotonic() >= next_front_note:
+                        notify(f"游戏窗口不在前台，先切到前台再点「{getattr(box, 'name', '')}」")
+                        next_front_note = time.monotonic() + 30
                 if box is not None and info.get("foreground"):
                     h, w = frame.shape[:2]
                     # decision 里写死的兜底坐标按 1920×1080 给出（base），按实际分辨率换算。Claude
@@ -306,5 +328,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     if (0 < x < 1 and 0 < y < 1 and fresh.get("foreground")
                             and fresh.get("session") == session and fresh["hwnd"] == info["hwnd"]):
                         click(x, y)
+                        if notify is not None and getattr(box, "name", "") == "开始旅程":
+                            notify("在标题画面点「开始旅程」")
         sleep(1.5)
     raise LaunchPaused("等待游戏进入大世界超时")

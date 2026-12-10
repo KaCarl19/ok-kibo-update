@@ -41,8 +41,22 @@ def number_box_commits_while_typing():
     NumberBox._kibo_patched = True
 
 
+def no_desktop_shortcut_by_default():
+    """ok 默认每次启动都重建桌面快捷方式（GitHub #1：玩家不想要）。新装默认不建；
+    已存过设置的玩家按自己的设置（设置 → 快捷方式 里可以关）。开始菜单快捷方式照旧。"""
+    try:
+        from ok.util import GlobalConfig as G
+    except ImportError:
+        return
+    for table in ("_basic_options_default", "_shortcut_options_default"):
+        defaults = getattr(G, table, None)
+        if isinstance(defaults, dict) and G.CREATE_DESKTOP_SHORTCUT in defaults:
+            defaults[G.CREATE_DESKTOP_SHORTCUT] = False
+
+
 def apply():
     number_box_commits_while_typing()
+    no_desktop_shortcut_by_default()
     from functools import wraps
     try:  # 网页版/无界面入口也会导入 src.config：没有 Qt 任务页就不打这个补丁
         from PySide6.QtWidgets import QApplication, QAbstractSpinBox

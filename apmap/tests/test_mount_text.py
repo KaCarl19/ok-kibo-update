@@ -85,6 +85,18 @@ class ReadPcMountTests(unittest.TestCase):
         mx, my = mount_crop(1280, 720)
         self.assertEqual(crop.shape[:2], (720 - my, 1280 - mx))
 
+    def test_fly_only_keycaps_above_crop_count_as_mounted(self):
+        """只能飞的坐骑键帽在 mount_crop 上方：没有 OCR 时也要在整块文字区里认出飞行键帽。"""
+        sampler = self.sampler([])
+        sampler.ocr.unavailable = True
+        with patch.object(app, "detect_flight_keycaps", return_value=True) as caps, \
+                patch.object(app, "detect_mount_state", return_value=None) as geo:
+            self.assertEqual(sampler.read_pc_mount((1280, 720)), MountState(True))
+        _, _, rw, rh = mount_text_region(1280, 720)
+        self.assertEqual(caps.call_args[0][0].shape[:2], (rh, rw))
+        self.assertEqual(caps.call_args[0][1], 720)
+        geo.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

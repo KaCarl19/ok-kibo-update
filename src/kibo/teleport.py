@@ -38,18 +38,29 @@ def map_header(title, floor):
                 and re.search(r"[0-9]+层", normalized_title(floor)) is not None))
 
 
-def drag_origin(frame, dx, dy):
-    # 在可行拖动范围内优先选局部边缘最少的位置，避开文字及图标。
+def drag_origin(frame, dx, dy, avoid=()):
+    """在可行拖动范围内优先选局部边缘最少的位置，避开文字及图标。
+
+    avoid：之前按下去没拖动的起点（压在 BOSS/传送点图标上会弹详情，玩家反馈 2026-12-10：原地无限重复）。
+    有坏点时扩大候选范围，并跳过离坏点 0.06 屏以内的位置。"""
     h, w = frame.shape[:2]
     gray = cv2.cvtColor(frame[:, :, :3], cv2.COLOR_BGR2GRAY)
+    xs, ys = ((.4, .43, .46), (.48, .5, .52)) if not avoid else ((.34, .37, .4, .43, .46, .49, .52), (.4, .44, .48, .52, .56, .6))
     candidates = []
-    for cx in (.4, .43, .46):
-        for cy in (.48, .5, .52):
+    for cx in xs:
+        for cy in ys:
             x, y = cx-dx/2, cy-dy/2
+            # 起点和终点都要留在地图可拖动区域内（左上楼层面板和右侧面板之外）
+            if avoid and not (.1 <= x <= .64 and .12 <= y <= .9 and .1 <= x+dx <= .64 and .12 <= y+dy <= .9):
+                continue
+            if any(abs(x-ax) < .06 and abs(y-ay) < .06 for ax, ay in avoid):
+                continue
             ix, iy = round(x*w), round(y*h)
             r = max(2, round(.014*h))
             patch = gray[max(0,iy-r):iy+r, max(0,ix-r):ix+r]
             candidates.append((cv2.Laplacian(patch, cv2.CV_32F).var(), x, y))
+    if not candidates:  # 全被排除：退回默认做法
+        return drag_origin(frame, dx, dy)
     return min(candidates)[1:]
 
 

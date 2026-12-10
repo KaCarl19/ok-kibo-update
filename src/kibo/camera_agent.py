@@ -28,7 +28,7 @@ HOLD_TIMEOUT = 2.0      # 有键按着时，多久没命令就全部松开
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
 COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "release_all", "quit"}
-VERSION = 3  # 命令集变了就加一；客户端发现旧助手会让它退出再重启
+VERSION = 4  # 命令集或行为变了就加一（4：点击前先产生鼠标移动事件）；客户端发现旧助手会让它退出再重启
 GAME_CLASS = "UnityWndClass"
 GAME_TITLE = "AzurPromilia"
 
@@ -130,8 +130,10 @@ class SendInputBackend:
     def click(self, nx, ny):
         """点游戏窗口客户区内 (nx, ny)（0–1）。找不到游戏窗口就报错。"""
         u = self.user32
-        u.SetCursorPos(*self._game_point(nx, ny))
-        time.sleep(.03)
+        # 2026-12-10：只用 SetCursorPos 不产生原始输入，骑乘轮盘的高亮不跟着走，点头像选不中
+        # （子会话里「仅点击」换坐骑从没成功过，成功的都是本来就骑着的格）。和拖地图一样用会产生移动事件的绝对移动。
+        self._move_abs(*self._game_point(nx, ny))
+        time.sleep(.08)
         u.mouse_event(0x0002, 0, 0, 0, 0)  # 左键按下
         time.sleep(.05)
         u.mouse_event(0x0004, 0, 0, 0, 0)  # 左键松开

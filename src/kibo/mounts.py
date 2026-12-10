@@ -139,6 +139,13 @@ def live_slots(frame):
     return slots, icons
 
 
+def wheel_open(frame):
+    """骑乘轮盘是否开着：至少两个格位上有橙色飞行徽章。不依赖读轮盘时截的参考图（那张可能截在展开动画中途）。"""
+    if frame is None or not getattr(frame, "size", 0):
+        return False
+    return len(live_slots(frame)[1]) >= 2
+
+
 def ground_badge(frame, slot):
     """头像右上角的绿色陆地徽章（在橙色飞行徽章上方）。主人 2026-12-10：要用的坐骑是绿+橙两个都有的。
     按开发号轮盘截图量的：绿色条纹约 0.016h 宽，分成几段，合计 ≥ 约 60 像素（1080p）。"""
@@ -191,7 +198,7 @@ def profile_key(icon):
 
 
 def profile_order(icons, saved, ground=None):
-    """ground：带绿色陆地徽章的方向；给了就跳过只能飞（只有橙色）的格子，1.0 不支持只能飞的坐骑。"""
+    """ground：允许的方向（一般是带绿色陆地徽章的格；没有时调用方传只能飞的格）；不在里面的跳过。"""
     result = []
     for slot, icon in icons.items():
         if ground is not None and slot not in ground:

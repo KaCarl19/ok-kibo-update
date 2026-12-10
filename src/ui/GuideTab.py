@@ -53,6 +53,9 @@ def checks(task, manager):
         rows.append((False, "没找到游戏窗口：先打开游戏进入大世界（子会话模式下由软件打开）"))
     elif size in SIZES:
         rows.append((True, f"游戏画面 {size[0]}×{size[1]}，支持"))
+    elif size[1] >= 700 and abs(size[0] / size[1] / (16 / 9) - 1) <= .04:
+        # 窗口化带标题栏时会少几十像素高（GitHub 反馈 1920×1051），可以用
+        rows.append((True, f"游戏画面 {size[0]}×{size[1]}，接近 16:9，可以使用（无边框或全屏更稳）"))
     else:
         rows.append((False, f"游戏画面 {size[0]}×{size[1]}：请改成 1920×1080 或 2560×1440"))
     child = bool(manager and getattr(manager, "uses_child_session", lambda: False)())
