@@ -88,6 +88,85 @@ def game_path(manager):
     raise LaunchPaused("未找到设备记录的游戏程序路径")
 
 
+# 游戏要求从官方启动器启动（直接运行 exe 会提示「请使用启动器启动游戏」，主人 2026-12-10：不能绕过启动器）。
+LAUNCHER_NAME = "launcher.exe"
+LAUNCHER_WINDOW = {"exe": [LAUNCHER_NAME], "hwnd_class": "Chrome_WidgetWin_1", "title": None}
+GAME_WINDOW = {"exe": ["AzurPromilia.exe", "AzurPromiliaJP.exe"], "hwnd_class": "UnityWndClass", "title": None}
+START_WORDS = ("启动游戏", "开始游戏")
+UPDATE_WORDS = ("更新", "下载", "修复", "安装", "暂停")
+
+
+def launcher_path(game):
+    """游戏目录旁边的官方启动器，如 H:\\AzurPromilia\\1.0.2.2\\launcher.exe（多个版本取最新）。"""
+    game = Path(game)
+    roots = [game.parent.parent, game.parent]
+    found = [p for root in roots for p in [root / LAUNCHER_NAME, *root.glob(f"*/{LAUNCHER_NAME}")] if p.is_file()]
+    if not found:
+        return None
+    return max(found, key=lambda p: p.stat().st_mtime)
+
+
+def launcher_decision(names):
+    """启动器画面：只在认到「启动游戏」按钮时点击；需要更新/下载时不点，交给玩家。"""
+    text = "".join(names)
+    if any(name in START_WORDS for name in names):
+        return "启动"
+    if "运行中" in text or "游戏中" in text:
+        return "运行中"
+    if any(word in text for word in UPDATE_WORDS):
+        return "更新"
+    return "等待"
+
+
+def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.sleep, timeout=150):
+    """打开官方启动器，认到「启动游戏」后交给 press(x, y) 点击（键鼠由跑图任务发送），等到游戏窗口出现。
+    press 为 None（未勾选键鼠风险确认）时不点，提示玩家自己点。"""
+    path = launcher_path(game)
+    if path is None:
+        raise LaunchPaused("未找到游戏启动器 launcher.exe，请先用启动器打开游戏")
+    deadline = time.monotonic() + timeout
+    opened = clicked = False
+    update_since = None
+    try:
+        while time.monotonic() < deadline:
+            check()
+            agent.call("configure", window=GAME_WINDOW)
+            if agent.call("window_info").get("exists"):
+                return True
+            agent.call("configure", window=LAUNCHER_WINDOW)
+            info = agent.call("window_info")
+            if not info.get("exists"):
+                if not opened:
+                    agent.call("launch", path=str(path), cwd=str(path.parent))
+                    opened = True
+            else:
+                frame = agent.frame()
+                names = [b.name.replace(" ", "").strip() for b in (read_text(frame) if frame is not None else ())]
+                state = launcher_decision(names)
+                if state == "更新":
+                    update_since = update_since or time.monotonic()
+                    if time.monotonic() - update_since > 20:
+                        if frame is not None:
+                            save_shot(frame)
+                        raise LaunchPaused("启动器需要更新或下载游戏，请手动在启动器里完成后再开跑")
+                else:
+                    update_since = None
+                if state == "启动" and not clicked:
+                    if press is None:
+                        raise LaunchPaused("已打开游戏启动器，请点「启动游戏」")
+                    boxes = [b for b in read_text(frame) if b.name.replace(" ", "").strip() in START_WORDS]
+                    if boxes:
+                        box = boxes[0]
+                        check()
+                        press(int(box.x + box.width / 2), int(box.y + box.height / 2))
+                        clicked = True
+                        sleep(5)
+            sleep(2)
+        raise LaunchPaused("启动器没有启动游戏，请手动点「启动游戏」")
+    finally:
+        agent.try_call("configure", window=GAME_WINDOW)
+
+
 def save_shot(frame):
     import cv2
     folder = Path("user_data/launch_shots")
@@ -97,7 +176,7 @@ def save_shot(frame):
         (folder / f"{time.time_ns()}.jpg").write_bytes(image.tobytes())
 
 
-def prepare(manager, session, check, inspect, click, *, sleep=time.sleep):
+def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None, sleep=time.sleep):
     agent = manager.child_session_client()
     launched = False
     next_shot = 0
@@ -109,9 +188,11 @@ def prepare(manager, session, check, inspect, click, *, sleep=time.sleep):
             raise LaunchPaused("子会话已切换")
         if not info["exists"]:
             if not launched:
-                path = game_path(manager)
-                agent.call("launch", path=str(path), cwd=str(path.parent))
+                if read_text is None:
+                    raise LaunchPaused("请先用启动器打开游戏")
+                start_via_launcher(agent, game_path(manager), read_text, check, press_launcher, sleep=sleep)
                 launched = True
+                continue
         else:
             frame = agent.frame()
             if frame is not None:

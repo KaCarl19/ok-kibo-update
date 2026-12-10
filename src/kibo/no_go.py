@@ -13,6 +13,8 @@ DEFAULT = {"fls": [{"name": "弗利斯城邦城区", "polygon": [
     [3076,4120],[2796,4100],[2556,4060],[2536,3800],[2716,3640],[2716,3440],[2816,3180],
     [2936,3040]], "margin_m": 40}]}
 CONFIG = Path(__file__).resolve().parents[2] / "user_data/no_go.json"
+# 随安装包发布的实测禁飞区（建筑、陡崖）；玩家本地没有 user_data/no_go.json 时用它（Claude 2026-12-10）
+BUNDLED = Path(__file__).resolve().parents[2] / "assets/no_go.json"
 
 
 @lru_cache(maxsize=2)
@@ -25,7 +27,13 @@ def definitions(region):
         stamp = CONFIG.stat().st_mtime_ns
     except FileNotFoundError:
         stamp = None
-    config = _overrides(CONFIG, stamp)
+    path = CONFIG
+    if stamp is None:
+        try:
+            stamp, path = BUNDLED.stat().st_mtime_ns, BUNDLED
+        except FileNotFoundError:
+            pass
+    config = _overrides(path, stamp)
     areas = config.get(region, DEFAULT.get(region, []))
     return [*areas, *outer_buildings(region)]
 

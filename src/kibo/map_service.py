@@ -39,6 +39,37 @@ def child_capture():
     return ExternalFrameCapture(client.frame, client.close)
 
 
+def ok_capture():
+    """ok 已连上的游戏窗口截图（WGC/BitBlt）；没有就返回 None。"""
+    try:
+        from ok import og
+        method = getattr(og.device_manager, "capture_method", None) if og.device_manager else None
+        return method if method is not None and method.connected() else None
+    except Exception:
+        return None
+
+
+def desktop_capture(app, source=ok_capture):
+    """桌面模式定位截图。
+
+    玩家反馈（2026-12-10，2560×1440）：ok 截图里小地图正常、离线能定位，但定位线程一直认不出——
+    旧做法用 mss 截桌面，独占全屏、窗口遮挡或缩放时会截到黑屏或错位。ok 的窗口截图连上时直接用同一帧，
+    只读画面；连不上时退回原来的桌面截图。Claude"""
+    if source() is None:
+        return app.Capture()
+    from bsm.capture import ExternalFrameCapture
+
+    def read():
+        method = source()
+        if method is None:
+            return None
+        try:
+            return method.get_frame(busy_wait=.25)
+        except Exception:
+            return None
+    return ExternalFrameCapture(read, lambda: None)
+
+
 def load_apmap():
     """把 apmap/ 加入 sys.path 并以 apmap_app 名义加载 app.py（避免与其他 app 模块重名）。"""
     if "apmap_app" in sys.modules:
@@ -160,7 +191,7 @@ class MapService:
             self.mounted = None
             self._child_session = uses_child_session()
             self._hz = hz
-            capture_factory = child_capture if self._child_session else app.Capture
+            capture_factory = child_capture if self._child_session else (lambda: desktop_capture(app))
 
             def fresh_capture():
                 capture = capture_factory()

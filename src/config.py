@@ -15,7 +15,17 @@ from src.ui import ok_patches
 
 ok_patches.apply()
 
-version = "v1.0.2"
+def launcher_for(path):
+    """游戏 exe → 官方启动器；找不到启动器就不自动启动（返回 None，ok 会提示手动打开游戏）。"""
+    from pathlib import Path
+    from src.kibo.game_launcher import GAME_NAMES, launcher_path
+    if not path or Path(path).name.lower() not in GAME_NAMES:
+        return path
+    found = launcher_path(path)
+    return str(found) if found else None
+
+
+version = "v1.0.3"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -93,7 +103,9 @@ config = {
         'capture_method': ['WGC', 'BitBlt_RenderFull', 'BitBlt'],  # Windows版本支持的话, 优先使用WGC, 否则使用BitBlt_Full. 支持的capture有 BitBlt, WGC, BitBlt_RenderFull, DXGI
         'check_hdr': False, #当用户开启AutoHDR时候提示用户, 但不禁止使用
         'force_no_hdr': False, #True=当用户开启AutoHDR时候禁止使用
-        'require_bg': False # 跑图需要前台输入
+        'require_bg': False, # 跑图需要前台输入
+        # 游戏必须从官方启动器启动（直接运行 exe 会被拒绝）：ok 自动开游戏时改为打开同目录的启动器。Claude 2026-12-10
+        'calculate_pc_exe_path': launcher_for,
     },
     # 子会话：游戏在本机嵌套远程桌面会话里跑，截图和键鼠都在子会话内完成，不占用主人的鼠标键盘。
     # 截图方式选 ChildSession 才生效；登录密码由玩家自己在「子会话」页输入（存 Windows 凭据管理器）。

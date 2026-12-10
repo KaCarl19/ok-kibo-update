@@ -53,6 +53,7 @@ def apply():
     from ok.ui.qt.MainWindow import MainWindow, ui_config
     install_theme_defaults(MainWindow, ui_config)
     install_child_game_start()
+    install_launcher_start()
     original = tasks_page.start_task
     if getattr(original, "_kibo_patched", False):
         return
@@ -114,3 +115,37 @@ def install_child_game_start():
 
     apply_status._kibo_patched = True
     ChildSessionTab._apply_status = apply_status
+
+
+def install_launcher_start():
+    """子会话自动开游戏：先走官方启动器（认到「启动游戏」才点），游戏窗口出现后再交给 ok 原流程。
+    ok 原流程只会打开启动器（calculate_pc_exe_path），不会点按钮。Claude 2026-12-10"""
+    from ok import og
+    from ok.core.start_controller import StartController
+    from src.kibo.game_launcher import LaunchPaused, RISK
+
+    original = StartController._start_child_session
+    if getattr(original, "_kibo_patched", False):
+        return
+
+    def start(controller, device, initial_refresh_done=False):
+        manager = og.device_manager
+        client = manager.child_session_client()
+        executor = getattr(manager, "executor", None)
+        task = executor.get_task_by_class_name("KiboRouteTask") if executor else None
+        try:
+            ready = client.try_call("ping") is not None
+            missing = ready and not (client.try_call("window_info") or {}).get("exists")
+        except Exception:
+            missing = False
+        if missing and task is not None and task.config.get(RISK):
+            try:
+                task._prepare_game(manager, lambda: True)
+            except LaunchPaused:
+                pass  # 原因已记在跑图日志，下面原流程会提示
+            except Exception as error:
+                task.log_info(f"启动器启动游戏失败：{error}")
+        return original(controller, device, initial_refresh_done)
+
+    start._kibo_patched = True
+    StartController._start_child_session = start

@@ -172,12 +172,21 @@ PROBE_AVOID_FILE = Path(__file__).resolve().parents[2] / "user_data" / "probe_av
 PROBE_AVOID_M = 25.
 
 
-def _probe_avoid_spots():
+PROBE_AVOID_BUNDLED = Path(__file__).resolve().parents[2] / "assets" / "probe_avoid.json"
+
+
+def _read_spots(path):
     import json
     try:
-        return json.loads(PROBE_AVOID_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []
+
+
+def _probe_avoid_spots():
+    """本机记录的下探危险点；没有本机记录时用随包发布的实测点。"""
+    spots = _read_spots(PROBE_AVOID_FILE)
+    return spots if PROBE_AVOID_FILE.exists() else _read_spots(PROBE_AVOID_BUNDLED)
 
 
 def probe_avoided(region, x, y, m_per_px):
@@ -226,7 +235,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "切人键": "1,2,3",
             "切人间隔(秒)": 4.0,
             "路线文件": "",
-            "路线来源": "路线文件",
+            "路线来源": FULL_MAP,  # 新装直接能跑：随包带整图路线（2026-12-10 玩家反馈）
             "规划最长(分钟)": 5,
             "规划包含首领": False,
             "跑图录像(供分析)": True,
@@ -467,11 +476,15 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                         or not self.config.get(launch.RISK)):
                     raise launch.LaunchPaused("子会话准备已停止")
 
-            def inspect(frame):
+            def read_text(frame):
                 h, w = frame.shape[:2]
                 # 使用 ok 的 OCR 后端，待机时不等待任务执行器解除暂停。
                 boxes, _ = self.ocr_fun("default")(relative_box(w, h, 0, 0, 1, 1), frame,
                                                     None, 1, self.ocr_default_threshold, "default")
+                return boxes or ()
+
+            def inspect(frame):
+                boxes = read_text(frame)
                 world = self._world_hud(frame) and detect_minimap(frame) is not None
                 return launch.decision(boxes, world, self.config.get(launch.PAID),
                                        self.config.get(launch.MONTHLY) is True)
@@ -487,7 +500,17 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 check()
                 if client.ensure().get("session") != session:
                     raise launch.LaunchPaused("输入助手的会话不匹配")
-                launch.prepare(manager, session, check, inspect, click)
+                agent = manager.child_session_client()
+
+                def press_launcher(x, y):
+                    # 只点启动器里已认出的「启动游戏」按钮（客户区像素），先把启动器放到前台。
+                    agent.try_call("front")
+                    self.sleep(.5)
+                    check()
+                    agent.call("click", x=x, y=y)
+
+                launch.prepare(manager, session, check, inspect, click, read_text=read_text,
+                               press_launcher=press_launcher)
             except launch.LaunchPaused as error:
                 self.info_set("游戏准备", str(error))
                 self.log_info(f"游戏准备暂停：{error}")
@@ -1198,7 +1221,10 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         self._hold_forward(False)
         for method in mounts.methods(self.config.get(mounts.METHOD, mounts.AUTO)):
             selected = False
-            if self._wheel_walk(state):
+            walking = self._wheel_walk(state)
+            if not walking:
+                self.log_info(f"坐骑格「{slot.direction}」（{method}）：未确认步行状态")
+            if walking:
                 self.log_info(f"选择坐骑格「{slot.direction}」（{method}）")
                 selected = self._wheel_action(wheel, slot, method)
             elif method == mounts.CLICK:
@@ -1243,17 +1269,27 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             raise RuntimeError("未确认步行状态，请收起坐骑并关闭其他界面")
         self._require_front()
         self._tap_interrupted = None
-        timer = Timer(2., self._force_release, args=("t",))
+        timer = Timer(2.6, self._force_release, args=("t",))
+        frame, label = None, None
         try:
             self.send_key_down("t")
             timer.start()
-            self.sleep(1.)
-            frame = self.next_frame()
-            if self._tap_interrupted is not None or not timer.is_alive():
-                raise RuntimeError("读取轮盘被打断，请重新开跑")
-            self._require_front()
-            if frame is not None:
+            self.sleep(.8)
+            # 轮盘展开有动画，中心闪光会盖住「编辑轮盘」（2026-12-10 新号实测）：按住期间最多读三次。Claude
+            for attempt in range(3):
+                if attempt:
+                    self.sleep(.4)
+                frame = self.next_frame()
+                if self._tap_interrupted is not None or not timer.is_alive():
+                    raise RuntimeError("读取轮盘被打断，请重新开跑")
+                self._require_front()
+                if frame is None or not frame.size:
+                    continue
                 frame = frame.copy()
+                boxes = self.ocr(0., 0., 1., 1., frame=frame) or ()
+                label = next((b for b in boxes if "编辑轮盘" in "".join(b.name.split())), None)
+                if label is not None:
+                    break
         finally:
             timer.cancel()
             if timer.ident is not None:
@@ -1262,8 +1298,6 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self._pressed.discard("t")
         if frame is None or not frame.size:
             raise RuntimeError("未取得轮盘画面")
-        boxes = self.ocr(0., 0., 1., 1., frame=frame) or ()
-        label = next((b for b in boxes if "编辑轮盘" in "".join(b.name.split())), None)
         if label is None:
             raise RuntimeError("未确认骑乘轮盘，请检查界面和分辨率")
         slots, icons = mounts.live_slots(frame)
@@ -1315,10 +1349,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 paused = vars(self).get("_refresh_paused")
             try:
                 hint = self._switch_mount(state, wheel, slot, cfg, trial=True)
-            except mounts.Unconfirmed:
+            except mounts.Unconfirmed as error:
+                self.log_info(f"{error}，跳过")
                 continue
             ability = mounts.CAPABILITIES.get(hint)
             if not ability:
+                self.log_info(f"坐骑格「{direction}」试骑后提示 {hint or '未识别'}，跳过")
                 continue
             if key is not None:
                 if ability != row["能力"]:
@@ -1332,11 +1368,19 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self.executor.check_enabled()
                 self._require_front()
                 sample = state()
-                if (vars(self).get("_tap_interrupted") is not None or not self._mount_trial_site(sample)
-                        or vars(self).get("_refresh_paused") != paused
-                        or sample.region != origin.region
-                        or dist((origin.x,origin.y),(sample.x,sample.y))*sample.m_per_px > 5):
-                    raise RuntimeError("试骑被打断或已离开开阔标定点，已丢弃本次参数")
+                reason = None
+                if vars(self).get("_tap_interrupted") is not None:
+                    reason = "按键被打断"
+                elif vars(self).get("_refresh_paused") != paused:
+                    reason = "定位刷新状态变化"
+                elif not sample.located or sample.region != origin.region:
+                    reason = "定位丢失"
+                elif dist((origin.x,origin.y),(sample.x,sample.y))*sample.m_per_px > 5:
+                    reason = f"偏离起点 {dist((origin.x,origin.y),(sample.x,sample.y))*sample.m_per_px:.0f} 米"
+                elif not self._mount_trial_site(sample):
+                    reason = "当前位置不适合标定"
+                if reason:
+                    raise RuntimeError(f"试骑被打断或已离开开阔标定点（{reason}），已丢弃本次参数")
                 return sample
 
             checked_state()
@@ -1374,7 +1418,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             root.mkdir(parents=True, exist_ok=True)
             try:
                 return self._auto_mount(state, root)
-            except BaseException:
+            except BaseException as error:
                 self._mount_params = None
                 self._fly_only = False
                 if self._child is not None:
@@ -1384,7 +1428,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                         self._force_release(key)
                 self._pressed.clear()
                 self._holding = False
-                raise
+                if not isinstance(error, (RuntimeError, ValueError, mounts.Unconfirmed)):
+                    raise
+                # 首次安装的玩家多半卡在这里（2026-12-10 新号、玩家日志）：自动选坐骑失败不停跑，
+                # 改用当前坐骑（长按空格召唤），召唤后按提示认出能不能落地。Claude
+                self.log_info(f"自动选坐骑没成功（{error}），本轮直接用当前坐骑")
+                return False
         wheel = mounts.load_wheel(root)
         slots, _ = wheel
         batch = self.config.get(mounts.BATCH)
@@ -1524,9 +1573,23 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self._tap("space", base)
             self.sleep(.3)
             if self._cannot_mount_here():
-                return MOUNT_DENIED
+                return self._mount_failed(MOUNT_DENIED)
             self.sleep(.6)
+            if self._mounted() is not True:
+                # 小地图认不出这只坐骑、但右下提示已是飞行中：只能飞的坐骑暂不支持（主人 2026-12-10），
+                # 不能当成窄缝反复「下马→召唤」（新号实测无限循环）。Claude
+                if self._wheel_hud() == "空中":
+                    raise RuntimeError("当前坐骑暂不支持（只能飞、无法落地的坐骑会在后续版本适配）："
+                                       "请在骑乘轮盘里换成能跑能飞的坐骑后再开跑")
+                return self._mount_failed(MOUNT_FAILED)
+            self._mount_fail_streak = 0
             if self._mounted() is True:
+                # 刚从地面召唤出来就是「空中」提示 = 只能飞的坐骑（贴地也不出现「起飞」）。
+                # 不切换坐骑或自动选择失败时只能靠这里认出来（2026-12-10 新号实测）。Claude
+                hint = self._wheel_hud()
+                if hint in ("空中", "地面") and (hint == "空中") != (getattr(self, "_fly_only", False) is True):
+                    self._fly_only = hint == "空中"
+                    self.log_info("当前坐骑只能飞，不会落地" if self._fly_only else "当前坐骑能跑能飞")
                 if getattr(self, "_flight", None):
                     self._flight.awaiting_takeoff = False
                     self._flight.height = 0.
@@ -1553,6 +1616,17 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self._flight.height = 0.
             self._flight.level = self._flight.last_anchor = self._flight.anchor_time = None
         return True
+
+    MOUNT_FAIL_LIMIT = 5
+
+    def _mount_failed(self, result):
+        """连续召唤失败太多次就停跑并说明原因，避免「步行退出→召唤」无限循环。"""
+        self._mount_fail_streak = getattr(self, "_mount_fail_streak", 0) + 1
+        if self._mount_fail_streak >= self.MOUNT_FAIL_LIMIT:
+            self._mount_fail_streak = 0
+            raise RuntimeError(f"连续 {self.MOUNT_FAIL_LIMIT} 次召唤坐骑都没成功：请确认「骑乘方式」与游戏设置一致，"
+                               "轮盘里装的是能跑能飞的坐骑，再开跑")
+        return result
 
     def _kibo_summoned(self):
         """步行时右下按键提示里有「唤回奇波」= 有奇波跟在身边（主人 2026-12-09）。"""
@@ -2473,7 +2547,10 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             text = "".join(b.name for b in self.ocr(0.3, 0.08, 0.7, 0.17) or ())
         except Exception:
             return False
-        return "无法" in text and "坐骑" in text
+        denied = "无法" in text and "坐骑" in text
+        if denied:
+            self.log_info(f"游戏提示：{text}")
+        return denied
 
     def _full_regions(self, current_region):
         """整图模式要跑的区域。两图都跑时先跑人所在的图。"""
@@ -3578,11 +3655,20 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 pass
         return super().log_info(message, *args, **kwargs)
 
+    def _default_route_source(self):
+        """旧版默认「路线文件」且没选文件，开跑即报「无法读取路线文件」（玩家日志 2026-12-10）：改为整图全覆盖。Claude"""
+        if self.config.get("路线来源") == "路线文件" and not str(self.config.get("路线文件") or "").strip():
+            self.config["路线来源"] = FULL_MAP
+            self.log_info(f"没有选择路线文件，改为「{FULL_MAP}」：{self.config.get('整图地图')}", notify=True)
+            return True
+        return False
+
     def run(self):
         if self.config.get("我已了解键鼠模拟的封号风险") is not True:
             self.log_info("自动跑图会模拟键鼠：请先在任务设置里勾选「我已了解键鼠模拟的封号风险」", notify=True)
             return
         self._mount_params = None
+        self._default_route_source()
         from src.kibo.map_service import MapService, uses_child_session
         if uses_child_session():
             try:
