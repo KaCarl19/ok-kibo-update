@@ -1,0 +1,44 @@
+{
+  "theme_name": "ok-kibo Azur Promilia Dark Celestial",
+  "colors": {
+    "bg_base": "#0A0F22",
+    "bg_elevated": "#101B38",
+    "bg_surface_glass": "rgba(14, 24, 48, 0.78)",
+    "bg_surface_hover": "rgba(24, 42, 78, 0.88)",
+    "primary_azure": "#38BDF8",
+    "primary_cyan_glow": "#00E5FF",
+    "primary_deep_blue": "#1E40AF",
+    "accent_gold": "#D4B475",
+    "accent_gold_bright": "#F3D792",
+    "border_gold_subtle": "rgba(212, 180, 117, 0.28)",
+    "border_gold_active": "rgba(212, 180, 117, 0.75)",
+    "text_primary": "#F0F6FF",
+    "text_secondary": "#94A8C7",
+    "text_muted": "#64748B",
+    "status": {
+      "idle": "#38BDF8",
+      "running": "#00E5FF",
+      "gathering": "#60A5FA",
+      "combat": "#FB7185",
+      "scanning": "#A78BFA",
+      "afk_sleep": "#94A3B8",
+      "success": "#34D399",
+      "warning": "#FBBF24",
+      "error": "#F87171"
+    }
+  },
+  "typography": {
+    "font_sans": "Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif",
+    "font_mono": "'JetBrains Mono', Consolas, 'Courier New', monospace"
+  },
+  "radii": {
+    "card": "12px",
+    "button": "8px",
+    "pill": "9999px"
+  },
+  "shadows": {
+    "card": "0 8px 32px rgba(0, 0, 0, 0.45)",
+    "azure_glow": "0 0 14px rgba(56, 189, 248, 0.45)",
+    "gold_glow": "0 0 10px rgba(212, 180, 117, 0.35)"
+  }
+}

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>跑图识别</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,"Microsoft YaHei",sans-serif;color:#e5edf4;background:#111923}
+*{box-sizing:border-box}body{max-width:1560px;margin:auto;padding:1rem}nav{display:flex;align-items:center;
+gap:1.2rem;border-bottom:1px solid #415162;margin-bottom:1rem}nav a,nav strong{color:inherit;padding:.7rem .2rem}
+nav strong{color:#8ee6d4;border-bottom:3px solid}main{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(275px,1fr);
+gap:.9rem;align-items:start}article{background:#1d2936;border-radius:.7rem;padding:1rem;min-width:0}
+#scene{grid-column:1}#local{grid-column:2;grid-row:1 / span 2}h2{margin:0 0 .65rem;font-size:1.05rem}
+img{display:block;width:100%;height:auto;border-radius:.35rem}p,dt,small{color:#b6c8d8}dl{display:grid;
+grid-template-columns:max-content 1fr;gap:.32rem 1rem}dd{margin:0}li{overflow-wrap:anywhere;margin:.25rem 0}
+ol{padding-left:1.5rem}small{display:block;line-height:1.6;margin-top:.4rem}[hidden]{display:none!important}
+@media(max-width:760px){main{grid-template-columns:1fr}#scene,#local{grid-column:auto;grid-row:auto}body{padding:.65rem}}
+</style></head><body>
+<nav aria-label="实时页面"><a href="/">实时地图</a><strong aria-current="page">识别</strong></nav>
+<p id="status" role="status">正在连接</p><main hidden>
+<article id="scene"><h2>标注画面</h2><img id="frame" hidden alt="带识别区域和结果的游戏画面"><small id="frameNote"></small></article>
+<article id="local"><h2>玩家周边 · 600 米</h2><img id="map" hidden alt="目标、航线与玩家朝向">
+<small id="mapNote"></small><small>白箭头 玩家 · 蓝线 航段 · 蓝圈 下一航点<br>绿点 已扫 · 黄点 按估计 · 灰点 未扫<br>
+浅绿圈 扫描范围 · 虚线 上界未知（0 米）<br>红圈 受阻禁区 · 青色菱形 绕行点 · 紫叉 禁止下探</small></article>
+<article><h2>跑图判断</h2><dl id="numbers"></dl>
+<small>共计取航线两侧 96 米内的目标。按估计计数包含已确认目标。</small>
+<h2>最近关键日志</h2><ol id="logs"></ol></article>
+</main><script>
+"use strict";
+if(location.search) history.replaceState(null,"",location.pathname);
+const el=id=>document.getElementById(id), panel=document.querySelector("main"), urls={};
+let busy=false,nextMap=0;
+const value=(n,unit="")=>Number.isFinite(n)?Number(n.toFixed(2))+unit:"未知";
+function removeImage(id){
+  const img=el(id); img.hidden=true;img.removeAttribute("src");
+  if(urls[id]){URL.revokeObjectURL(urls[id]);delete urls[id];}
+}
+async function picture(id){
+  const res=await fetch("/api/debug/"+id+".jpg",{cache:"no-store"});
+  if(res.status===204){removeImage(id);return;}
+  if(!res.ok)throw Error();
+  const url=URL.createObjectURL(await res.blob()), previous=urls[id];
+  urls[id]=el(id).src=url;el(id).hidden=false;if(previous)URL.revokeObjectURL(previous);
+}
+async function poll(){
+  if(busy||document.hidden)return;
+  busy=true;
+  try{
+    const res=await fetch("/api/debug/state",{cache:"no-store"});
+    if(!res.ok)throw Error();
+    const s=await res.json();
+    panel.hidden=!s.running;
+    el("status").textContent=s.running?(s.replay?"本地录像回放 · 航线和覆盖统计使用录像中记录的当前航边":""):"当前没有在跑图";
+    if(!s.running){removeImage("map");removeImage("frame");nextMap=0;return;}
+    const zone=s.zone>0?"平原 "+s.zone:s.zone<0?"高山":"未知";
+    const rows=[["当前动作",s.action],["段 / 点",s.progress||"等待航段"],["估算高度",value(s.height," 米")],
+      ["高度上界",value(s.bound," 米")],["上界有效",s.bound==null?"未知":"是"],["估算高度可信",s.trusted==null?"未知":s.trusted?"是":"否"],
+      ["地势分区",zone],["水平扫描半径",value(s.radius," 米")],["前进效率 η（eta_vmg）",value(s.eta)],
+      ["基准速度（v_nom）",value(s.nominal," 米/秒")],["本段已扫 / 按估计 / 共计",s.coverage?.join(" / ")||"等待目标"],
+      ["本次过段已确认",value(s.pass_confirmed)]];
+    el("numbers").replaceChildren(...rows.flatMap(([k,v])=>[node("dt",k),node("dd",v)]));
+    el("logs").replaceChildren(...s.logs.map(msg=>node("li",msg)));
+    const images=[picture("frame")];
+    if(performance.now()>=nextMap){nextMap=performance.now()+1000;images.push(picture("map"));}
+    await Promise.all(images);
+    const age=Date.parse(res.headers.get("Date"))/1000-s.frame_time;
+    el("frameNote").textContent=el("frame").hidden?"等待跑图画面":age>5?"画面已 "+Math.floor(age)+" 秒未更新":"";
+    el("mapNote").textContent=el("map").hidden?"等待玩家定位":"";
+  }catch{el("status").textContent="连接中断，正在重试";}finally{busy=false;}
+}
+function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n;}
+document.addEventListener("visibilitychange",poll);poll();setInterval(poll,500);
+</script></body></html>

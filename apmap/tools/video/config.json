@@ -1,0 +1,10 @@
+{
+  "game": null,
+  "demo_dir": null,
+  "calibration": null,
+  "bgm": null,
+  "segments": [
+    {"src": "game", "start": 10, "end": 19, "caption": "locate"},
+    {"src": "game", "start": 40, "end": 49, "caption": "follow"}
+  ]
+}

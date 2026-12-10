@@ -1,0 +1,18 @@
+__pycache__/
+**/__pycache__/
+.venv
+__pycache__
+*.pyc
+src/kibo/height_model.py
+tools/height_dataset.py
+tools/height_train.py
+tests/test_height_model.py
+
+# apmap 个人数据与缓存绝不同步
+apmap/data/
+apmap/config.json
+apmap/logs/
+apmap/samples/
+apmap/ai/
+apmap/maps/cache/
+apmap/promo/

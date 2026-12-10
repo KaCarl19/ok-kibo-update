@@ -1,0 +1,151 @@
+"""本地 AI 通道的文件协议和付费保护。此模块不发送输入。"""
+import json
+import math
+import re
+import secrets
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DEFAULT_DIR = Path(__file__).resolve().parents[2] / "user_data" / "ai_control"
+FIELDS = {
+    "shot": ("region?", "w?"), "ocr": ("region?",), "state": (),
+    "click": ("x", "y", "key?"), "move": ("x", "y"),
+    "drag": ("x1", "y1", "x2", "y2", "duration?"),
+    "scroll": ("x", "y", "count"), "mouse": ("dx", "dy?"),
+    "key": ("key", "duration?"), "down": ("key",), "up": ("key",),
+    "wait": ("seconds",), "release_all": (), "stop": (),
+}
+INPUT = {"click", "move", "drag", "scroll", "key", "down", "mouse"}
+BUTTONS = {"left", "right", "middle"}
+PAID_KEYS = set()  # 已知直接打开商城或抽卡的快捷键登记在这里。
+WORDS = "商城 充值 购买 支付 礼包 月卡 通行证 抽卡 祈愿 招募 唤星 星石 钻石 代币兑换 首充 累充 儲值 購買 禮包 祈願 鑽石".split()
+PRICE = re.compile(r"(?:[¥￥元]\d+(?:\.\d+)?|\d+(?:\.\d+)?元)")
+
+
+def now():
+    return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+
+
+def write_json(path, value):
+    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf8")
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(value, f, ensure_ascii=False, allow_nan=False)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def lock(path):
+    """进程退出时操作系统自动释放字节锁。"""
+    import msvcrt
+    with path.open("a+b") as f:
+        f.seek(0)
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise BlockingIOError("通道正忙") from None
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def number(value, low, high):
+    if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+        raise ValueError("数值超出范围")
+    return value
+
+
+def validate(cmd, token):
+    supplied = cmd.get("token")
+    if not isinstance(supplied, str) or not secrets.compare_digest(supplied.encode(), token.encode()):
+        raise ValueError("会话令牌不匹配")
+    if type(cmd.get("id")) is not int or not 0 < cmd["id"] < 2**128:
+        raise ValueError("命令编号无效")
+    op = cmd.get("op")
+    if op not in FIELDS:
+        raise ValueError("未知命令")
+    fields = FIELDS[op]
+    args = {k: v for k, v in cmd.items() if k not in ("op", "id", "token")}
+    if args.keys() - {k.rstrip("?") for k in fields} or any(k not in args for k in fields if not k.endswith("?")):
+        raise ValueError("参数缺失或包含未支持的参数")
+    for k, v in args.items():
+        if k == "key":
+            if not isinstance(v, str) or not re.fullmatch(r"[a-z0-9_]{1,24}", v) or (op == "click" and v not in BUTTONS):
+                raise ValueError("无效按键")
+            if v.startswith("mouse_") and (op not in ("down", "up") or v[6:] not in BUTTONS):
+                raise ValueError("无效鼠标按键")
+        elif k == "region":
+            if not isinstance(v, list) or len(v) != 4:
+                raise ValueError("区域需要四个坐标")
+            for n in v:
+                number(n, 0, 65535)
+        elif k in ("duration", "seconds"):
+            number(v, 0, 60 if k == "seconds" else 5)
+        elif k in ("count", "dx", "dy", "w"):
+            if type(v) is not int:
+                raise ValueError("需要整数")
+            number(v, 1 if k == "w" else -8192, 8192)
+        else:
+            number(v, 0, 65535)
+    return op, args
+
+
+def pixel(v, size, edge=False):
+    p = round(v * size) if v <= 1 else round(v)
+    if p > size or (v > 1 and p == size and not edge):
+        raise ValueError("坐标超出画面")
+    return min(size if edge else size - 1, p)
+
+
+def paid_screen(boxes):
+    text = "".join("".join(b.name.split()) for b in boxes)
+    for word in ("支付", "购买", "充值", "購買", "儲值"):
+        if word in text:
+            return word
+    match = PRICE.search(text)
+    return match.group() if match else None
+
+
+# 主菜单（Esc）右侧轮换横幅（如「星临旅记」「桃笺为契」）多为卡池/活动入口，文字不固定，整块拦截。
+MENU_BANNER = (0.70, 0.60, 1.0, 0.77)  # 相对坐标：左、上、右、下
+
+
+def main_menu(boxes):
+    text = "".join("".join(b.name.split()) for b in boxes)
+    return "商城" in text and "委托" in text
+
+
+def guard(op, args, boxes, width, point=None, height=None):
+    if op == "key" and args["key"] == "esc":
+        return
+    hit = paid_screen(boxes)
+    if hit:
+        raise ValueError(f"氪金界面，命中「{hit}」")
+    if not boxes:
+        raise ValueError("未识别到文字，无法确认输入安全")
+    if args.get("key") in PAID_KEYS:
+        raise ValueError("氪金快捷键已拦截")
+    if op == "down" and args["key"].startswith("mouse_"):
+        for b in boxes:
+            for word in WORDS:
+                if word in "".join(b.name.split()):
+                    raise ValueError(f"鼠标按住位置未知，屏幕含「{word}」")
+    if point and height and main_menu(boxes):
+        left, top, right, bottom = MENU_BANNER
+        if left * width <= point[0] <= right * width and top * height <= point[1] <= bottom * height:
+            raise ValueError("主菜单横幅（卡池/活动入口）已拦截")
+    if point:
+        x, y = point
+        pad = width * 120 / 2560
+        for b in boxes:
+            if b.x-pad <= x <= b.x+b.width+pad and b.y-pad <= y <= b.y+b.height+pad:
+                for word in WORDS:
+                    if word in "".join(b.name.split()):
+                        raise ValueError(f"操作位置靠近「{word}」")

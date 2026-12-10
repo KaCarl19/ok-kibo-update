@@ -1,0 +1,1595 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>蓝原更好的地图</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --panel:#f6f8fc; --field:#e8edf5; --map:#dce3ed; --text:#182437;
+  --muted:#4f5c6e; --border:#c9d3e1; --accent:#885a13; --shadow:#1620312b;
+}
+@media (prefers-color-scheme:dark) {
+  :root:not([data-theme=light]) {
+    --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
+    --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+  }
+}
+:root[data-theme=light] { color-scheme:light }
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --panel:#1d2634; --field:#131a26; --map:#161d28; --text:#f2f4f8;
+  --muted:#adb8ca; --border:#38465a; --accent:#f5d08a; --shadow:#0006;
+}
+* { box-sizing:border-box }
+html, body { overscroll-behavior:none; overflow:hidden; height:100% }
+body { margin:0; overflow:hidden; background:var(--map); color:var(--text);
+  font:14px system-ui,"Microsoft YaHei",sans-serif; touch-action:pan-y;
+  user-select:none; -webkit-user-select:none; -webkit-touch-callout:none }
+canvas { position:fixed; top:0; left:0; width:100%; height:var(--viewport-height,100%);
+  touch-action:none; cursor:grab }
+canvas:active { cursor:grabbing }
+header, section, #offline { background:var(--panel); border:1px solid var(--border);
+  border-radius:16px; box-shadow:0 5px 20px var(--shadow) }
+header { position:fixed; top:max(10px,env(safe-area-inset-top));
+  left:max(10px,env(safe-area-inset-left)); right:max(10px,env(safe-area-inset-right));
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:6px; touch-action:none }
+header strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+header button { flex-shrink:0; padding:0 6px }
+#recognitionLink { color:var(--accent); padding:10px 8px; font-weight:650 }
+#status { flex:1; min-width:calc(4em + 26px); color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis;
+  white-space:nowrap; background:var(--field); border-radius:20px; padding:5px 7px }
+#status::before { content:""; display:inline-block; width:7px; height:7px; margin-right:5px;
+  border-radius:50%; background:#7b8799 }
+@media (max-width:360px) {
+  header { flex-wrap:wrap; gap:2px }
+  header strong { flex:0 0 50% }
+  #status { flex:1 0 45%; min-width:0 }
+  header button { padding:0 4px }
+}
+#status[data-level=ok]::before { background:#65d5a1 }
+#status[data-level=wait]::before { background:#ebc57a }
+button { min-width:44px; min-height:44px; padding:0 10px; border:1px solid var(--border); border-radius:10px;
+  background:var(--field); color:var(--text); font:inherit; cursor:pointer; touch-action:manipulation }
+button[aria-pressed=true], #done { color:var(--accent); font-weight:650 }
+button:disabled { opacity:.65; cursor:wait }
+#offline { position:fixed; top:var(--header-end,70px);
+  left:max(12px,env(safe-area-inset-left)); right:max(12px,env(safe-area-inset-right));
+  margin-inline:auto; padding:8px 14px; width:fit-content; text-align:center }
+section { position:fixed; bottom:calc(var(--viewport-bottom,0px) + max(10px,env(safe-area-inset-bottom)));
+  left:max(12px,env(safe-area-inset-left)); right:max(12px,env(safe-area-inset-right));
+  margin-inline:auto; width:auto; max-width:440px; padding:12px;
+  overflow:auto; overscroll-behavior:contain; touch-action:pan-y }
+#mapNotices { flex:0 0 100%; color:var(--muted); font-size:12px }
+#sheet { max-height:36%; max-height:calc(var(--viewport-height,100vh) * .36) }
+.detail { display:flex; align-items:center; gap:10px; margin-bottom:8px }
+.detail img { width:32px; height:32px }
+.detail div { flex:1; min-width:0 }
+h1 { font-size:16px; margin:0; overflow-wrap:anywhere }
+p { margin:4px 0 0; color:var(--muted) }
+#done, #deleteMark { width:100% }
+#sweepPanel { top:var(--panel-start,70px); bottom:auto; right:max(10px,env(safe-area-inset-right));
+  left:auto; margin:0; width:max-content;
+  max-width:calc(100% - max(10px,env(safe-area-inset-left)) - max(10px,env(safe-area-inset-right)));
+  max-height:min(var(--panel-height,40vh), calc(var(--viewport-height,100vh) -
+    var(--panel-start,70px) - max(10px,env(safe-area-inset-bottom))));
+  padding:10px; border-radius:10px }
+#routeProgress { order:10; flex-basis:100%; font-size:13px; white-space:normal }
+#preview { position:fixed; inset:0 auto auto 0; width:100%; height:var(--video-h); border:0;
+  background:#10151b; padding:0; border-radius:0; overflow:hidden; color:white }
+#preview img { width:100%; height:100%; object-fit:contain }
+#preview span { position:absolute; bottom:6px; right:6px; background:#111c; padding:4px 8px; border-radius:6px }
+body.withVideo { --video-h:min(56.25vw,44vh); --video-w:0px }
+.withVideo canvas { top:var(--video-h); left:var(--video-w); width:calc(100% - var(--video-w));
+  height:calc(var(--viewport-height,100vh) - var(--video-h)) }
+.withVideo header { top:calc(var(--video-h) + max(10px,env(safe-area-inset-top))) }
+.withVideo header,.withVideo section,.withVideo #offline { left:calc(var(--video-w) + max(10px,env(safe-area-inset-left))) }
+@media (orientation:landscape) {
+  body.withVideo { --video-h:0px; --video-w:45vw }
+  #preview { width:var(--video-w); height:100% }
+}
+#preview[aria-expanded=true] { width:100%; height:100%; z-index:20 }
+</style>
+</head>
+<body>
+<button id="preview" hidden aria-label="放大或收起游戏画面" aria-expanded="false"><img hidden alt="游戏实时画面"><span>等待游戏画面</span></button>
+<canvas id="map" aria-label="地图"></canvas>
+<header>
+  <select id="viewRegion" aria-label="查看区域" hidden><option value="">跟随玩家</option></select>
+  <button id="markSummary" hidden>今日特殊奇波 0 只</button>
+  <strong id="region">地图</strong>
+  <a id="recognitionLink" href="/recognition" hidden>识别</a>
+  <span id="status" role="status">正在连接</span>
+  <button id="catalogButton" hidden>素素图层</button>
+  <button id="terrainToggle" hidden aria-pressed="false">地形图层</button>
+  <small id="terrainLegend" hidden>地形仅供参考 · 暖色越深地势越高 · 棕线层界 · 紫色岩障</small>
+  <small id="cityLegend" hidden style="color:#ff9297">禁飞区（城区，强制下坐骑）</small>
+  <small id="eventLegend" hidden>橙虚线 翻山航段 · ↑ 提前爬升 · ×1–3 受阻 · ! 被困 · ↗ 传送脱困</small>
+  <span id="routeProgress" role="status" hidden></span>
+  <button id="follow" aria-pressed="true">跟随</button>
+  <button id="sweepVisibility" aria-label="显示已扫区域" aria-pressed="false">已扫区域</button>
+  <button id="sweepButton" aria-expanded="false">刷奇波</button>
+  <button id="theme" aria-label="切换主题" aria-pressed="false">◐</button>
+  <span id="mapNotices" role="status" hidden></span>
+</header>
+<section id="sweepPanel" aria-label="刷奇波" hidden>
+  <p id="sweepStats" role="status"></p>
+  <button id="sweepRecord" aria-pressed="false">扫图</button>
+  <button id="spawnVisibility" title="压暗不会刷新奇波的区域（刷新点周围 40 米）" aria-pressed="false">刷新范围</button>
+  <button id="sweepClear">清空今日</button>
+  <button id="sweepUndoClear" disabled>撤销清空</button>
+  <p id="sweepActionStatus" role="status" hidden></p>
+</section>
+<section id="catalog" hidden aria-label="素素图层" style="max-height:45vh">
+  <strong>素素地图 · lsxy.susudesu.com</strong>
+  <div id="categoryFilters"></div>
+  <label><input type="checkbox" id="spawnLocal">奇波刷新区</label>
+  <label><input type="checkbox" id="unseenOnly">今日未扫点</label>
+  <input type="search" id="poiSearch" aria-label="搜索本区域点位" placeholder="搜索本区域名称或类别">
+  <div id="poiResults"></div><button id="morePois" hidden>显示更多</button>
+</section>
+<div id="offline" role="status" hidden>连接已断开</div>
+<section id="sheet" aria-label="点位详情" hidden>
+  <div class="detail">
+    <img id="pin" alt="">
+    <div><h1 id="name"></h1><p id="details"></p></div>
+    <button id="close" aria-label="关闭详情">✕</button>
+  </div>
+  <button id="deleteMark" hidden>删除标点</button>
+  <button id="done">标记完成</button>
+  <p id="actionStatus" role="status" hidden></p>
+</section>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("map"), ctx = canvas.getContext("2d");
+const SIZE = 8192, LANDMARKS = new Set(["boss", "teleport-star", "custom"]);
+const tiles = new Map(), icons = new Map(), pointers = new Map();
+const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+let width = 1, height = 1, dpr = 1, zoom = .05, cx = SIZE / 2, cy = SIZE / 2;
+let state = {}, player = null, following = true, firstFix = true, needsDraw = true;
+let pois = [], categories = {}, selected = null, hits = [], tileLoads = 0, neededTiles = [];
+const visibleTiles = new Set();
+let moving = false, tap = null, pendingAction = null;
+let stream, retry = 500, reconnectTimer = null, connection = 0, lastEvent = 0;
+let activePage = true, expired = false, poiRequest = 0, poiVersion = -1;
+const SSE_STALE_MS = 15000, SSE_CHECK_MS = 1000;
+const pendingRequests = new Map();
+let poiTimer, frameId, doneTimer, finishDoneDelay;
+const MAX_DPR = 2, MAX_CANVAS_PIXELS = 3000000, ICON_LIMIT = 96;
+const REGION_LABEL_MIN_WIDTH = 120, REGION_LABEL_MAX_ZOOM = .25;
+const DOUBLE_TAP_MS = 300;
+let regionKey, regionGeometry, regionTimer, regionController;
+let cachedRegionRevision;
+const regionCache = new Map();
+const root = document.documentElement;
+const header = document.querySelector("header");
+
+function updateViewport() {
+  const viewport = window.visualViewport;
+  const visibleHeight = viewport && viewport.height || window.innerHeight;
+  root.style.setProperty("--viewport-height", visibleHeight + "px");
+  root.style.setProperty("--viewport-bottom", Math.max(0, window.innerHeight - visibleHeight) + "px");
+  layoutPanels();
+}
+function layoutPanels() {
+  const headerEnd = header.getBoundingClientRect().bottom + 6;
+  const banner = $("offline");
+  root.style.setProperty("--header-end", headerEnd + "px");
+  const start = banner.hidden ? headerEnd : banner.getBoundingClientRect().bottom + 6;
+  const sheet = $("sheet");
+  const bottom = sheet.hidden ? canvas.getBoundingClientRect().bottom - 10 : sheet.getBoundingClientRect().top - 6;
+  root.style.setProperty("--panel-start", start + "px");
+  root.style.setProperty("--panel-height", Math.max(0, bottom - start) + "px");
+}
+window.addEventListener("resize", updateViewport);
+if (window.visualViewport) window.visualViewport.addEventListener("resize", updateViewport);
+if (typeof ResizeObserver === "function") {
+  const observer = new ResizeObserver(layoutPanels);
+  for (const node of [header, $("offline"), $("sheet")]) observer.observe(node);
+}
+updateViewport();
+
+function jsonRequest(url, controller) {
+  return request(url, response => {
+    if (!response.ok) throw Error(response.status);
+    return response.json();
+  }, {}, controller);
+}
+
+// The initial response installs a same-origin cookie for all subsequent requests.
+if (location.search) {
+  try { history.replaceState(null, "", location.pathname); } catch {}
+}
+try {
+  const savedTheme = localStorage.getItem("theme");
+  if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
+} catch {}
+function currentTheme() {
+  return root.dataset.theme || (systemTheme.matches ? "dark" : "light");
+}
+function syncTheme() {
+  $("theme").setAttribute("aria-pressed", String(currentTheme() === "dark"));
+}
+syncTheme();
+$("theme").onclick = () => {
+  const current = currentTheme();
+  root.dataset.theme = current === "dark" ? "light" : "dark";
+  try { localStorage.setItem("theme", root.dataset.theme); } catch {}
+  refreshSpawnTheme();
+};
+
+function screen(x, y) {
+  return [(x - cx) * zoom + width / 2, (y - cy) * zoom + height / 2];
+}
+// 页面在后台/旋转屏幕时画布尺寸可能为 0：缩放不能变成 0，否则之后的计算全成 NaN。
+function minZoom() { return Math.max(1e-4, Math.min(.08, width / SIZE, height / SIZE)); }
+function center(x, y) {
+  cx = Math.max(0, Math.min(SIZE, x));
+  cy = Math.max(0, Math.min(SIZE, y));
+}
+function follow(value) {
+  following = value;
+  $("follow").setAttribute("aria-pressed", String(value));
+  if (value) {
+    center(state.fix ? state.x : SIZE / 2, state.fix ? state.y : SIZE / 2);
+    if (state.fix && zoom < .35) zoom = .55;
+  }
+  needsDraw = true;
+}
+$("follow").onclick = () => {
+  if (!following && $("viewRegion").value) {
+    $("viewRegion").value = "";
+    useState(latestState);
+  }
+  follow(!following);
+};
+function zoomAt(scale, oldX, oldY, x = oldX, y = oldY) {
+  const next = Math.max(minZoom(), Math.min(5, zoom * scale));
+  center(cx + (oldX - width / 2) / zoom - (x - width / 2) / next,
+         cy + (oldY - height / 2) / zoom - (y - height / 2) / next);
+  zoom = next;
+  follow(false);
+}
+
+function trace(path, lines, closed) {
+  for (const line of lines) {
+    if (!line.length) continue;
+    path.moveTo(line[0][0], line[0][1]);
+    for (let i = 1; i < line.length; i++) path.lineTo(line[i][0], line[i][1]);
+    if (closed) path.closePath();
+  }
+}
+function loadRegions() {
+  const key = state.region + ":" + state.region_revision;
+  if (regionKey === key) return;
+  regionKey = key;
+  regionGeometry = null;
+  clearTimeout(regionTimer);
+  if (regionController) regionController.abort();
+  if (cachedRegionRevision !== state.region_revision) {
+    cachedRegionRevision = state.region_revision;
+    regionCache.clear();
+  }
+  regionGeometry = regionCache.get(state.region);
+  if (regionGeometry) return;
+  const controller = regionController = new AbortController();
+  const region = state.region;
+  let delay = 750;
+  const url = "/api/regions?region=" + encodeURIComponent(region);
+  async function load() {
+    if (controller.signal.aborted || expired || !activePage) return;
+    try {
+      const data = await jsonRequest(url, controller);
+      if (controller.signal.aborted) return;
+      if (typeof Path2D === "function") {
+        data.edge = new Path2D();
+        data.shade = new Path2D();
+        data.lines = new Path2D();
+        data.shade.rect(-4 * SIZE, -4 * SIZE, 9 * SIZE, 9 * SIZE);
+        trace(data.shade, data.outer, true);
+        trace(data.edge, data.outer, true);
+        trace(data.lines, data.borders, false);
+      }
+      regionCache.set(region, data);
+      regionGeometry = data;
+      needsDraw = true;
+    } catch {
+      if (!controller.signal.aborted && !expired && activePage) {
+        regionTimer = setTimeout(load, delay);
+        delay = Math.min(MAX_RETRY_MS, delay * 2);
+      }
+    }
+  }
+  load();
+}
+function drawRegions() {
+  const geometry = regionGeometry;
+  const [borders, names, outer] = state.region_layers || [];
+  if (!geometry || !state.map_ready || !(borders || names || outer)) return;
+  const [left, top] = screen(0, 0);
+  ctx.save();
+  try {
+    ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, dpr * left, dpr * top);
+    ctx.lineJoin = ctx.lineCap = "round";
+    function stroke(path, lines, closed, width, color) {
+      if (!path) { ctx.beginPath(); trace(ctx, lines, closed); }
+      ctx.lineWidth = (width + 2) / zoom;
+      ctx.strokeStyle = "rgba(26,22,24,.52)";
+      if (path) ctx.stroke(path); else ctx.stroke();
+      ctx.lineWidth = width / zoom;
+      ctx.strokeStyle = color;
+      if (path) ctx.stroke(path); else ctx.stroke();
+    }
+    if (outer && geometry.outer.length) {
+      ctx.fillStyle = "rgba(0,0,0,.45)";
+      if (geometry.shade) ctx.fill(geometry.shade, "evenodd");
+      else {
+        ctx.beginPath();
+        ctx.rect(-4 * SIZE, -4 * SIZE, 9 * SIZE, 9 * SIZE);
+        trace(ctx, geometry.outer, true);
+        ctx.fill("evenodd");
+      }
+      stroke(geometry.edge, geometry.outer, true, 1.7, "rgba(255,244,218,.85)");
+    }
+    if (borders && geometry.borders.length) {
+      stroke(geometry.lines, geometry.borders, false, 1, "rgba(255,244,218,.7)");
+    }
+  } finally {
+    ctx.restore();
+  }
+  if (!names || zoom > REGION_LABEL_MAX_ZOOM) return;
+  ctx.save();
+  try {
+    ctx.font = '600 14px system-ui, sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#29242a";
+    ctx.fillStyle = "#fff4da";
+    for (const label of geometry.names) {
+      if (zoom * label.w < REGION_LABEL_MIN_WIDTH) continue;
+      const x = label.x * zoom + left, y = label.y * zoom + top;
+      if (x < -100 || x > width + 100 || y < -14 || y > height + 14) continue;
+      ctx.strokeText(label.name, x, y);
+      ctx.fillText(label.name, x, y);
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
+let coverage = null, coverageRequest = null, coverageTimer, coverageController;
+async function loadCoverage() {
+  // 带上区域：切换区域时旧区域的图片晚到，不会画到新区域上。
+  if (expired || !activePage) return;
+  const key = state.region + ":" + JSON.stringify(sweep?.coverage_key);
+  if (!sweep?.visible || !sweep?.coverage_key || coverageRequest === key) return;
+  coverageRequest = key;
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
+  const controller = coverageController = new AbortController();
+  try {
+    const image = await request("/api/explore?region=" + encodeURIComponent(state.region) +
+      "&v=" + encodeURIComponent(key), readImage, {}, controller);
+    if (controller.signal.aborted) return;
+    coverage = image;
+    needsDraw = true;
+  } catch {
+    if (!controller.signal.aborted && !expired && activePage) coverageTimer = setTimeout(() => {
+      coverageRequest = null;
+      loadCoverage();
+    }, 3000);
+  }
+}
+
+const SWEEP_RETRY_MS = 1500;
+let sweep = null, sweepRequest = 0, sweepController, sweepBusy = false, sweepTimer;
+let spawnLayer = null;
+let spawnLoad = null;
+
+function refreshSpawnTheme() {
+  syncTheme();
+  loadSpawnLayer(state.region, sweep?.spawn_key);
+  needsDraw = true;
+}
+if (systemTheme.addEventListener) systemTheme.addEventListener("change", refreshSpawnTheme);
+else systemTheme.addListener(refreshSpawnTheme);
+
+async function loadSpawnLayer(region, revision) {
+  const theme = currentTheme();
+  const key = revision && region + ":" + revision + ":" + theme;
+  if (spawnLayer?.key === key || spawnLoad?.key === key) return;
+  if (spawnLoad) spawnLoad.controller.abort();
+  spawnLayer = spawnLoad = null;
+  if (!key) return;
+  const controller = new AbortController();
+  const pending = spawnLoad = {key, controller};
+  const url = "/api/spawn?region=" + encodeURIComponent(region) +
+    "&v=" + encodeURIComponent(revision) + "&theme=" + encodeURIComponent(theme);
+  try {
+    const image = await request(url, readImage, {}, controller);
+    if (spawnLoad === pending && activePage && !expired && state.region === region &&
+        sweep?.spawn_key === revision) {
+      spawnLayer = {key, image};
+      needsDraw = true;
+    }
+  } catch {
+    if (spawnLoad === pending && activePage && !expired) {
+      sweepTimer = setTimeout(loadSweep, SWEEP_RETRY_MS);
+    }
+  } finally {
+    if (spawnLoad === pending) spawnLoad = null;
+  }
+}
+
+function drawSpawnLayer() {
+  if (!state.map_ready || !sweep?.spawn_key || !spawnLayer) return;
+  const [x, y] = screen(0, 0);
+  const key = [x, y, zoom, dpr, canvas.width, canvas.height].join(":");
+  if (!spawnLayer.viewport) spawnLayer.viewport = document.createElement("canvas");
+  const viewport = spawnLayer.viewport;
+  if (spawnLayer.viewKey !== key) {
+    if (viewport.width !== canvas.width) viewport.width = canvas.width;
+    if (viewport.height !== canvas.height) viewport.height = canvas.height;
+    const painter = viewport.getContext("2d");
+    painter.clearRect(0, 0, viewport.width, viewport.height);
+    const side = SIZE * zoom * dpr;
+    painter.drawImage(spawnLayer.image, x * dpr, y * dpr, side, side);
+    spawnLayer.viewKey = key;
+  }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(viewport, 0, 0);
+  ctx.restore();
+}
+
+async function loadSweep(delay = SWEEP_RETRY_MS) {
+  if (!state.region || expired || !activePage) return;
+  clearTimeout(sweepTimer);
+  const request = ++sweepRequest;
+  if (sweepController) sweepController.abort();
+  const controller = sweepController = new AbortController();
+  try {
+    const data = await jsonRequest("/api/sweep?region=" + encodeURIComponent(state.region), controller);
+    if (controller.signal.aborted || request !== sweepRequest) return;
+    if (sweep?.day !== data.day || !data.visible || !data.coverage_key) coverage = null;
+    if (!data.visible || !data.coverage_key) {
+      if (coverageController) coverageController.abort();
+      coverageRequest = null;
+    }
+    sweep = data;
+    if (state.read_only) { localSpawn(); showResults(); return; }
+    loadCoverage();
+    $("spawnVisibility").setAttribute("aria-pressed", String(!!sweep.show_spawn_range));
+    loadSpawnLayer(state.region, sweep.spawn_key);
+    const [kc, kt] = sweep.stats.kibo, [bc, bt] = sweep.stats.boss;
+    const covered = kc + bc, total = kt + bt;
+    $("sweepStats").textContent = `点位覆盖 ${covered}/${total}`;
+    $("sweepUndoClear").disabled = !sweep.can_undo_clear || sweepBusy;
+    $("sweepRecord").setAttribute("aria-pressed", String(sweep.enabled));
+    $("sweepVisibility").setAttribute("aria-pressed", String(sweep.visible));
+    needsDraw = true;
+  } catch {
+    if (!controller.signal.aborted && !expired && activePage && !sweep) {
+      $("sweepStats").textContent = "无法加载刷奇波记录";
+      sweepTimer = setTimeout(() => loadSweep(Math.min(MAX_RETRY_MS, delay * 2)), delay);
+    }
+  }
+}
+async function sweepAction(action, displayed = sweep) {
+  if (!state.region || !displayed || sweepBusy || expired || !activePage) return;
+  const desired = {record:!displayed.enabled, visibility:!displayed.visible,
+    spawn:!displayed.show_spawn_range};
+  const payload = {region:state.region, action, done:desired[action],
+    day:displayed.day, revision:displayed.revision};
+  const region = state.region;
+  sweepBusy = true;
+  $("sweepActionStatus").hidden = true;
+  $("sweepUndoClear").disabled = true;
+  for (const id of ["sweepRecord", "sweepVisibility", "spawnVisibility", "sweepClear"]) $(id).disabled = true;
+  try {
+    await request("/api/sweep", async response => {
+      if (response.status === 409) throw Error(await response.text());
+      if (!response.ok) throw Error();
+    }, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)
+    });
+  } catch (error) {
+    if (!expired && region === state.region) {
+      const message = $("sweepActionStatus");
+      message.textContent = error.message.startsWith("扫图") ? error.message : "刷奇波设置更新失败";
+      message.hidden = false;
+      loadSweep();
+    }
+  } finally {
+    sweepBusy = false;
+    $("sweepUndoClear").disabled = !sweep?.can_undo_clear;
+    for (const id of ["sweepRecord", "sweepVisibility", "spawnVisibility", "sweepClear"]) $(id).disabled = false;
+  }
+}
+$("sweepButton").onclick = () => {
+  const panel = $("sweepPanel");
+  panel.hidden = !panel.hidden;
+  $("sweepButton").setAttribute("aria-expanded", String(!panel.hidden));
+  if (!panel.hidden) loadSweep();
+  needsDraw = true;
+};
+$("sweepUndoClear").onclick = () => sweepAction("undo_clear");
+$("sweepRecord").onclick = () => sweepAction("record");
+$("sweepVisibility").onclick = () => sweepAction("visibility");
+$("spawnVisibility").onclick = () => sweepAction("spawn");
+let clearTimer, clearSnapshot;
+function resetSweepClear() {
+  clearTimeout(clearTimer);
+  clearTimer = clearSnapshot = null;
+  $("sweepClear").textContent = "清空今日";
+}
+$("sweepClear").onclick = () => {
+  if (expired || !activePage || !sweep) return;
+  if (clearTimer) {
+    const displayed = clearSnapshot;
+    resetSweepClear();
+    sweepAction("clear", displayed);
+  } else {
+    $("sweepClear").textContent = "确认清空";
+    clearSnapshot = sweep;
+    clearTimer = setTimeout(resetSweepClear, 4000);
+  }
+};
+
+function drawPersonalRoutes() {
+  ctx.lineCap = ctx.lineJoin = "round";
+  for (const stroke of sweep?.drawings || []) {
+    ctx.beginPath();
+    for (const [index, point] of stroke.points.entries()) {
+      const [x, y] = screen(...point);
+      if (index) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    }
+    ctx.strokeStyle = "#10151f";
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+}
+
+const PRESET_ALPHA = .85, PRESET_LINE_WIDTH = 2, PRESET_SPACING = 120;
+const PRESET_ARROW_SIZE = 5, PRESET_START_RADIUS = 9, PRESET_END_RADIUS = 4, PRESET_MARGIN = 72;
+let presetViewport, presetView;
+function drawPresets() {
+  const presets = sweep?.presets;
+  if (!presets?.length) return;
+  const margin = PRESET_MARGIN;
+  const old = presetView;
+  let dx = old ? (old.cx - cx) * zoom : 0, dy = old ? (old.cy - cy) * zoom : 0;
+  if (!old || old.presets !== presets || old.zoom !== zoom || old.width !== width ||
+      old.height !== height || old.dpr !== dpr || Math.max(Math.abs(dx), Math.abs(dy)) > margin - 2) {
+    presetViewport ||= document.createElement("canvas");
+    presetViewport.width = Math.ceil((width + 2 * margin) * dpr);
+    presetViewport.height = Math.ceil((height + 2 * margin) * dpr);
+    const route = presetViewport.getContext("2d");
+    route.setTransform(dpr, 0, 0, dpr, margin * dpr, margin * dpr);
+    route.lineWidth = PRESET_LINE_WIDTH;
+    route.lineJoin = "round";
+    route.lineCap = "round";
+    route.font = "11px sans-serif";
+    route.textAlign = "center";
+    route.textBaseline = "middle";
+    for (const preset of presets) {
+      for (const [index, stroke] of preset.strokes.entries()) {
+        const points = stroke.points.map(([x, y]) => screen(x, y));
+        const [sx, sy] = points[0], [ex, ey] = points.at(-1);
+        route.strokeStyle = route.fillStyle = stroke.color;
+        route.beginPath();
+        route.moveTo(sx, sy);
+        for (const [x, y] of points) route.lineTo(x, y);
+        route.stroke();
+        route.beginPath();
+        let untilArrow = PRESET_SPACING;
+        for (let i = 1; i < points.length; i++) {
+          const [x, y] = points[i - 1], [nx, ny] = points[i];
+          const dx = nx - x, dy = ny - y, length = Math.hypot(dx, dy);
+          if (length < untilArrow) {
+            untilArrow -= length;
+            continue;
+          }
+          const ux = dx / length, uy = dy / length, size = PRESET_ARROW_SIZE;
+          const [axis, unit, extent] = Math.abs(ux) >= Math.abs(uy) ? [x, ux, width] : [y, uy, height];
+          const a = (-margin - size - axis) / unit, b = (extent + margin + size - axis) / unit;
+          const first = Math.max(0, Math.ceil((Math.min(a, b) - untilArrow) / PRESET_SPACING));
+          const last = Math.floor((Math.min(length, Math.max(a, b)) - untilArrow) / PRESET_SPACING);
+          for (let step = first; step <= last; step++) {
+            const offset = untilArrow + step * PRESET_SPACING;
+            const px = x + ux * offset, py = y + uy * offset;
+            if (px < -margin || py < -margin || px > width + margin || py > height + margin) continue;
+            const bx = px - ux * size, by = py - uy * size;
+            route.moveTo(bx - uy * size, by + ux * size);
+            route.lineTo(px, py);
+            route.lineTo(bx + uy * size, by - ux * size);
+          }
+          untilArrow = PRESET_SPACING - (length - untilArrow) % PRESET_SPACING;
+        }
+        route.stroke();
+        route.beginPath();
+        route.arc(ex, ey, PRESET_END_RADIUS, 0, 2 * Math.PI);
+        route.stroke();
+        const label = stroke.label || String(index + 1);
+        const radius = Math.max(PRESET_START_RADIUS, route.measureText(label).width / 2 + 3);
+        route.beginPath();
+        route.arc(sx, sy, radius, 0, 2 * Math.PI);
+        route.fill();
+        route.fillStyle = "#10151F";
+        route.fillText(label, sx, sy);
+      }
+    }
+    presetView = {presets, zoom, width, height, dpr, cx, cy};
+    dx = dy = 0;
+  }
+  ctx.save();
+  ctx.globalAlpha = PRESET_ALPHA;
+  ctx.drawImage(presetViewport, dx - margin, dy - margin,
+                presetViewport.width / dpr, presetViewport.height / dpr);
+  ctx.restore();
+}
+
+function drawSweep() {
+  if (!sweep) return;
+  if (sweep.visible && coverage && state.map_ready) {
+    ctx.drawImage(coverage, ...screen(0, 0), SIZE * zoom, SIZE * zoom);
+  }
+  if ($("sweepPanel").hidden || zoom > .2) return;
+  for (const [px, py, boss] of sweep.uncovered || []) {
+    const [x, y] = screen(px, py);
+    ctx.fillStyle = boss ? "#FF3B30" : "#FF5CA8";
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+let latestState, markIndex = 0;
+$("viewRegion").onchange = () => {
+  follow(!$("viewRegion").value);
+  if (latestState) useState(latestState);
+};
+$("markSummary").onclick = () => {
+  const marks = latestState?.all_marks || [];
+  if (!marks.length) return;
+  const mark = marks[markIndex++ % marks.length];
+  $("viewRegion").value = mark.region;
+  follow(false);
+  useState(latestState);
+  center(mark.x, mark.y);
+  zoom = Math.max(zoom, .4);
+  needsDraw = true;
+};
+function useState(next) {
+  $("recognitionLink").hidden = !next.live_debug;
+  if (next.live_frame && $("preview").hidden) {
+    $("preview").hidden = false;
+    document.body.classList.add("withVideo");
+    layoutPanels();
+    pollPreview();
+  }
+  latestState = next;
+  if (next.regions) {
+    const box = $("viewRegion");
+    box.hidden = $("markSummary").hidden = false;
+    for (const [key, name] of Object.entries(next.regions)) {
+      if (![...box.options].some(option => option.value === key)) box.add(new Option(name,key));
+    }
+    $("markSummary").textContent = "今日特殊奇波 " + next.all_marks.length + " 只";
+    const region = box.value;
+    if (region && region !== next.region) {
+      next = {...next, region, region_name:next.regions[region], fix:false, trail:[], route:[],
+        events:[], mountains:[], scans:[], running:false, progress:next.pause_notice || "", target_index:null, m_per_px:next.scales[region],
+        state:"查看区域", notice:null, special_kibo:next.all_marks.filter(m => m.region === region),
+        map_ready:next.available_maps.includes(region)};
+    }
+  }
+  if (!next.region) return;
+  const regionChanged = next.region !== state.region;
+  if (regionChanged) {
+    cancelTap();
+    center(SIZE / 2, SIZE / 2);
+    zoom = minZoom();
+    firstFix = true;
+    selected = null;
+    pois = [];
+    hits = [];
+    nearbyPois = false;
+    clearTimeout(poiPanTimer);
+    poiPanTimer = null;
+    showMapNotices();
+    categories = {};
+    showCategories(); showResults();
+    poiVersion = -1;
+    if (coverageController) coverageController.abort();
+    clearTimeout(coverageTimer);
+    coverage = coverageRequest = null;
+    sweep = null;
+    $("sweepUndoClear").disabled = true;
+    loadSpawnLayer(state.region, null);
+    resetSweepClear();
+    $("sweepStats").textContent = "正在加载…";
+    $("sweepActionStatus").hidden = true;
+  }
+  const now = performance.now();
+  const previous = next.fix && player && !regionChanged ? markerAt(now) : null;
+  player = next.fix ? {
+    x:next.x, y:next.y, heading:next.heading, now,
+    from:previous || {x:next.x, y:next.y, heading:next.heading}
+  } : null;
+  state = next;
+  syncSpans();
+  if (state.read_only) {
+    for (const id of ["sweepButton","sweepVisibility","sweepRecord","spawnVisibility","sweepClear","sweepUndoClear"]) {
+      $(id).hidden = true;
+    }
+  }
+  loadRegions();
+  if (firstFix && state.fix) {
+    if (following) follow(true);
+    firstFix = false;
+  }
+  $("region").textContent = state.region_name;
+  $("status").textContent = state.notice || state.state;
+  $("terrainToggle").hidden = $("eventLegend").hidden = !state.read_only;
+  $("routeProgress").textContent = state.progress || "";
+  $("routeProgress").hidden = !state.progress;
+  $("status").dataset.level = state.state === "已定位" ? "ok" :
+    /^(搜索中|跟踪中)/.test(state.state) ? "wait" : "off";
+  $("catalogButton").hidden = !state.read_only;
+  if (regionChanged) { loadPois(); loadSweep(); }
+  updateSheet();
+  needsDraw = true;
+}
+function markerAt(now) {
+  const step = Math.min(1, Math.max(0, (now - player.now) / 200));
+  const {x,y,heading} = player.from;
+  const turn = heading == null || player.heading == null ? 0 :
+    ((player.heading - heading + 540) % 360 - 180) * (1 - step);
+  return {x:x + (player.x - x) * step, y:y + (player.y - y) * step,
+          heading:player.heading == null ? null : player.heading - turn};
+}
+
+function showConnection(message) {
+  const banner = $("offline");
+  banner.hidden = !message;
+  if (message) {
+    banner.textContent = message;
+    $("status").textContent = expired ? "链接已失效" : "正在重连";
+    $("status").dataset.level = "off";
+  }
+  layoutPanels();
+}
+function disconnect() {
+  connection++;
+  if (stream) stream.close();
+  stream = null;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+}
+function expireLink() {
+  if (expired) return;
+  expired = true;
+  disconnect();
+  clearInterval(connectionCheck);
+  cancelAnimationFrame(frameId);
+  clearTimeout(regionTimer);
+  clearTimeout(sweepTimer);
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
+  clearTimeout(poiTimer);
+  clearTimeout(imageRetryTimer);
+  clearTimeout(doneTimer);
+  if (finishDoneDelay) finishDoneDelay();
+  resetSweepClear();
+  resetPointers();
+  for (const [controller, timer] of pendingRequests) {
+    clearTimeout(timer);
+    controller.abort();
+  }
+  pendingRequests.clear();
+  showConnection("链接已失效，请在电脑上重新扫码");
+}
+async function reconnect() {
+  if (!activePage || expired || reconnectTimer !== null || !stream) return;
+  disconnect();
+  const attempt = connection;
+  const probe = new AbortController();
+  showConnection("连接中断，正在重连…");
+  const pause = retry;
+  retry = Math.min(8000, retry * 2);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    probe.abort();
+    connect();
+  }, pause + REQUEST_TIMEOUT_MS);
+  try {
+    const full = await request("/api/state", response => {
+      if (!response.ok) throw Error(response.status);
+      return response.headers.get("X-Events-Full") === "1";
+    }, {}, probe);
+    if (attempt !== connection) return;
+    if (full) showConnection("手机连接数已满，正在重试…");
+  } catch {
+    if (attempt === connection) showConnection("无法连接电脑，请检查 Wi-Fi 和电脑端手机同步");
+  }
+  if (attempt !== connection) return;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, pause);
+}
+function connect() {
+  if (!activePage || expired || stream || reconnectTimer !== null) return;
+  connection++;
+  lastEvent = performance.now();
+  const source = stream = new EventSource("/events");
+  source.onopen = () => {
+    if (stream !== source) return;
+    lastEvent = performance.now();
+    retry = 500;
+    poiVersion = -1;
+    showConnection("");
+    retryImages();
+    loadSweep();
+  };
+  function listen(name, callback) {
+    source.addEventListener(name, event => {
+      if (stream !== source) return;
+      lastEvent = performance.now();
+      if (callback) callback(event);
+    });
+  }
+  listen("state", event => useState(JSON.parse(event.data)));
+  listen("sweep", () => loadSweep());
+  listen("ping");
+  listen("pois", event => {
+    if (Number(event.data) !== poiVersion) loadPois();
+  });
+  source.onerror = () => { if (stream === source) reconnect(); };
+}
+function checkConnection() {
+  if (activePage && !document.hidden && stream && performance.now() - lastEvent >= SSE_STALE_MS) reconnect();
+}
+const connectionCheck = setInterval(checkConnection, SSE_CHECK_MS);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) resetPointers();
+  else networkChanged();
+});
+function networkChanged() {
+  if (!activePage || expired) return;
+  disconnect();
+  connect();
+}
+window.addEventListener("online", () => {
+  if (expired) return;
+  retryImages();
+  networkChanged();
+});
+if (navigator.connection && navigator.connection.addEventListener) {
+  navigator.connection.addEventListener("change", networkChanged);
+}
+window.addEventListener("offline", reconnect);
+window.addEventListener("pagehide", () => {
+  activePage = false;
+  disconnect();
+  resetPointers();
+  clearTimeout(sweepTimer);
+  clearTimeout(coverageTimer);
+  if (coverageController) coverageController.abort();
+  coverageRequest = null;
+  if (sweepController) sweepController.abort();
+  if (regionController) regionController.abort();
+  clearTimeout(regionTimer);
+});
+window.addEventListener("pageshow", () => {
+  if (activePage) return;
+  activePage = true;
+  regionKey = null;
+  connect();
+});
+
+let nearbyPois = false, poiCenter, poiPanTimer;
+function poiCenterKey() {
+  return Math.floor(cx / 256) + ":" + Math.floor(cy / 256);
+}
+function refreshNearbyPois() {
+  if (!nearbyPois || poiPanTimer || !stream || poiCenter === poiCenterKey()) return;
+  poiPanTimer = setTimeout(() => {
+    poiPanTimer = null;
+    loadPois();
+  }, 500);
+}
+function showMapNotices(payload) {
+  const notices = [];
+  if (payload?.filtered) notices.push("按电脑端筛选显示");
+  if (payload?.nearby != null) notices.push(`点位较多，只显示附近 ${payload.nearby} 个`);
+  const label = $("mapNotices");
+  label.textContent = notices.join(" · ");
+  label.hidden = !notices.length;
+}
+const localFilters = new Map(), catalogs = new Map();
+let resultLimit = 40;
+function showResults() {
+  if ($("catalog").hidden) return;
+  const query = $("poiSearch").value.trim().toLowerCase();
+  const unseen = new Set(sweep?.unseen || []);
+  const list = $("poiResults");
+  list.replaceChildren();
+  let count = 0;
+  for (const p of pois) {
+    if ($("unseenOnly").checked && !unseen.has(p.id)) continue;
+    if (![p.name,p.category,p.sub].some(t => t?.toLowerCase().includes(query))) continue;
+    if (++count > resultLimit) break;
+    const button = document.createElement("button");
+    button.textContent = p.name + " · " + Math.round(p.x) + ", " + Math.round(p.y);
+    button.onclick = () => {
+      localFilters.set(p.category,true);
+      follow(false); center(p.x,p.y); zoom = Math.max(.75,zoom);
+      $("catalog").hidden = true; select(p.id);
+    };
+    list.append(button);
+  }
+  $("morePois").hidden = count <= resultLimit;
+  if (!count) list.textContent = "没有匹配点位";
+}
+function showCategories() {
+  const box = $("categoryFilters");
+  box.replaceChildren();
+  for (const [name,meta] of Object.entries(categories)) {
+    const label = document.createElement("label"), input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = localFilters.get(name) ?? meta.on;
+    input.onchange = () => { localFilters.set(name,input.checked); needsDraw = true; };
+    label.append(input, name); box.append(label);
+  }
+}
+$("catalogButton").onclick = () => {
+  $("catalog").hidden = !$("catalog").hidden;
+  if (!$("catalog").hidden) { select(null); showCategories(); showResults(); }
+};
+$("poiSearch").oninput = $("unseenOnly").onchange = () => { resultLimit = 40; showResults(); };
+$("morePois").onclick = () => { resultLimit += 40; showResults(); };
+function localSpawn() {
+  if (!sweep) return;
+  sweep.spawn_key = $("spawnLocal").checked ? "susu" : null;
+  loadSpawnLayer(state.region,sweep.spawn_key);
+  needsDraw = true;
+}
+$("spawnLocal").onchange = localSpawn;
+async function loadPois() {
+  const region = state.region;
+  if (!region || expired || !activePage) return;
+  clearTimeout(poiTimer);
+  const request = ++poiRequest;
+  try {
+    const centerKey = poiCenterKey();
+    let pending = state.read_only && catalogs.get(region);
+    if (!pending) {
+      pending = jsonRequest("/api/pois?region=" + encodeURIComponent(region) +
+        "&x=" + Math.round(cx) + "&y=" + Math.round(cy));
+      if (state.read_only) catalogs.set(region, pending);
+    }
+    const payload = await pending;
+    if (request !== poiRequest || region !== state.region) return;
+    poiVersion = payload.version;
+    poiCenter = centerKey;
+    nearbyPois = payload.nearby != null;
+    showMapNotices(payload);
+    pois = payload.points;
+    categories = payload.categories;
+    if (state.read_only) { showCategories(); showResults(); }
+    if (selected && !selectedMark() && !pois.some(p => p.id === selected)) selected = null;
+    updateSheet();
+    needsDraw = true;
+  } catch {
+    catalogs.delete(region);
+    if (request === poiRequest && stream && stream.readyState === EventSource.OPEN) {
+      poiTimer = setTimeout(() => {
+        if (request === poiRequest && stream) loadPois();
+      }, 1500);
+    }
+  }
+}
+const UNKNOWN_CATEGORY = {icon:"done", group:"", color:"#586577"};
+function category(p) { return categories[p.category] || UNKNOWN_CATEGORY; }
+function iconPath(p) {
+  if (p.icon) return "/icons/susu?id=" + encodeURIComponent(p.icon);
+  const meta = category(p);
+  const key = p.done ? (state.game_icons && meta.game_icon ? meta.icon + "-done" : "done") : meta.icon;
+  return "/icons/" + key + ".png?v=" + state.icons;
+}
+function selectedMark() {
+  return (state.special_kibo || []).find(m => m.id === selected);
+}
+$("deleteMark").onclick = async () => {
+  const mark = selectedMark();
+  if (!mark || !confirm("删除这个标点？今天这个位置附近不会再记录")) return;
+  try {
+    await request("/api/kibo_mark", response => {
+      if (response.status !== 204) throw Error();
+    }, {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:mark.id, action:"delete"})});
+    if (selected === mark.id) select(null);
+  } catch {
+    if (selected === mark.id) {
+      $("actionStatus").textContent = "删除失败，请重试";
+      $("actionStatus").hidden = false;
+    }
+  }
+};
+function updateSheet() {
+  const wasHidden = $("sheet").hidden;
+  const point = selected && pois.find(p => p.id === selected);
+  const mark = selectedMark();
+  $("sheet").hidden = !point && !mark;
+  $("deleteMark").hidden = !mark;
+  $("pin").hidden = !!mark;
+  if (wasHidden !== $("sheet").hidden) layoutPanels();
+  if (mark) {
+    $("done").hidden = true;
+    $("name").textContent = "特殊奇波";
+    const first = new Date(mark.first * 1000).toLocaleTimeString("zh-CN",
+      {timeZone:"Asia/Shanghai", hour:"2-digit", minute:"2-digit", hour12:false});
+    $("details").textContent = "首次发现 " + first + "（北京时间） · 看到 " + mark.hits + " 次"
+      + " · " + (mark.source || "小地图") + " · 约 " + Math.round(mark.radius ?? (mark.edge ? 55 : 8)) + " 米";
+    return;
+  }
+  if (!point) return;
+  const path = iconPath(point);
+  if ($("pin").getAttribute("src") !== path) $("pin").src = path;
+  $("name").textContent = point.name;
+  const distance = state.fix && state.m_per_px ?
+    Math.round(Math.hypot(point.x - state.x, point.y - state.y) * state.m_per_px) : null;
+  $("details").textContent = point.category + (state.read_only ? (" · 坐标 " + Math.round(point.x) + ", " + Math.round(point.y) + (point.sub ? " · "+point.sub : "") + (point.prereq ? " · "+point.prereq : "")) : "") + (distance == null ? "" : " · " + distance + " 米");
+  $("done").hidden = state.read_only || category(point).group === "custom";
+  $("done").textContent = point.done ? "取消完成" : "标记完成";
+  $("done").disabled = pendingAction !== null;
+}
+function select(id) {
+  selected = id;
+  $("actionStatus").hidden = true;
+  updateSheet();
+  needsDraw = true;
+}
+$("close").onclick = () => select(null);
+$("done").onclick = async () => {
+  const point = pois.find(p => p.id === selected);
+  if (!point || pendingAction || expired || !activePage) return;
+  const action = {region:state.region, id:point.id, done:!point.done};
+  pendingAction = action;
+  $("actionStatus").hidden = true;
+  updateSheet();
+  try {
+    await request("/api/done", response => {
+      if (response.status !== 202) throw Error(response.status);
+    }, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(action)
+    });
+    // An accepted action is applied in the next PC UI poll, then sent by SSE.
+    for (let i = 0; i < 3 && !expired && state.region === action.region; i++) {
+      const current = pois.find(p => p.id === action.id);
+      if (!current || current.done === action.done) break;
+      await new Promise(resolve => {
+        finishDoneDelay = resolve;
+        doneTimer = setTimeout(resolve, 250 * (i + 1));
+      });
+      finishDoneDelay = null;
+      await loadPois();
+    }
+    const current = pois.find(p => p.id === action.id);
+    if (state.region === action.region && current && current.done !== action.done) throw Error();
+  } catch {
+    if (!expired && state.region === action.region && selected === action.id) {
+      $("actionStatus").textContent = "未能同步完成状态，请重试";
+      $("actionStatus").hidden = false;
+    }
+  } finally {
+    pendingAction = null;
+    updateSheet();
+  }
+};
+
+function tileLayer(level) {
+  const side = 256 << level, count = SIZE / side, span = side * zoom;
+  const [left, top] = screen(0, 0);
+  const firstX = Math.max(0, Math.floor(-left / span));
+  const firstY = Math.max(0, Math.floor(-top / span));
+  const lastX = Math.min(count - 1, Math.floor((width - left) / span));
+  const lastY = Math.min(count - 1, Math.floor((height - top) / span));
+  for (let y = firstY; y <= lastY; y++) for (let x = firstX; x <= lastX; x++) {
+    const url = "/tiles/" + state.region + "/" + level + "/" + x + "_" + y + ".jpg?v=" + state.tiles;
+    visibleTiles.add(url);
+    const tile = tiles.get(url);
+    if (imageNeedsLoad(tile)) {
+      neededTiles.push(url);
+    } else if (tile.image) {
+      const x1 = Math.round(left + x * span), y1 = Math.round(top + y * span);
+      ctx.drawImage(tile.image, x1, y1, Math.round(left + (x + 1) * span) - x1,
+                    Math.round(top + (y + 1) * span) - y1);
+      tiles.delete(url);
+      tiles.set(url, tile);
+    } else if (tile.missing && level === 0) {
+      ctx.clearRect(Math.round(left + x * span), Math.round(top + y * span),
+        Math.round(left + (x + 1) * span) - Math.round(left + x * span),
+        Math.round(top + (y + 1) * span) - Math.round(top + y * span));
+    }
+  }
+}
+const MAX_RETRY_MS = 30000, REQUEST_TIMEOUT_MS = 7000, TILE_LIMIT = 128;
+const IMAGE_CONCURRENCY = 6, IMAGE_RETRY_MS = 2000;
+
+async function request(url, consume, options = {}, parent) {
+  if (expired) throw Error("Link expired");
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (parent) {
+    if (parent.signal.aborted) abort();
+    else parent.signal.addEventListener("abort", abort);
+  }
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  pendingRequests.set(controller, timer);
+  try {
+    const response = await fetch(url, {...options, signal:controller.signal});
+    if (controller.signal.aborted) throw Error("Request aborted");
+    if (response.status === 403) expireLink();
+    if (expired) throw Error("Link expired");
+    return await consume(response);
+  } finally {
+    clearTimeout(timer);
+    pendingRequests.delete(controller);
+    if (parent) parent.signal.removeEventListener("abort", abort);
+  }
+}
+async function readImage(response) {
+  if (!response.ok) throw Error(response.status);
+  const image = new Image(), src = URL.createObjectURL(await response.blob());
+  try {
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = reject;
+      image.src = src;
+    });
+    return image;
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+async function loadImage(cache, url) {
+  if (tileLoads >= IMAGE_CONCURRENCY) return;
+  const entry = cache.get(url) || {attempts:0};
+  cache.delete(url);
+  cache.set(url, entry);
+  entry.loading = true;
+  entry.retry = 0;
+  tileLoads++;
+  try {
+    entry.image = await request(url, response => response.status === 204 ? null : readImage(response));
+    entry.missing = !entry.image;
+  } catch {
+    const delay = Math.min(MAX_RETRY_MS, IMAGE_RETRY_MS * 2 ** entry.attempts);
+    entry.attempts = Math.min(5, entry.attempts + 1);
+    entry.retry = performance.now() + delay;
+  } finally {
+    entry.loading = false;
+    tileLoads--;
+    needsDraw = true;
+  }
+}
+let imageRetryTimer;
+function imageNeedsLoad(entry) {
+  return !entry || (!entry.loading && !entry.image && !entry.missing && entry.retry <= performance.now());
+}
+function retryImages() {
+  clearTimeout(imageRetryTimer);
+  for (const cache of [tiles, icons]) {
+    for (const entry of cache.values()) {
+      if (!entry.retry) continue;
+      entry.retry = 0;
+      entry.attempts = 0;
+    }
+  }
+  needsDraw = true;
+}
+function scheduleImageRetry() {
+  clearTimeout(imageRetryTimer);
+  let next = Infinity;
+  const now = performance.now();
+  for (const url of visibleTiles) {
+    const entry = tiles.get(url);
+    if (entry && entry.retry > now) next = Math.min(next, entry.retry);
+  }
+  for (const entry of icons.values()) {
+    if (entry.retry > now) next = Math.min(next, entry.retry);
+  }
+  if (next < Infinity) imageRetryTimer = setTimeout(() => { needsDraw = true; }, Math.ceil(next - now) + 10);
+}
+function trimImages(cache, limit, preferred = null) {
+  if (cache.size <= limit) return;
+  if (preferred) {
+    for (const [key, entry] of cache) {
+      if (!entry.loading && !preferred.has(key)) cache.delete(key);
+      if (cache.size <= limit) return;
+    }
+  }
+  for (const [key, entry] of cache) {
+    if (!entry.loading) cache.delete(key);
+    if (cache.size <= limit) return;
+  }
+}
+function loadTile(url) { return loadImage(tiles, url); }
+function trimTiles() {
+  // Retain visible empty tiles too, so a large viewport does not keep requesting them.
+  trimImages(tiles, Math.max(TILE_LIMIT, visibleTiles.size + tileLoads), visibleTiles);
+}
+function drawPins() {
+  const cells = new Set(), [left, top] = screen(0, 0);
+  const spacing = zoom < .25 ? 28 : 23;
+  hits = [];
+  function draw(p) {
+    const meta = category(p);
+    if (state.read_only && !(localFilters.get(p.category) ?? meta.on)) return;
+    if (!state.read_only && zoom < .25 && p.id !== selected && !LANDMARKS.has(meta.group)) return;
+    const gx = p.x * zoom, gy = p.y * zoom;
+    const x = gx + left, y = gy + top;
+    const cell = Math.floor(gx / spacing) + ":" + Math.floor(gy / spacing);
+    if (cells.has(cell)) return;
+    cells.add(cell);
+    if (x < -14 || y < -14 || x > width + 14 || y > height + 14) return;
+    const path = iconPath(p);
+    const entry = icons.get(path);
+    if (!expired && activePage && imageNeedsLoad(entry)) {
+      loadImage(icons, path);
+    }
+    if (entry && entry.image) {
+      icons.delete(path);
+      icons.set(path, entry);
+      const size = state.read_only ? 28 : Math.max(22, entry.image.naturalWidth);
+      ctx.drawImage(entry.image, x - size / 2, y - size / 2, size, size);
+    }
+    else {
+      ctx.fillStyle = p.done ? "#525a67" : meta.color;
+      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.fill();
+    }
+    if (p.id === selected) {
+      ctx.strokeStyle = "#ebc57a";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.stroke();
+    }
+    hits.push({x,y,id:p.id});
+  }
+  const point = selected && pois.find(p => p.id === selected);
+  if (point) draw(point);
+  for (const p of pois) {
+    if (p !== point) draw(p);
+    if (hits.length >= 400) break;
+  }
+  trimImages(icons, ICON_LIMIT);
+}
+const terrainImages = new Map();
+let spanKey = "", mountainSpans = [], spanRetry = 0;
+function syncSpans() {
+  const key = state.route?.length && state.read_only
+    ? "/api/route_spans?region="+encodeURIComponent(state.region)+"&v="+state.route_revision : "";
+  if (key === spanKey || (key && performance.now() < spanRetry)) return;
+  spanKey = key;
+  mountainSpans = [];
+  if (key) jsonRequest(key).then(spans => {
+    if (key === spanKey) { mountainSpans = spans; needsDraw = true; }
+  }).catch(() => {
+    if (key === spanKey) { spanKey = ""; spanRetry = performance.now()+1500; }
+  });
+}
+let terrainVisible = false;
+$("terrainToggle").onclick = () => {
+  terrainVisible = !terrainVisible;
+  $("terrainToggle").setAttribute("aria-pressed", String(terrainVisible));
+  $("terrainLegend").hidden = !terrainVisible;
+  needsDraw = true;
+};
+function drawTerrain() {
+  if (!terrainVisible || !state.read_only) return;
+  const url = "/api/terrain?region=" + encodeURIComponent(state.region);
+  const entry = terrainImages.get(url);
+  if (entry?.image) ctx.drawImage(entry.image, ...screen(0,0), entry.image.width*4*zoom, entry.image.height*4*zoom);
+  else if (imageNeedsLoad(entry)) loadImage(terrainImages,url);
+}
+function drawLiveMap(marker) {
+  ctx.save();
+  const route = state.route || [];
+  ctx.strokeStyle = "#7de4fd";
+  ctx.lineWidth = 2;
+  for (let i=1; i<route.length; i++) {
+    ctx.strokeStyle = i < state.target_index ? "#68818a" : "#7de4fd";
+    ctx.beginPath(); ctx.moveTo(...screen(...route[i-1])); ctx.lineTo(...screen(...route[i])); ctx.stroke();
+  }
+  ctx.strokeStyle = "#ff9a35";
+  ctx.lineWidth = 3;
+  ctx.setLineDash([5,3]);
+  let lastPeak;
+  ctx.fillStyle = "#ff9a35";
+  for (const [a,b] of mountainSpans) {
+    ctx.beginPath(); ctx.moveTo(...screen(...a)); ctx.lineTo(...screen(...b)); ctx.stroke();
+    const [x,y] = screen(...b);
+    if (!lastPeak || Math.abs(x-lastPeak[0])+Math.abs(y-lastPeak[1]) > 84) {
+      ctx.fillText("▲",x+3,y-2); lastPeak = [x,y];
+    }
+  }
+  ctx.setLineDash([]);
+  ctx.font = "bold 17px sans-serif";
+  for (const [kind,x,y] of state.region_events?.[state.region] || []) {
+    const [px,py] = screen(x,y);
+    // 新增的事件类型（窄缝、画面预判、落地等）没有符号时会画出「undefined」：只画认识的，其余跳过。Claude 2026-12-08
+    const mark = ({terrain:"↑",L1:"×1",L2:"×2",L3:"×3",stuck:"!",escape:"↗",narrow:"窄",wall_ahead:"◇",landed:"⇩"})[kind];
+    if (!mark) continue;
+    ctx.fillStyle = kind === "terrain" ? "#ffbd52" : kind === "landed" ? "#7fd0ff" : "#ff5058";
+    ctx.fillText(mark,px+(kind==="escape"?18:5),py-4);
+  }
+  function circle(x,y,r,fill) {
+    ctx.beginPath(); ctx.arc(...screen(x,y), r, 0, 2*Math.PI);
+    if (fill) ctx.fill();
+    ctx.stroke();
+  }
+  const target = route[state.target_index];
+  ctx.fillStyle = "#ffc650";
+  if (target) circle(...target, 6, true);
+  const radius = state.scan_radius_px * zoom;
+  ctx.strokeStyle = "#69dfd9";
+  ctx.fillStyle = "rgba(60,210,205,.1)";
+  if (marker && state.running) circle(marker.x,marker.y,radius,true);
+  const age = state.t - state.last_scan_t;
+  const last = state.scans?.at(-1);
+  if (state.running && last && age >= 0 && age < 2) {
+    ctx.globalAlpha = 1 - age / 2;
+    ctx.lineWidth = 3;
+    circle(last[0],last[1],radius * age / 2,false);
+  }
+  ctx.restore();
+}
+
+function drawSpecialMarks() {
+  ctx.save();
+  ctx.font = "bold 22px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ce8aff";
+  for (const mark of state.special_kibo || []) {
+    ctx.globalAlpha = mark.edge ? .65 : 1;
+    const r = (mark.radius ?? (mark.edge ? 55 : 8)) * zoom / state.m_per_px;
+    if (Number.isFinite(r)) {
+      ctx.beginPath(); ctx.arc(...screen(mark.x,mark.y), r, 0, Math.PI*2);
+      ctx.strokeStyle = "#c382ff"; ctx.stroke();
+    }
+    ctx.fillText(mark.edge ? "☆" : "★", ...screen(mark.x, mark.y));
+  }
+  ctx.restore();
+}
+function drawPlayer(marker) {
+  const trail = state.trail || [];
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = "round";
+  for (let i = 1; i < trail.length; i++) {
+    const end = i === trail.length - 1 && marker ? [marker.x, marker.y] : trail[i];
+    ctx.strokeStyle = "rgba(235,197,122," + i / trail.length + ")";
+    ctx.beginPath(); ctx.moveTo(...screen(...trail[i-1])); ctx.lineTo(...screen(...end)); ctx.stroke();
+  }
+  if (!marker) return;
+  ctx.save();
+  try {
+    ctx.translate(...screen(marker.x, marker.y));
+    ctx.fillStyle = "#f2c46d"; ctx.strokeStyle = "#fff6e0"; ctx.lineWidth = 2;
+    ctx.shadowColor = "#372514"; ctx.shadowBlur = 5;
+    ctx.beginPath();
+    if (marker.heading == null) ctx.arc(0, 0, 7, 0, Math.PI * 2);
+    else {
+      ctx.rotate(marker.heading * Math.PI / 180);
+      ctx.moveTo(0, -15); ctx.lineTo(10, 10); ctx.lineTo(0, 5); ctx.lineTo(-10, 10); ctx.closePath();
+    }
+    ctx.fill(); ctx.stroke();
+  } finally {
+    ctx.restore();
+  }
+}
+function frame(now) {
+  // 先排下一帧：本帧任何一步出错都不会让地图永久卡住。
+  if (expired) return;
+  frameId = requestAnimationFrame(frame);
+  refreshNearbyPois();
+  if (canvas.clientWidth <= 0 || canvas.clientHeight <= 0) return;
+  const nextWidth = canvas.clientWidth, nextHeight = canvas.clientHeight;
+  const ratio = Math.min(window.devicePixelRatio || 1, MAX_DPR,
+    Math.sqrt(MAX_CANVAS_PIXELS / (nextWidth * nextHeight)));
+  if (width !== nextWidth || height !== nextHeight || dpr !== ratio) {
+    const overview = zoom === minZoom();
+    width = nextWidth; height = nextHeight; dpr = ratio;
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
+    if (overview) zoom = minZoom();
+    needsDraw = true;
+  }
+  if (needsDraw || (player && now <= player.now + 225)) {
+    needsDraw = false;
+    const marker = player && markerAt(now);
+    if (following && marker) center(marker.x, marker.y);
+    if (ctx.reset) ctx.reset();
+    ctx.save();
+    try {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      neededTiles = [];
+      visibleTiles.clear();
+      if (state.map_ready) {
+        const level = Math.max(0, Math.min(5, Math.floor(Math.log2(1 / (zoom * dpr)))));
+        const coarse = Math.min(5, level + 2);
+        tileLayer(coarse);
+        if (coarse !== level) tileLayer(level);
+        for (const url of neededTiles) {
+          if (expired || !activePage || tileLoads >= IMAGE_CONCURRENCY) break;
+          loadTile(url);
+        }
+      }
+      trimTiles();
+      drawSpawnLayer();
+      drawTerrain();
+      drawRegions();
+      const zones = state.no_go?.[state.region] || [];
+      $("cityLegend").hidden = zones.length === 0;
+      ctx.save();
+      for (const zone of zones) {
+        ctx.beginPath();
+        zone.polygon.forEach(([x,y],i) => {
+          if (i) ctx.lineTo(...screen(x,y)); else ctx.moveTo(...screen(x,y));
+        });
+        ctx.closePath();
+        ctx.fillStyle = ctx.strokeStyle = "rgba(220,42,52,.28)";
+        ctx.fill();
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 2*zone.margin_m*zoom/state.m_per_px;
+        if (zone.margin_m > 0) ctx.stroke();
+      }
+      ctx.restore();
+      if (!state.read_only) drawSweep();
+      if (!state.read_only) drawPresets();
+      if (!state.read_only) drawPersonalRoutes();
+      drawPins();
+      if (state.read_only || state.scan_radius_px) drawLiveMap(marker);
+      drawPlayer(marker);
+      drawSpecialMarks();
+    } finally {
+      ctx.restore();
+    }
+    scheduleImageRetry();
+  }
+}
+
+function pointer(event) {
+  const bounds = canvas.getBoundingClientRect();
+  return {x:event.clientX - bounds.left, y:event.clientY - bounds.top};
+}
+function pair(a, b) {
+  return {x:(a.x + b.x) / 2, y:(a.y + b.y) / 2, span:Math.hypot(a.x - b.x, a.y - b.y)};
+}
+function cancelTap() {
+  if (tap) clearTimeout(tap.timer);
+  tap = null;
+}
+function resetPointers() {
+  pointers.clear();
+  moving = false;
+  cancelTap();
+}
+canvas.addEventListener("pointerdown", event => {
+  if (expired || event.button !== 0 || pointers.size >= 2) return;
+  try { canvas.setPointerCapture(event.pointerId); } catch { return; }
+  const point = pointer(event);
+  if (!pointers.size) moving = false;
+  pointers.set(event.pointerId, {...point, origin:point});
+  if (pointers.size === 2) { moving = true; cancelTap(); }
+});
+canvas.addEventListener("pointermove", event => {
+  const last = pointers.get(event.pointerId);
+  if (!last) return;
+  const next = {...pointer(event), origin:last.origin};
+  if (pointers.size === 2) {
+    const other = [...pointers].find(([id]) => id !== event.pointerId)[1];
+    const before = pair(last, other), after = pair(next, other);
+    zoomAt(Math.max(1, after.span) / Math.max(1, before.span), before.x, before.y, after.x, after.y);
+  } else if (moving || Math.hypot(next.x - last.origin.x, next.y - last.origin.y) >= 5) {
+    const previous = moving ? last : last.origin;
+    moving = true; cancelTap();
+    center(cx - (next.x - previous.x) / zoom, cy - (next.y - previous.y) / zoom);
+    follow(false);
+  } else return;
+  pointers.set(event.pointerId, next);
+});
+canvas.addEventListener("pointerup", event => {
+  if (!pointers.delete(event.pointerId) || moving) return;
+  const {x,y} = pointer(event), now = performance.now();
+  if (tap && now - tap.now < DOUBLE_TAP_MS && Math.hypot(tap.x - x, tap.y - y) < 25) {
+    cancelTap();
+    zoomAt(1.8, x, y);
+    return;
+  }
+  cancelTap();
+  let nearest = null, distance = 17;
+  for (const hit of hits) {
+    const d = Math.hypot(hit.x - x, hit.y - y);
+    if (d < distance) { nearest = hit.id; distance = d; }
+  }
+  let markDistance = 18;
+  for (const mark of state.special_kibo || []) {
+    const [mx,my] = screen(mark.x, mark.y);
+    const d = Math.hypot(mx-x, my-y);
+    if (d <= markDistance) { nearest = mark.id; markDistance = d; }
+  }
+  tap = {x, y, now, timer:setTimeout(() => {
+    tap = null;
+    select(nearest);
+  }, DOUBLE_TAP_MS)};
+});
+function cancelPointer(event) {
+  if (!pointers.delete(event.pointerId)) return;
+  moving = true;
+  cancelTap();
+}
+canvas.addEventListener("lostpointercapture", cancelPointer);
+canvas.addEventListener("pointercancel", cancelPointer);
+canvas.addEventListener("contextmenu", event => event.preventDefault());
+document.addEventListener("gesturestart", event => event.preventDefault(), {passive:false});
+header.addEventListener("touchmove", event => event.preventDefault(), {passive:false});
+canvas.addEventListener("wheel", event => {
+  event.preventDefault();
+  cancelTap();
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1);
+  const pos = pointer(event);
+  zoomAt(Math.exp(Math.max(-1, Math.min(1, -delta * .002))), pos.x, pos.y);
+}, {passive:false});
+connect();
+frameId = requestAnimationFrame(frame);
+const preview = $("preview"), previewImage = preview.querySelector("img");
+let previewBusy = false, previewStamp = 0, previewUrl, previewSince;
+preview.onclick = () => preview.setAttribute("aria-expanded", preview.getAttribute("aria-expanded") !== "true");
+function updatePreviewBadge() {
+  previewSince ??= performance.now();
+  const seconds = (performance.now() - previewSince) / 1000;
+  preview.querySelector("span").textContent = seconds > 5 ? "画面未更新" :
+    previewStamp ? Math.floor(seconds) + " 秒前" : "等待游戏画面";
+}
+async function pollPreview() {
+  if (preview.hidden || document.visibilityState !== "visible" || expired) return;
+  updatePreviewBadge();
+  if (previewBusy) return;
+  previewBusy = true;
+  try {
+    await request("/api/frame.jpg", async response => {
+      if (response.status !== 200) return;
+      const stamp = Number(response.headers.get("X-Frame-Time"));
+      if (stamp === previewStamp) return;
+      const url = URL.createObjectURL(await response.blob());
+      previewImage.src = url;
+      previewImage.hidden = false;
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = url;
+      previewStamp = stamp;
+      const age = Math.max(0, Date.parse(response.headers.get("Date")) - stamp * 1000);
+      previewSince = performance.now() - age;
+      updatePreviewBadge();
+    }, {cache:"no-store"});
+  } catch { /* 保留最近画面，角标继续计时。 */ }
+  finally { previewBusy = false; }
+}
+setInterval(pollPreview, 1000);
+document.addEventListener("visibilitychange", pollPreview);
+</script>
+</body>
+</html>

@@ -1,0 +1,173 @@
+"""Qt 大地图的本地扫图存档与素素点位适配。"""
+from dataclasses import dataclass
+from functools import lru_cache
+from concurrent.futures import Future, TimeoutError
+from queue import Empty, SimpleQueue
+from threading import Lock
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+from src.kibo.map_service import APMAP_DIR
+
+if str(APMAP_DIR) not in sys.path:
+    sys.path.insert(0, str(APMAP_DIR))
+
+from bsm.mapdata import REGIONS
+from bsm.store import UserStore
+from bsm.sweep import SweepTracker, save_catch_image, schedule_catch_prune
+
+CATEGORIES = {"kiboHabitat": "可捕捉奇波", "boss": "地区首领", "eggNest": "奇波蛋"}
+
+
+@dataclass(frozen=True)
+class SweepPoint:
+    id: str
+    name: str
+    x: float
+    y: float
+    category: str
+
+
+@dataclass(frozen=True, eq=False)
+class SweepIndex:
+    points: tuple
+
+
+@lru_cache(maxsize=12)
+def region_index(data, region):
+    return SweepIndex(tuple(SweepPoint(p.sid, p.name, p.x, p.y, CATEGORIES[p.category])
+                            for p in (data.points if data else ())
+                            if p.region == region and p.category in CATEGORIES))
+
+
+class SweepStore:
+    _shared = None
+    _lock = Lock()
+
+    @classmethod
+    def shared(cls):
+        with cls._lock:
+            if cls._shared is None:
+                cls._shared = cls(legacy=None)
+            return cls._shared
+
+    def uncovered(self, region, points):
+        """任务线程只接收快照；等待 Qt 线程处理完本轮定位事件。"""
+        result = Future()
+        self.requests.put((region, points, result))
+        try:
+            return result.result(timeout=3)
+        except TimeoutError:
+            result.cancel()
+            raise ValueError("请先打开内置大地图或副屏网页，并开启扫图") from None
+
+    def answer_requests(self):
+        while True:
+            try:
+                region, points, result = self.requests.get_nowait()
+            except Empty:
+                return
+            if not result.set_running_or_notify_cancel():
+                continue
+            try:
+                if not self.tracker.enabled:
+                    raise ValueError("请在大地图页开启扫图，以便每圈更新覆盖")
+                result.set_result(tuple(self.tracker.stats(region, points)["uncovered"]))
+            except Exception as exc:
+                result.set_exception(exc)
+
+    def __init__(self, path=APMAP_DIR.parent / "user_data/map_sweep.json",
+                 legacy=APMAP_DIR / "data/user.json"):
+        self.path = Path(path)
+        self.requests = SimpleQueue()
+        raw = {}
+        self.dirty = False
+        try:
+            if self.path.exists():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            else:
+                self.dirty = True
+                if legacy is not None and Path(legacy).is_file():
+                    # UserStore may repair a broken primary, so give it a private copy.
+                    with TemporaryDirectory() as folder:
+                        copy = Path(folder) / "user.json"
+                        shutil.copyfile(legacy, copy)
+                        raw = UserStore(copy).data
+        except (ValueError, OSError, RecursionError):
+            logging.exception("读取扫图存档失败")
+        raw = raw if isinstance(raw, dict) else {}
+        sweep = raw.get("sweep", {})
+        sweep = sweep if isinstance(sweep, dict) else {}
+        self.tracker = SweepTracker.from_data(sweep)
+        self.dirty |= bool(sweep.get("day") and sweep["day"] != self.tracker.day)
+        self.show_spawn = raw.get("show_spawn_range") is True
+        grids = sweep.get("explored", {})
+        if self.tracker.day == sweep.get("day") and isinstance(grids, dict):
+            for region in REGIONS.keys() & grids.keys():
+                self.tracker.grid(region).merge(grids[region])
+        self.pending_deletes = set()
+
+    def flush(self):
+        if not self.dirty:
+            return
+        sweep = self.tracker.to_data()
+        sweep["explored"] = {r: encoded for r, grid in self.tracker.grids.items()
+                             if (encoded := grid.export())}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+        try:
+            tmp.write_text(json.dumps({"sweep": sweep, "show_spawn_range": self.show_spawn},
+                                      ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        for rel in self.pending_deletes.copy():
+            target = self.image_path(rel)
+            if target:
+                target.unlink(missing_ok=True)
+            self.pending_deletes.discard(rel)
+        self.dirty = False
+
+    def image_path(self, rel):
+        # Tracker validates image references in the old "data/catches/..." format.
+        path = Path(rel)
+        if path.parts[:2] == ("data", "catches") and ".." not in path.parts and path.suffix == ".jpg":
+            root = (self.path.parent / "catches").resolve()
+            target = root.joinpath(*path.parts[2:]).resolve()
+            if target.is_relative_to(root):
+                return target
+        return None
+
+    def record_catch(self, fix, catch_id, action, result, frame):
+        tracker = self.tracker
+        entry = next((c for c in tracker.today_catches() if c["id"] == catch_id), None)
+        if entry is None:
+            if action != "new":
+                return None
+            entry = tracker.add_catch(fix.region, fix.x, fix.y, result.name, result.prefix,
+                                      result.shiny, catch_id=catch_id)
+        image = entry["image"]
+        if frame is not None and frame.size:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=self.path.parent) as stage:
+                    rel = save_catch_image(frame, entry["day"], catch_id, fix.region,
+                                           result.name, stage, image)
+                    target = self.image_path(rel)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(Path(stage) / rel, target)
+                    image = rel
+                    schedule_catch_prune(self.path.parent / "catches", target)
+            except OSError:
+                logging.exception("保存抓捕截图失败")
+        tracker.update_catch(catch_id, name=result.name, prefix=result.prefix,
+                             shiny=result.shiny, image=image)
+        self.dirty = True
+        return entry
+

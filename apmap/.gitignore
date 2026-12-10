@@ -1,0 +1,16 @@
+# 地图素材 tiles/poi/native 随安装包分发（主人 2026-12-10）；cache 首次启动自动生成，不分发
+maps/cache/
+# 本地截图样本、AI 协作记录
+samples/
+ai/
+# 个人数据、设置、日志
+data/
+config.json
+!tools/video/config.json
+config.*.tmp
+logs/
+# Python
+__pycache__/
+*.pyc
+# 宣传片成片（体积大，不进仓库）
+promo/

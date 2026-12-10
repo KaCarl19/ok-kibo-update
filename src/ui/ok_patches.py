@@ -1,0 +1,116 @@
+"""对 ok-script 界面的小修补（不改 .venv 里的框架源码）。"""
+
+
+def install_theme_defaults(window_type, cfg):
+    """沿用 ok 的主题切换和保存机制。只在没有主题偏好时提供深色默认值。"""
+    original = window_type._system_accent
+    if getattr(original, "_kibo_theme", False):
+        return
+    saved = cfg._read()
+    if "theme" not in saved and not (saved.get("QFluentWidgets") or {}).get("ThemeMode"):
+        cfg.theme_mode = "dark"  # 启动时只设内存默认值，不写玩家的配置文件
+
+    def accent(window, color_type_name="Accent"):
+        if cfg.theme_mode == "dark" and color_type_name == "Accent":
+            from PySide6.QtGui import QColor
+            return QColor("#38BDF8")
+        return original(window, color_type_name)
+
+    accent._kibo_theme = True
+    window_type._system_accent = accent
+
+
+def number_box_commits_while_typing():
+    """ok 的数字框关了键盘跟踪：打完数字不按回车、直接点「开始」时新值没保存，
+    任务读到的还是旧值（主人填了「从第几段开始」6，实际跑了 5）。打开键盘跟踪，边输入边保存。"""
+    try:
+        from ok.ui.qt.kit.inputs import NumberBox
+    except ImportError:
+        return
+    if getattr(NumberBox, "_kibo_patched", False):
+        return
+    original = NumberBox.__init__
+
+    def __init__(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        spin = getattr(self, "_spin", None)
+        if spin is not None:
+            spin.setKeyboardTracking(True)
+
+    NumberBox.__init__ = __init__
+    NumberBox._kibo_patched = True
+
+
+def apply():
+    number_box_commits_while_typing()
+    from functools import wraps
+    try:  # 网页版/无界面入口也会导入 src.config：没有 Qt 任务页就不打这个补丁
+        from PySide6.QtWidgets import QApplication, QAbstractSpinBox
+        from ok.ui.qt.tasks import tasks_page
+    except Exception:
+        return
+
+    from ok.ui.qt.MainWindow import MainWindow, ui_config
+    install_theme_defaults(MainWindow, ui_config)
+    install_child_game_start()
+    original = tasks_page.start_task
+    if getattr(original, "_kibo_patched", False):
+        return
+
+    @wraps(original)
+    def start_task(task, parent):
+        widget = QApplication.focusWidget()
+        while widget is not None:
+            if isinstance(widget, QAbstractSpinBox):
+                widget.interpretText()
+                break
+            widget = widget.parentWidget()
+        return original(task, parent)
+
+    start_task._kibo_patched = True
+    tasks_page.start_task = start_task
+
+
+def install_child_game_start():
+    from threading import Thread
+    from ok.ui.qt.child_session.child_session_tab import ChildSessionTab
+    from src.kibo.game_launcher import LaunchPaused, RISK
+
+    original = ChildSessionTab._apply_status
+    if getattr(original, "_kibo_patched", False):
+        return
+
+    def apply_status(tab, status):
+        original(tab, status)
+        session = status.get("session")
+        generation = tab._launch_generation
+        key = (generation, session)
+        if (not tab.view.is_connected or not tab._agent_ready or not session
+                or status["agent"].get("session") != session
+                or getattr(tab, "_kibo_prepared", None) == key):
+            return
+        manager = tab.device_manager
+        executor = manager.executor
+        if executor is None or executor.current_task:
+            return
+        task = executor.get_task_by_class_name("KiboRouteTask")
+        if task is None or not task.config.get(RISK):
+            return
+        tab._kibo_prepared = key
+
+        def active():
+            return not tab._disposed and tab._launch_generation == generation and not executor.current_task
+
+        def worker():
+            try:
+                task._prepare_game(manager, active)
+                task.log_info("子会话游戏已进入大世界")
+            except LaunchPaused:
+                pass  # 跑图任务已记录原因
+            except Exception as error:
+                task.log_info(f"子会话游戏准备失败：{error}")
+
+        Thread(target=worker, name="kibo-game-start", daemon=True).start()
+
+    apply_status._kibo_patched = True
+    ChildSessionTab._apply_status = apply_status

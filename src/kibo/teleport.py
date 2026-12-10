@@ -1,0 +1,132 @@
+"""冒险地图配准。scale 表示每个世界像素对应的截图像素数。"""
+from math import dist
+import unicodedata
+
+import cv2
+
+from apmap.bsm.mapdata import SIZE
+from apmap.bsm.render import METERS_PER_PIXEL
+
+
+BORDER_RADIUS = 150  # 世界像素：离场景边界传送点这么近的传送点会把人送进另一个场景（如 新芽山谷「夏露露村」→ 夏露露村场景）
+
+
+def nearest_transfer(data, region, x, y, max_m=150):
+    borders = [(p.x, p.y) for p in data.points if p.region == region and p.category == "transfer"
+               and p.sub == "sceneBorderTransfer"]
+    candidates = (p for p in data.points if p.region == region and p.category == "transfer"
+                  and p.sub in ("transfer", "subTransfer")
+                  and not any(dist((p.x, p.y), b) <= BORDER_RADIUS for b in borders))
+    def distance(p):
+        return dist((x, y), (p.x, p.y))
+
+    point = min(candidates, key=distance, default=None)
+    if point and distance(point) * METERS_PER_PIXEL[region] <= max_m:
+        return point
+    return None
+
+
+def normalized_title(text):
+    return "".join(unicodedata.normalize("NFKC", text).split())
+
+
+def map_header(title, floor):
+    import re
+    title = normalized_title(title)
+    return ("冒险地图" in title or "世界地图" in title
+            or (any(hint in title for hint in ("冒险地", "险地", "新芽山谷", "弗利斯城邦", "夏露露村"))
+                and re.search(r"[0-9]+层", normalized_title(floor)) is not None))
+
+
+def drag_origin(frame, dx, dy):
+    # 在可行拖动范围内优先选局部边缘最少的位置，避开文字及图标。
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame[:, :, :3], cv2.COLOR_BGR2GRAY)
+    candidates = []
+    for cx in (.4, .43, .46):
+        for cy in (.48, .5, .52):
+            x, y = cx-dx/2, cy-dy/2
+            ix, iy = round(x*w), round(y*h)
+            r = max(2, round(.014*h))
+            patch = gray[max(0,iy-r):iy+r, max(0,ix-r):ix+r]
+            candidates.append((cv2.Laplacian(patch, cv2.CV_32F).var(), x, y))
+    return min(candidates)[1:]
+
+
+def titles_match(ocr_text, name):
+    """面板标题（文字识别）和传送点名是否一致：忽略标点空格，容忍识别错一两个字。"""
+    import difflib
+    import re
+    a, b = (re.sub(r"[^\w]", "", normalized_title(t)) for t in (ocr_text, name))
+    if not a or not b:
+        return False
+    return a == b or b in a or difflib.SequenceMatcher(None, a, b).ratio() >= .75
+
+
+def world_to_screen(world_xy, center_world, scale, frame_size):
+    return tuple((v - c) * scale + n / 2 for v, c, n in zip(world_xy, center_world, frame_size))
+
+
+def screen_to_world(screen_xy, center_world, scale, frame_size):
+    return tuple((v - n / 2) / scale + c for v, c, n in zip(screen_xy, center_world, frame_size))
+
+
+def register(screenshot_bgr, map_data, approx_world_xy, scales=None):
+    h, w = screenshot_bgr.shape[:2]
+    if scales is None:
+        scales = [s / 20 * w / 2560 for s in range(10, 41)]
+    x, y = map(round, approx_world_xy)
+    left, top = max(0, x - 900), max(0, y - 900)
+    right, bottom = min(SIZE, x + 900), min(SIZE, y + 900)
+    if right <= left or bottom <= top:
+        return None
+    atlas = cv2.cvtColor(map_data.original_crop(left, top, right, bottom), cv2.COLOR_BGR2GRAY)
+    best = None
+    for scale in scales:
+        # 保留中心地形，缩小低缩放下的取样范围，为搜索平移留出余量。
+        rx = int(min(w * 500 / 2560, 600 * scale))
+        ry = int(min(h * 400 / 1440, 500 * scale))
+        if min(rx, ry) < 2:
+            continue
+        x0, y0 = w // 2 - rx, h // 2 - ry
+        patch = screenshot_bgr[y0:y0 + 2*ry, x0:x0 + 2*rx]
+        template = cv2.resize(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY),
+                              (round(2*rx/scale), round(2*ry/scale)))
+        th, tw = template.shape
+        if th > atlas.shape[0] or tw > atlas.shape[1] or template.std() < 2:
+            continue
+        scores = cv2.matchTemplate(atlas, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+        if score >= .45 and (best is None or score > best[2]):
+            center = left + dx + (w/2-x0)/scale, top + dy + (h/2-y0)/scale
+            best = scale, center, score
+    return best
+
+
+def register_global(screenshot_bgr, map_data, factor=8, scales=None):
+    """不知道画面在哪时，先在整张缩小地图上粗找，再用 register 精配。返回同 register 或 None。"""
+    h, w = screenshot_bgr.shape[:2]
+    small = cv2.cvtColor(map_data.display[factor], cv2.COLOR_BGR2GRAY)
+    if scales is None:
+        scales = [s / 20 * w / 2560 for s in range(10, 41, 2)]
+    rx, ry = int(w * 500 / 2560), int(h * 400 / 1440)
+    x0, y0 = w // 2 - rx, h // 2 - ry
+    gray = cv2.cvtColor(screenshot_bgr[y0:y0 + 2*ry, x0:x0 + 2*rx], cv2.COLOR_BGR2GRAY)
+    best = None
+    for scale in scales:
+        # 屏幕 1 像素 = 1/scale 世界像素 = 1/(scale*factor) 缩小图像素
+        size = (round(2*rx / (scale*factor)), round(2*ry / (scale*factor)))
+        if min(size) < 8:
+            continue
+        template = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        if template.std() < 2 or size[1] > small.shape[0] or size[0] > small.shape[1]:
+            continue
+        scores = cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
+        _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+        if best is None or score > best[0]:
+            center = ((dx + size[0] / 2) * factor + (w/2 - x0 - rx) / scale,
+                      (dy + size[1] / 2) * factor + (h/2 - y0 - ry) / scale)
+            best = score, center
+    if best is None or best[0] < .3:
+        return None
+    return register(screenshot_bgr, map_data, best[1])
