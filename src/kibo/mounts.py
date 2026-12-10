@@ -50,7 +50,7 @@ class WheelReference:
         return cv2.matchTemplate(crop, self.label, cv2.TM_CCOEFF_NORMED)[0,0] >= .80
 SUMMON, LEVEL = "长按空格时长(秒)", "视角放平(像素)"
 UP, DOWN, GAP = "爬升速度(米/秒)", "下降速度(米/秒)", "双击起飞间隔(秒)"
-DEFAULTS = {SUMMON: 1.5, LEVEL: 1100, UP: 8., DOWN: 8., GAP: .5}
+DEFAULTS = {SUMMON: 1.5, LEVEL: 1040, UP: 8., DOWN: 8., GAP: .5}  # 视角放平取开发实测值
 
 
 @dataclass(frozen=True)
@@ -59,6 +59,7 @@ class Slot:
     x: float
     y: float
     orange: bool
+    ground: bool = True  # 右上角绿色（陆地）徽章；绿+橙 = 能跑能飞，只有橙 = 只能飞
 
     def delta(self, width, height):
         return round((self.x - .5) * width), round((self.y - .5) * height)
@@ -76,7 +77,7 @@ def load_wheel(root):
         if not (abs(x - (.5 + .125*math.sin(angle))) < .021
                 and abs(y - (.48 - .211*math.cos(angle))) < .03):
             raise ValueError(f"坐骑格「{name}」不在轮盘对应方向")
-        slots[name] = Slot(name, x, y, "橙" in row["badges"])
+        slots[name] = Slot(name, x, y, "橙" in row["badges"], "绿" in row["badges"])
     name = Path(str(data.get("image", "wheel.png"))).name  # 只接受同目录文件名
     file = root / name
     ref = cv2.imdecode(np.frombuffer(file.read_bytes(), np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -133,8 +134,27 @@ def live_slots(frame):
         slot = Slot(name, .5 + dx*h/w, .48 + dy, True)
         icon = live_icon(frame, slot)
         if icon is not None:
-            slots[name], icons[name] = slot, icon
+            slots[name] = Slot(slot.direction, slot.x, slot.y, True, ground_badge(frame, slot))
+            icons[name] = icon
     return slots, icons
+
+
+def ground_badge(frame, slot):
+    """头像右上角的绿色陆地徽章（在橙色飞行徽章上方）。主人 2026-12-10：要用的坐骑是绿+橙两个都有的。
+    按开发号轮盘截图量的：绿色条纹约 0.016h 宽，分成几段，合计 ≥ 约 60 像素（1080p）。"""
+    h, w = frame.shape[:2]
+    x, y = round(w*slot.x), round(h*slot.y)
+    top, bottom = y - round(.085*h), y - round(.030*h)
+    left, right = x + round(.030*h), x + round(.075*h)
+    if top < 0 or left < 0 or right >= w:
+        return False
+    hsv = cv2.cvtColor(frame[top:bottom, left:right, :3], cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (40,120,120), (85,255,255))
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 60 * (h/1080)**2:
+        return False
+    # 必须是一块小徽章，不能是一大片绿草
+    return bool(np.ptp(xs) <= .024*h and np.ptp(ys) <= .024*h)
 
 
 def live_icon(frame, slot):
@@ -170,9 +190,12 @@ def profile_key(icon):
     return "icon-" + hashlib.sha256(bytes.fromhex(icon)).hexdigest()
 
 
-def profile_order(icons, saved):
+def profile_order(icons, saved, ground=None):
+    """ground：带绿色陆地徽章的方向；给了就跳过只能飞（只有橙色）的格子，1.0 不支持只能飞的坐骑。"""
     result = []
     for slot, icon in icons.items():
+        if ground is not None and slot not in ground:
+            continue
         scores = sorted((icon_distance(icon,row["图标"]),key) for key,row in saved.items()
                         if key.startswith("icon-") and row.get("图标"))
         key = None

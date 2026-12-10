@@ -212,6 +212,9 @@ PROBE_MAX_SECONDS = 22.  # 2026-12-08 19:58：保活后确实在降，但峡谷 
 class KiboRouteTask(AIControlMixin, BaseTask):
     """按路线自动跑图；APbetterMap 提示发现特殊奇波时截图并记录坐标。"""
 
+    ADVANCED = "显示高级设置"
+    BASIC_SETTINGS = ("我已了解键鼠模拟的封号风险", "整图地图", "从第几段开始", "发现后", mounts.USE,
+                      "骑乘方式", "前进键", "切人键", "跑完后补飞(分钟)", "自动关闭每日月卡画面")
     _previous_landing_unlocated = False
     _route_locator = None
     _cross_target = None
@@ -239,7 +242,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "规划最长(分钟)": 5,
             "规划包含首领": False,
             "跑图录像(供分析)": True,
-            "整图地图": "新芽山谷",
+            "整图地图": BOTH_MAPS,  # 开发测试默认两图都跑
             "从第几段开始": 1,
             "仅校准转向": False,
             "循环次数": 1,
@@ -253,7 +256,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "前进键": "w",
             "骑乘方式": "长按空格",
             "长按空格时长(秒)": 1.5,
-            "视角放平(像素)": 1100,
+            "视角放平(像素)": 1040,  # 开发实测稳定值
             "跑完后补飞(分钟)": 20,
             LEVEL_PULSE: 24,
             LEVEL_INTERVAL: 10,
@@ -263,12 +266,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "按需点地校准高度": True,
             "启用避障": True,
             "画面预判撞墙": True,
-            "地势提示(试验)": False,
+            "地势提示(试验)": True,  # 开发实测稳定配置
             "前进效率受阻判定(试验)": False,
             "受阻禁区绕行(试验)": False,
             "地形提前爬升": True,
             AI_SWITCH: False,
-            "巡航离地高度(米)": 40.,
+            "巡航离地高度(米)": 50.,  # 开发实测稳定值（主人 2026-12-10：默认即开发配置）
             "爬升速度(米/秒)": 8.,
             "下降速度(米/秒)": 8.,
             "受阻灵敏度": 0.35,
@@ -294,7 +297,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "前进效率受阻判定(试验)": "连续直飞时，沿朝向的速度持续低于巡航速度的 35% 即按受阻处理。",
             "受阻禁区绕行(试验)": "暂记本段受阻位置，沿来路退回后尝试从侧面绕行，每个航点最多两次。",
             "地形提前爬升": "用已验证地图的地势层估算坡度和前方所需净空。",
-            "巡航离地高度(米)": "默认 40 米，低于 30 米补升，高于 45 米逐步下降。估值随地形和升降速度标定而变。",
+            "巡航离地高度(米)": "默认 50 米，低于目标时补升，高于目标时逐步下降。估值随地形和升降速度标定而变。",
             "我已了解键鼠模拟的封号风险": "自动跑图会模拟键盘和鼠标，可能违反游戏条款。只用地图功能不需要勾选。",
             "自动关闭每日月卡画面": "每天 4 点已购月卡的领取画面会挡住跑图。开启后只点一下关闭；画面里出现购买、充值、续费、价格等字样时一律不点，暂停等你处理。",
             "中途传送最少省时(秒)": "预计节省达到此值才传送，填 0 关闭。",
@@ -325,6 +328,15 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "发现后": {"type": "drop_down", "options": ["记录并继续", "记录并停止"]},
             "骑乘方式": {"type": "drop_down", "options": ["长按空格", "连续跳跃", "不骑乘"]},
         })
+        # 主人 2026-12-10「设置太复杂」：新手只看基本项，其余收进「显示高级设置」开关下面。
+        advanced = [k for k in self.default_config if k not in self.BASIC_SETTINGS and k != self.ADVANCED]
+        self.default_config[self.ADVANCED] = False
+        ordered = {k: self.default_config[k] for k in self.BASIC_SETTINGS if k in self.default_config}
+        ordered.update({k: v for k, v in self.default_config.items() if k not in ordered})
+        self.default_config.clear()
+        self.default_config.update(ordered)
+        self.config_description[self.ADVANCED] = "调试、标定和手动微调项。不清楚用途时保持关闭，默认值就是开发测试的稳定配置。"
+        self.config_type[self.ADVANCED] = {"sub_configs": {True: advanced}}
         self.book = RecordBook()
         self._holding = False
         self._ai_on = False
@@ -485,7 +497,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
             def inspect(frame):
                 boxes = read_text(frame)
-                world = self._world_hud(frame) and detect_minimap(frame) is not None
+                world = detect_minimap(frame) is not None and (
+                    self._world_hud(frame) or launch.world_text([b.name for b in boxes]))
                 return launch.decision(boxes, world, self.config.get(launch.PAID),
                                        self.config.get(launch.MONTHLY) is True)
 
@@ -510,7 +523,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     agent.call("click", x=x, y=y)
 
                 launch.prepare(manager, session, check, inspect, click, read_text=read_text,
-                               press_launcher=press_launcher)
+                               press_launcher=press_launcher, notify=self.log_info)
             except launch.LaunchPaused as error:
                 self.info_set("游戏准备", str(error))
                 self.log_info(f"游戏准备暂停：{error}")
@@ -1334,7 +1347,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         slots, reference = wheel
         icons = reference.icons
         saved = mounts.read_params(root)
-        for _, direction, key in mounts.profile_order(icons, saved):
+        ground = {d for d, slot in slots.items() if slot.ground}
+        self.log_info("轮盘里能跑能飞（绿+橙图标）的坐骑格：" + ("、".join(d for d in mounts.DIRECTIONS if d in ground) or "无"))
+        if not ground:
+            raise RuntimeError("轮盘里没有同时带绿色（陆地）和橙色（飞行）图标的坐骑，请放一只进轮盘")
+        for _, direction, key in mounts.profile_order(icons, saved, ground):
             slot = slots[direction]
             row = saved.get(key, {})
             cfg = mounts.effective(self.config, row)
@@ -1419,38 +1436,25 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             try:
                 return self._auto_mount(state, root)
             except BaseException as error:
-                self._mount_params = None
-                self._fly_only = False
-                if self._child is not None:
-                    self._child.call("release_all")
-                else:
-                    for key in tuple(self._pressed):
-                        self._force_release(key)
-                self._pressed.clear()
-                self._holding = False
-                if not isinstance(error, (RuntimeError, ValueError, mounts.Unconfirmed)):
-                    raise
-                # 首次安装的玩家多半卡在这里（2026-12-10 新号、玩家日志）：自动选坐骑失败不停跑，
-                # 改用当前坐骑（长按空格召唤），召唤后按提示认出能不能落地。Claude
-                self.log_info(f"自动选坐骑没成功（{error}），本轮直接用当前坐骑")
+                self._mount_fallback(error, "自动选坐骑")
                 return False
-        wheel = mounts.load_wheel(root)
-        slots, _ = wheel
         batch = self.config.get(mounts.BATCH)
+        if not batch:
+            if self.config.get("骑乘方式") == "不骑乘":
+                raise ValueError("指定坐骑格时请启用骑乘方式")
+            try:
+                return self._use_slot(state, root, self.config[mounts.USE])
+            except BaseException as error:
+                self._mount_fallback(error, f"换到坐骑格「{self.config[mounts.USE]}」")
+                return False
+        wheel = self._load_or_read_wheel(state, root)
+        slots, _ = wheel
         names = (mounts.calibration_slots(slots, self.config.get(mounts.SLOTS, "")) if batch
                  else [self.config[mounts.USE]])
         saved = mounts.read_params(root)
         params = {d: mounts.effective(self.config, saved.get(d, {})) for d in names}
         if any(d not in slots for d in names):
             raise ValueError("使用坐骑格未放入轮盘")
-        if not batch:
-            if self.config.get("骑乘方式") == "不骑乘":
-                raise ValueError("指定坐骑格时请启用骑乘方式")
-            hint = self._switch_mount(state, wheel, slots[names[0]], params[names[0]])
-            self._fly_only = bool(saved.get(names[0], {}).get("只能飞", getattr(self, "_fly_only", False) is True))
-            if hint == "空中":
-                self._level_camera()
-            return False
         if any(p[mounts.LEVEL] < 1 for p in params.values()):
             raise ValueError("逐只标定需要正的视角放平像素数")
         if not state().located:
@@ -1479,6 +1483,45 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         self.log_info(f"已标定 {len(names) - len(failed)} 个坐骑格，结果存于 {root}"
                       + (f"；失败：{'、'.join(failed)}" if failed else ""))
         return True
+
+    def _load_or_read_wheel(self, state, root):
+        """开发机有手工记录的 wheel.json；安装版没有，直接按住 T 读当前轮盘（2026-12-10 实测报错）。Claude"""
+        if (root / "wheel.json").is_file():
+            try:
+                return mounts.load_wheel(root)
+            except (OSError, ValueError, KeyError) as error:
+                self.log_info(f"手工轮盘记录不可用（{error}），改为读取当前轮盘")
+        return self._inspect_mount_wheel(state)
+
+    def _use_slot(self, state, root, direction):
+        wheel = self._load_or_read_wheel(state, root)
+        slots, _ = wheel
+        if direction not in slots or not slots[direction].orange:
+            raise ValueError(f"轮盘「{direction}」格没有飞行坐骑")
+        if not slots[direction].ground:
+            raise ValueError(f"轮盘「{direction}」格的坐骑只能飞（没有绿色陆地图标），暂不支持")
+        saved = mounts.read_params(root)
+        params = mounts.effective(self.config, saved.get(direction, {}))
+        hint = self._switch_mount(state, wheel, slots[direction], params)
+        self._fly_only = bool(saved.get(direction, {}).get("只能飞", getattr(self, "_fly_only", False) is True))
+        if hint == "空中":
+            self._level_camera()
+        return False
+
+    def _mount_fallback(self, error, what):
+        """选坐骑失败不停跑：松开按键，改用当前坐骑（长按空格召唤，召唤后按提示认出能否落地）。"""
+        self._mount_params = None
+        self._fly_only = False
+        if self._child is not None:
+            self._child.call("release_all")
+        else:
+            for key in tuple(self._pressed):
+                self._force_release(key)
+        self._pressed.clear()
+        self._holding = False
+        if not isinstance(error, (RuntimeError, ValueError, OSError, mounts.Unconfirmed)):
+            raise error
+        self.log_info(f"{what}没成功（{error}），本轮直接用当前坐骑")
 
     def _wheel_takeoff(self, hint, cfg):
         # 刚换上的坐骑 1–3 秒后提示才稳定（右下格 10:20 实跑：未等到「起飞」提示就放弃）。Claude 2026-12-10
@@ -1575,13 +1618,22 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if self._cannot_mount_here():
                 return self._mount_failed(MOUNT_DENIED)
             self.sleep(.6)
+            # 骑乘状态来自定位线程，比画面慢半拍（测试安装 2026-12-10：0.9 秒时还没更新，整段被误判跳过）：最多再等 3 秒。
+            for _ in range(6):
+                if self._mounted() is True:
+                    break
+                self.sleep(.5)
             if self._mounted() is not True:
                 # 小地图认不出这只坐骑、但右下提示已是飞行中：只能飞的坐骑暂不支持（主人 2026-12-10），
-                # 不能当成窄缝反复「下马→召唤」（新号实测无限循环）。Claude
+                # 不能当成窄缝反复「下马→召唤」（新号实测无限循环）。连续两次都这样才下结论。Claude
                 if self._wheel_hud() == "空中":
-                    raise RuntimeError("当前坐骑暂不支持（只能飞、无法落地的坐骑会在后续版本适配）："
-                                       "请在骑乘轮盘里换成能跑能飞的坐骑后再开跑")
+                    self._unknown_air = getattr(self, "_unknown_air", 0) + 1
+                    if self._unknown_air >= 2:
+                        self._unknown_air = 0
+                        raise RuntimeError("当前坐骑暂不支持（只能飞、无法落地的坐骑会在后续版本适配）："
+                                           "请在骑乘轮盘里换成能跑能飞的坐骑后再开跑")
                 return self._mount_failed(MOUNT_FAILED)
+            self._unknown_air = 0
             self._mount_fail_streak = 0
             if self._mounted() is True:
                 # 刚从地面召唤出来就是「空中」提示 = 只能飞的坐骑（贴地也不出现「起飞」）。
@@ -3655,6 +3707,30 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 pass
         return super().log_info(message, *args, **kwargs)
 
+    # 旧版默认值 → 开发实测稳定值。只改仍是旧默认的项，玩家自己改过的不动；每个安装只迁移一次。Claude 2026-12-10
+    STABLE_DEFAULTS = {"巡航离地高度(米)": (40., 50.), "视角放平(像素)": (1100, 1040), "地势提示(试验)": (False, True)}
+    DEFAULTS_MARK = Path(__file__).resolve().parents[2] / "user_data" / "defaults_v1.0.4"
+
+    def _migrate_defaults(self, mark=None):
+        mark = Path(mark or self.DEFAULTS_MARK)
+        if mark.exists():
+            return []
+        changed = []
+        for key, (old, new) in self.STABLE_DEFAULTS.items():
+            if key in self.config and self.config.get(key) == old:
+                self.config[key] = new
+                changed.append(key)
+        # 调试实验开关现在收在「显示高级设置」里；之前误开的会让跑图一开始就停（测试安装实测「低头测高」），统一关掉一次。
+        for key in list(self.config.keys()):
+            if key.endswith("(调试)") and self.config.get(key) is True:
+                self.config[key] = False
+                changed.append(key)
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text("ok", encoding="utf-8")
+        if changed:
+            self.log_info("已换成开发实测的稳定设置：" + "、".join(changed))
+        return changed
+
     def _default_route_source(self):
         """旧版默认「路线文件」且没选文件，开跑即报「无法读取路线文件」（玩家日志 2026-12-10）：改为整图全覆盖。Claude"""
         if self.config.get("路线来源") == "路线文件" and not str(self.config.get("路线文件") or "").strip():
@@ -3668,6 +3744,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self.log_info("自动跑图会模拟键鼠：请先在任务设置里勾选「我已了解键鼠模拟的封号风险」", notify=True)
             return
         self._mount_params = None
+        self._migrate_defaults()
         self._default_route_source()
         from src.kibo.map_service import MapService, uses_child_session
         if uses_child_session():
@@ -3965,7 +4042,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                                       egg_points[sample.region], lambda x,y: grid.point(x,y)[0])
 
             settings = _flight_settings(self)
-            flight = FlightHeight(float(self.config.get("巡航离地高度(米)", 40)),
+            flight = FlightHeight(float(self.config.get("巡航离地高度(米)", 50)),
                                   float(settings.get(mounts.UP, 8)), float(settings.get(mounts.DOWN, 8)))
             # 接手已经在飞的坐骑时，避免将未知高度当作地面再整段起飞。
             flight.height = flight.target

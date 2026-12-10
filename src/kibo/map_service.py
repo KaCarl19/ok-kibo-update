@@ -55,9 +55,10 @@ def desktop_capture(app, source=ok_capture):
     玩家反馈（2026-12-10，2560×1440）：ok 截图里小地图正常、离线能定位，但定位线程一直认不出——
     旧做法用 mss 截桌面，独占全屏、窗口遮挡或缩放时会截到黑屏或错位。ok 的窗口截图连上时直接用同一帧，
     只读画面；连不上时退回原来的桌面截图。Claude"""
-    if source() is None:
+    from bsm.capture import HAS_MSS, ExternalFrameCapture
+    if source() is None and HAS_MSS:
         return app.Capture()
-    from bsm.capture import ExternalFrameCapture
+    # 安装包没有 mss：一律用 ok 截图，ok 还没连上游戏时这一帧为空，下个周期再读。
 
     def read():
         method = source()

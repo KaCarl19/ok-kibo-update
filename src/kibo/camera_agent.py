@@ -49,6 +49,20 @@ def vk_code(key) -> int:
     raise ValueError(f"不支持的按键：{key}")
 
 
+
+def runtime_pythonw(project_dir):
+    """和当前 ok-kibo 同一个 Python 的 pythonw.exe。
+
+    安装版的 Python 在 data/apps/ok-kibo/python/，没有 .venv（1.0.3 实测子会话输入助手因此启动失败，
+    报 FileNotFoundError）。开发环境的 sys.executable 就在 .venv/Scripts 里。Claude 2026-12-10"""
+    import sys
+    here = Path(sys.executable).resolve().parent
+    for candidate in (here / "pythonw.exe", Path(project_dir) / ".venv" / "Scripts" / "pythonw.exe",
+                      here / "python.exe"):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError("找不到 pythonw.exe，无法启动子会话输入助手")
+
 class SendInputBackend:
     """真正发键鼠（只在子会话里的助手进程使用）。"""
 
@@ -424,13 +438,13 @@ class ChildInputClient:
         line, self.buf = self.buf.split(b"\n", 1)
         return json.loads(line)
 
-    def _launch(self):
+    def _launch(self):  # noqa: D401
         if self.agent_factory is None:
             from ok.child_session.client import AgentClient
             agent = AgentClient(str(self.project_dir))
         else:
             agent = self.agent_factory()
-        pythonw = self.project_dir / ".venv" / "Scripts" / "pythonw.exe"
+        pythonw = runtime_pythonw(self.project_dir)
         script = Path(__file__).resolve()
         agent.call("launch", path=str(pythonw), args=f'"{script}"', cwd=str(self.project_dir))
 

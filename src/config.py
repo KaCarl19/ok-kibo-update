@@ -25,7 +25,7 @@ def launcher_for(path):
     return str(found) if found else None
 
 
-version = "v1.0.3"
+version = "v1.0.4"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -157,7 +157,7 @@ config = {
     },
     'version': version, #版本
     'my_app': ['src.globals', 'Globals'], #可选. 全局单例对象, 可以存放加载的模型, 使用og.my_app调用
-    'custom_tabs': [['src.ui.MapTab', 'MapTab'], ['src.ui.ChildAppsTab', 'ChildAppsTab']],
+    'custom_tabs': [['src.ui.GuideTab', 'GuideTab'], ['src.ui.MapTab', 'MapTab'], ['src.ui.ChildAppsTab', 'ChildAppsTab']],
     'onetime_tasks': [  # 用户点击触发的任务
         ["src.tasks.KiboRouteTask", "KiboRouteTask"],
         ["src.tasks.AIControlTask", "AIControlTask"],

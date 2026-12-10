@@ -7,6 +7,13 @@ import cv2
 import numpy as np
 
 CACHE = Path(__file__).resolve().parents[2] / "user_data/terrain"
+# 随安装包发布的地势网格（只有地图几何）；本机没生成过时用它，安装版才和开发测试一样有地势提示（Claude 2026-12-10）
+BUNDLED = Path(__file__).resolve().parents[2] / "assets/terrain"
+
+
+def grid_file(region):
+    local = CACHE / f"{region}.npz"
+    return local if local.is_file() else BUNDLED / f"{region}.npz"
 STEP = 4
 UNKNOWN = 255
 
@@ -90,7 +97,7 @@ def approved(region):
     if region not in ("xysg","fls","xll"):
         return None
     try:
-        with np.load(CACHE / f"{region}.npz") as data:
+        with np.load(grid_file(region)) as data:
             if bool(data["approved"]):
                 return Terrain(data["levels"], data["rock"])
     except (OSError, ValueError, KeyError):
@@ -104,7 +111,7 @@ def height_levels(region):
     if region not in ("xysg","fls","xll"):
         return None
     try:
-        with np.load(CACHE / f"{region}.npz") as data:
+        with np.load(grid_file(region)) as data:
             return Terrain(data["levels"], data["rock"])
     except (OSError, ValueError, KeyError):
         return None
@@ -113,7 +120,7 @@ def height_levels(region):
 def display_grid(region):
     if region in ("xysg", "fls", "xll"):
         try:
-            with np.load(CACHE / f"{region}.npz") as data:
+            with np.load(grid_file(region)) as data:
                 return Terrain(data["levels"], data["rock"])
         except (OSError, ValueError, KeyError):
             pass

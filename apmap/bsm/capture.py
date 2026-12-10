@@ -330,10 +330,23 @@ def stable_circle(previous, current):
     return current
 
 
+try:
+    from mss.exception import ScreenShotError
+    HAS_MSS = True
+except ImportError:  # ok-kibo 安装包不带 mss：子会话/ok 截图都不需要它（2026-12-10 安装版定位全挂）
+    HAS_MSS = False
+
+    class ScreenShotError(Exception):
+        pass
+
+
 class Capture:
     def __init__(self):
-        import mss
-        self.screen_factory = mss.mss
+        if HAS_MSS:
+            import mss
+            self.screen_factory = mss.mss
+        else:
+            self.screen_factory = None
         self.screen = None
         self.retry_screen_at = 0
         self.screen_backoff = .5
@@ -564,7 +577,6 @@ class Capture:
             left, top = left + x, top + y
         if self.occluded(left, top, width, height):
             return None
-        from mss.exception import ScreenShotError
         try:
             return self._grab(dict(left=left, top=top, width=width, height=height))
         except ScreenShotError:
@@ -574,8 +586,7 @@ class Capture:
         return foreground() == hwnd
 
     def grab(self, now, calibrating=lambda: None, *, defer_recovery=False):
-        from mss.exception import ScreenShotError
-        if now < self.retry_screen_at:
+        if now < self.retry_screen_at or self.screen_factory is None:
             return None, "抓屏失败"
         try:
             if self.screen is None:

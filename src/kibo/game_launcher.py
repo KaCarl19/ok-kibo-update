@@ -16,6 +16,17 @@ class LaunchPaused(Exception):
     """结束本次准备，保留现场。"""
 
 
+WORLD_WORDS = ("编队", "骑乘", "开启骑乘轮盘", "星结奇波", "唤回奇波", "动作表情")
+
+
+def world_text(names):
+    """技能栏被跟随的奇波或景物挡住时（2026-12-10 实测卡 3 分钟），用大世界界面才有的文字判断：
+    右侧「编队 / 骑乘 / 开启骑乘轮盘 / 星结奇波 / 动作表情」至少认出三项。只读画面文字。
+    不看左上角 Esc：实测会被读成「Eso」。"""
+    names = [name.replace(" ", "").strip() for name in names]
+    return sum(any(word in name for name in names) for word in WORLD_WORDS) >= 3
+
+
 def decision(boxes, world, allow_paid=False, close_monthly=False):
     names = [box.name.replace(" ", "").strip() for box in boxes]
     text = "\n".join(names)  # 分隔各框，避免「10」+「元素…」拼出假价格。
@@ -77,7 +88,73 @@ def decision(boxes, world, allow_paid=False, close_monthly=False):
     return "未知", None
 
 
-def game_path(manager):
+def _game_in(folder, depth=2):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    for level in range(depth + 1):
+        for name in ("AzurPromilia.exe", "AzurPromiliaJP.exe"):
+            found = sorted(folder.glob("/".join(["*"] * level + [name])))
+            if found:
+                return found[0]
+    return None
+
+
+def installed_games(read_uninstall=None):
+    """从卸载信息找已安装的游戏（只读注册表）。返回 [(游戏 exe, 是否官方启动器版)]，官方版在前。
+    新装的 ok 没连过游戏，设备里没有路径（2026-12-10 测试安装实测「未找到设备记录的游戏程序路径」）。Claude"""
+    rows = (read_uninstall or _read_uninstall)()
+    official, other = [], []
+    for name, location, icon, uninstall in rows:
+        text = f"{name}{location}{icon}{uninstall}"
+        if not any(word in text for word in ("蓝色星原", "AzurPromilia")):
+            continue
+        if icon and Path(icon.split(",")[0].strip('"')).name.lower() == LAUNCHER_NAME:
+            root = Path(location) if location else Path(icon.strip('"')).parent.parent
+            game = _game_in(root)
+            if game is not None:
+                official.append((game, True))
+        elif uninstall:
+            folder = Path(uninstall.strip('"').split('" ')[0]).parent
+            game = _game_in(folder, 0)
+            if game is not None:
+                other.append((game, False))
+    seen, result = set(), []
+    for game, is_official in official + other:
+        if str(game).lower() not in seen:
+            seen.add(str(game).lower())
+            result.append((game, is_official))
+    return result
+
+
+def _read_uninstall():
+    import winreg
+    rows = []
+    keys = ((winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
+    for hive, path in keys:
+        try:
+            root = winreg.OpenKey(hive, path)
+        except OSError:
+            continue
+        with root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as key:
+                        def value(name):
+                            try:
+                                return str(winreg.QueryValueEx(key, name)[0])
+                            except OSError:
+                                return ""
+                        rows.append((value("DisplayName"), value("InstallLocation"),
+                                     value("DisplayIcon"), value("UninstallString")))
+                except OSError:
+                    continue
+    return rows
+
+
+def game_path(manager, find_installed=installed_games):
     devices = list(manager.device_dict.values())
     paths = [manager.config.get("pc_full_path"), *(d.get("full_path") for d in devices)]
     for value in paths:
@@ -85,7 +162,16 @@ def game_path(manager):
             path = Path(value)
             if path.is_absolute() and path.name.lower() in GAME_NAMES and path.is_file():
                 return path
-    raise LaunchPaused("未找到设备记录的游戏程序路径")
+    try:
+        found = find_installed()
+    except Exception:
+        found = []
+    for game, official in found:
+        if official and launcher_path(game) is not None:
+            return game
+    if found:
+        raise LaunchPaused("只找到 WeGame 版游戏：请先在 WeGame 里启动游戏并进入大世界，再开跑")
+    raise LaunchPaused("没找到游戏：请先用官方启动器打开一次游戏并进入大世界，再开跑")
 
 
 # 游戏要求从官方启动器启动（直接运行 exe 会提示「请使用启动器启动游戏」，主人 2026-12-10：不能绕过启动器）。
@@ -176,10 +262,12 @@ def save_shot(frame):
         (folder / f"{time.time_ns()}.jpg").write_bytes(image.tobytes())
 
 
-def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None, sleep=time.sleep):
+def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None, sleep=time.sleep,
+            notify=None):
     agent = manager.child_session_client()
     launched = False
     next_shot = 0
+    next_note = time.monotonic() + 10
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         check()
@@ -205,6 +293,9 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                 if state == "未知" and time.monotonic() >= next_shot:
                     save_shot(frame)
                     next_shot = time.monotonic() + 15
+                if notify is not None and time.monotonic() >= next_note:
+                    notify("还没认出大世界画面：请关掉菜单/地图/对话，回到能看到小地图的大世界（最多等 3 分钟）")
+                    next_note = time.monotonic() + 30
                 if box is not None and info.get("foreground"):
                     h, w = frame.shape[:2]
                     # decision 里写死的兜底坐标按 1920×1080 给出（base），按实际分辨率换算。Claude
