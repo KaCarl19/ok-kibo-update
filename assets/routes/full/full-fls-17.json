@@ -1,0 +1,155 @@
+{
+  "source": "planned",
+  "name": "full-fls-17",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2195.11,
+      "y": 2041.26,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2237.72,
+      "y": 2317.34,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2190.21632,
+      "y": 2430.76,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2237.72,
+      "y": 2317.34,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2307.8578047228157,
+      "y": 2566.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2123.8578047228157,
+      "y": 2842.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1985.8578047228157,
+      "y": 2934.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1608.9441886227403,
+      "y": 3033.332107718506,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1985.8578047228157,
+      "y": 2934.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1850.2467525467744,
+      "y": 2749.9267525467744,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1983.6978301778777,
+      "y": 2697.115592825342,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1850.2467525467744,
+      "y": 2749.9267525467744,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1985.8578047228157,
+      "y": 2934.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1985.8578047228157,
+      "y": 3164.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1939.8578047228157,
+      "y": 3210.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1755.8578047228157,
+      "y": 3624.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1847.8578047228157,
+      "y": 3670.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2077.8578047228157,
+      "y": 3670.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2445.8578047228157,
+      "y": 3578.5816,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2566.14,
+      "y": 3568.32,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2559.4266666666667,
+      "y": 3443.6733333333336,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

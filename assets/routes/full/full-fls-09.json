@@ -1,0 +1,78 @@
+{
+  "source": "planned",
+  "name": "full-fls-09",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4256.33,
+      "y": 4179.23,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4348.33,
+      "y": 4225.23,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4394.33,
+      "y": 4271.23,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4623.78,
+      "y": 4954.92,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4280.82,
+      "y": 4585.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4151.81,
+      "y": 4767.33,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3886.93,
+      "y": 5019.39,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3510.96,
+      "y": 4808.79,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3478.38,
+      "y": 4591.76,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3421.8226530612246,
+      "y": 4408.275918367347,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

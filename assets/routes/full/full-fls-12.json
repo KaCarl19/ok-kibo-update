@@ -1,0 +1,22 @@
+{
+  "source": "planned",
+  "name": "full-fls-12",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4255.91,
+      "y": 5765.82,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4462.28,
+      "y": 6510.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

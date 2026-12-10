@@ -1,0 +1,36 @@
+{
+  "source": "planned",
+  "name": "full-fls-07",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4256.33,
+      "y": 4179.23,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4210.33,
+      "y": 3857.2299999999996,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4298.21,
+      "y": 3702.57,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3904.77,
+      "y": 3850.26,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

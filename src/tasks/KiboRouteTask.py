@@ -2571,11 +2571,24 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         return True
 
     def _full_segments(self, region):
-        """某张图的全部分段文件；没有就用 tools/plan_full.py 生成。"""
+        """某张图的全部分段文件；没有就先用安装包自带的实测路线，源码环境再用 tools/plan_full.py 生成。"""
         import importlib.util
+        import shutil
         from pathlib import Path
-        folder = Path(__file__).resolve().parents[2] / "user_data" / "routes"
+        root = Path(__file__).resolve().parents[2]
+        folder = root / "user_data" / "routes"
         files = sorted(folder.glob(f"full-{region}-*.json"))
+        bundled = sorted((root / "assets" / "routes" / "full").glob(f"full-{region}-*.json"))
+        if not files and bundled:
+            # 安装包不带 tools/ 和本机跑图统计（玩家反馈「找不到 plan_full.py」，Claude 2026-12-10），
+            # 首次整图跑用随包发布的实测路线；之后的优化结果仍写在 user_data/routes。
+            folder.mkdir(parents=True, exist_ok=True)
+            for f in bundled:
+                shutil.copy2(f, folder / f.name)
+            self.log_info(f"使用安装包自带的 {region} 整图路线（{len(bundled)} 段）")
+            files = sorted(folder.glob(f"full-{region}-*.json"))
+        if not files and not (root / "tools" / "plan_full.py").is_file():
+            raise ValueError("找不到整图路线：安装包缺少 assets/routes/full，请重新安装最新版")
         if not files:
             self.log_info(f"还没有 {region} 的整图路线，正在规划（约几十秒）…")
             spec = importlib.util.spec_from_file_location(

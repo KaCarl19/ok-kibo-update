@@ -15,7 +15,7 @@ from src.ui import ok_patches
 
 ok_patches.apply()
 
-version = "v1.0.1"
+version = "v1.0.2"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {

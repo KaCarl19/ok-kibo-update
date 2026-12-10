@@ -1,0 +1,29 @@
+{
+  "source": "planned",
+  "name": "full-xysg-05",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 5202.86,
+      "y": 5281.73,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4898.64,
+      "y": 5539.67,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4542.055,
+      "y": 6032.950000000001,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

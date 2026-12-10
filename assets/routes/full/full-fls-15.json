@@ -1,0 +1,64 @@
+{
+  "source": "planned",
+  "name": "full-fls-15",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2195.11,
+      "y": 2041.26,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2469.4024324324323,
+      "y": 2611.5372972972973,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2607.4024324324323,
+      "y": 2565.5372972972973,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2718.29,
+      "y": 2621.41,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2640.85,
+      "y": 2859.42,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2369.9544071746577,
+      "y": 3097.042169822122,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2640.85,
+      "y": 2859.42,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2846.33,
+      "y": 2269.41,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

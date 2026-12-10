@@ -1,0 +1,106 @@
+{
+  "source": "planned",
+  "name": "full-xysg-09",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2508.16,
+      "y": 4147.14,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2327.2725,
+      "y": 4232.485,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2941.7425000000003,
+      "y": 4237.8875,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2810.37,
+      "y": 4501.12,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2002.91,
+      "y": 4623.832380952381,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1780.8747916666669,
+      "y": 4460.201666666667,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1515.44,
+      "y": 4705.33,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1539.23,
+      "y": 4404.59,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1351.13,
+      "y": 3985.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1412.138125,
+      "y": 3586.47625,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1579.1726134252197,
+      "y": 3308.0061904761906,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2014.6438095238095,
+      "y": 2856.71738657478,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1512.3,
+      "y": 2622.05,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1322.42,
+      "y": 2863.2976190476193,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "source": "planned",
+  "name": "full-xysg-04",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4455.55,
+      "y": 5230.02,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4662.95,
+      "y": 5075.08,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4665.802385321101,
+      "y": 5548.681192660551,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5175.24,
+      "y": 6330.89,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5099.902222222223,
+      "y": 6143.694444444444,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5329.712380952381,
+      "y": 5914.306666666666,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5640.93,
+      "y": 6083.45,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

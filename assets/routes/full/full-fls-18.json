@@ -1,0 +1,29 @@
+{
+  "source": "planned",
+  "name": "full-fls-18",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2449.83,
+      "y": 5034.08,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2403.83,
+      "y": 4436.08,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2315.885294117647,
+      "y": 4364.220196078431,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ]
+}

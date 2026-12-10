@@ -37,7 +37,9 @@ class RouteOptimizer:
         return self.routes / "staging" / region
 
     def start(self, region):
-        """后台开始优化这张图；已经在跑就不重复开。"""
+        """后台开始优化这张图；已经在跑就不重复开。安装包不带 tools/plan_full.py，不优化。"""
+        if not (self.root / "tools" / "plan_full.py").is_file():
+            return False
         if (self.staging(region) / "READY").is_file():
             return False
         job = self.jobs.get(region)
