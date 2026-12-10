@@ -13,8 +13,7 @@ profiles:
     show_add_defender: true
     update: # update packages (package_update in build.yml): MirrorChyan first, needs the user's CDK to download
       sources:
-        - type: mirrorchyan
-          rid: "ok-kibo"
+        # Mirror酱 暂缓接入（2026-12-10 官方答复项目尚早），拿到 rid 后再加回 mirrorchyan 源
         - type: github
           repo: "KaCarl19/ok-kibo"
     # PYTHONPATH: "your/default/path" # Optional, will be "" if missing

@@ -1,5 +1,13 @@
 import os
 
+# 1.0.0 安装包实测：部分电脑的 Windows 根证书不全，检查更新访问 GitHub 报 CERTIFICATE_VERIFY_FAILED。
+# 补上 certifi 的根证书（Windows 系统证书仍会一并加载）；玩家自己设了 SSL_CERT_FILE 时不覆盖。
+try:
+    import certifi
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+except ImportError:
+    pass
+
 import numpy as np
 from ok import ConfigOption
 
@@ -7,7 +15,7 @@ from src.ui import ok_patches
 
 ok_patches.apply()
 
-version = "v1.0.0"
+version = "v1.0.1"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -90,10 +98,7 @@ config = {
     # 子会话：游戏在本机嵌套远程桌面会话里跑，截图和键鼠都在子会话内完成，不占用主人的鼠标键盘。
     # 截图方式选 ChildSession 才生效；登录密码由玩家自己在「子会话」页输入（存 Windows 凭据管理器）。
     'child_session': {'resolution': (1920, 1080)},
-    'adb': {  # 模拟器或Android设备请填写此设置, mumu模拟器使用原生截图和input,速度极快. 其他模拟器和真机使用adb,截图速度较慢
-        # optional, if set, will start the pacakge and ensure installed
-        #'packages': ['com.abc.efg1', 'com.abc.efg1']
-    },
+    # 游戏只有 PC 版，不配置 adb，ok 就不扫描模拟器/手机（1.0.0 安装包实测：装了 MuMu 的电脑首次启动会默认选成模拟器）。
     # 'browser': {  # 浏览器游戏请填写此设置；windows、adb、browser 至少配置一个，也可以同时配置多个
     #     'url': 'https://example.com/game',
     #     'nick': 'Browser',
