@@ -86,6 +86,40 @@ def apply():
     tasks_page.start_task = start_task
 
 
+_ai_keeper = None
+
+
+def keep_ai_channel_open(executor):
+    """主人 2026-12-10：本地端每次打开都要开着 AI 通道。勾了「程序打开时自动打开 AI 通道」和风险确认时，
+    执行器空闲就打开 AI 通道；开始跑图等任务时通道自己让出，任务结束后这里再打开。"""
+    global _ai_keeper
+    from threading import Thread
+    import time
+    from src.tasks.AIControlTask import AUTO, RISK as AI_RISK
+    if _ai_keeper is not None and _ai_keeper.is_alive():
+        return
+
+    def keeper():
+        idle_since = None
+        while not executor.exit_event.is_set():
+            time.sleep(3)
+            ai = executor.get_task_by_class_name("AIControlTask")
+            if ai is None or ai.config.get(AUTO) is not True or ai.config.get(AI_RISK) is not True:
+                continue
+            busy = executor.current_task is not None or any(t.enabled for t in list(executor.onetime_tasks))
+            if busy:
+                idle_since = None
+                continue
+            idle_since = idle_since or time.monotonic()
+            if time.monotonic() - idle_since >= 5:
+                ai.log_info("自动打开 AI 通道")
+                ai.start()
+                idle_since = None
+
+    _ai_keeper = Thread(target=keeper, name="kibo-ai-keeper", daemon=True)
+    _ai_keeper.start()
+
+
 def install_child_game_start():
     from threading import Thread
     from ok.ui.qt.child_session.child_session_tab import ChildSessionTab
@@ -120,6 +154,7 @@ def install_child_game_start():
             try:
                 task._prepare_game(manager, active)
                 task.log_info("子会话游戏已进入大世界")
+                keep_ai_channel_open(executor)
             except LaunchPaused:
                 pass  # 跑图任务已记录原因
             except Exception as error:

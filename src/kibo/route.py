@@ -34,6 +34,10 @@ class Route:
     arrive_m: float = 6.0  # 到点判定半径（米）
 
     source: str = "planned"
+    # 主人手飞录制的升降操作（按地图位置回放）：[{"x","y","key":"up"/"down","dur","hover"}]。主人 2026-12-10
+    actions: list = field(default_factory=list)
+    # 主人录制画面算出的离地米数（tools/owner_heights.py）：[{"x","y","m"}]，回放时按此补升/补降。
+    heights: list = field(default_factory=list)
 
     def __post_init__(self):
         if self.source not in ("planned", "drawn"):
@@ -56,7 +60,8 @@ class Route:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
             return cls(name=data["name"], region=data["region"],
                        waypoints=[Waypoint(**w) for w in data["waypoints"]],
-                       source=data.get("source", "planned"), arrive_m=float(data.get("arrive_m", 6.0)))
+                       source=data.get("source", "planned"), arrive_m=float(data.get("arrive_m", 6.0)),
+                       actions=list(data.get("actions", [])), heights=list(data.get("heights", [])))
         except OSError as error:
             raise ValueError(f"无法读取路线文件：{path}") from error
         except (KeyError, TypeError, ValueError) as error:
@@ -65,6 +70,10 @@ class Route:
     def save(self, path: str | Path) -> None:
         data = {"source": self.source, "name": self.name, "region": self.region, "arrive_m": self.arrive_m,
                 "waypoints": [w.__dict__ for w in self.waypoints]}
+        if self.actions:
+            data["actions"] = self.actions
+        if self.heights:
+            data["heights"] = self.heights
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -100,12 +109,13 @@ def avoid_field_obstacles(route, scale):
     route.waypoints = path
 
 
-def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=False):
+def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=False, into_obstacle=False):
     """从合法传送点进场，保留原有的跨场景传送排除规则。"""
     from types import SimpleNamespace
     from src.kibo.no_go import zones
     from src.kibo.teleport import nearest_transfer, METERS_PER_PIXEL
 
+    original = data
     areas = zones(region, METERS_PER_PIXEL[region])
     if areas:
         points = [p for p in data.points if p.region == region and p.category == "transfer"
@@ -117,6 +127,11 @@ def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=Fa
         if allowed is None:
             from src.kibo.planner import flight_edge_check
             allowed = flight_edge_check(region, METERS_PER_PIXEL[region])
+        if into_obstacle and not allowed((x, y), (x, y)):
+            # 目标点本身在地图标的障碍/禁飞区里（主人手飞路线会经过这类地方）：
+            # 从哪个传送点过去连线都「不合法」，不做连线校验，直接用最近的。Claude 2026-12-10
+            return point
+        first = point
         while point is not None:
             if allowed((point.x, point.y), (x, y)):
                 return point
@@ -124,6 +139,12 @@ def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=Fa
                 break
             data = SimpleNamespace(points=[p for p in data.points if p is not point])
             point = nearest_transfer(data, region, x, y, max_m=max_m)
+        if into_obstacle:
+            # 主人手飞路线：附近传送点到这里的直线都穿过地图障碍，仍用最近的（之后照主人的线飞）
+            return first
+    if into_obstacle:
+        # 连线穿城区的传送点全被排除时（实跑 2026-12-11 新芽第 2 段第 62 点）仍用最近的
+        return nearest_transfer(original, region, x, y, max_m=max_m)
     return None
 
 
@@ -334,6 +355,16 @@ class Steer:
     arrived: bool
 
 
+def owner_passed(x, y, point, following, scale):
+    """回放航点判定（主人 2026-12-11）：10 米内算通过；已越过航点、朝下一个点那侧且 30 米内也算通过。"""
+    d = distance_m(x, y, point.x, point.y, scale)
+    if d <= OWNER_PASS_M:
+        return True
+    if following is None or d > OWNER_PASS_AHEAD_M:
+        return False
+    return (x - point.x) * (following.x - point.x) + (y - point.y) * (following.y - point.y) > 0
+
+
 def steer(x, y, heading, wp: Waypoint, m_per_px: float, arrive_m: float,
           align_deg: float = 25.0) -> Steer:
     """一步导航决策：先对准方向再前进，偏差过大时停下转向。"""
@@ -346,6 +377,9 @@ MOUNT_DENIED = "此处无法骑乘"
 MOUNT_FAILED = "连续三次召唤失败"
 GROUND_WALK = 6.0
 VISUAL_SCALE = 1 / 1.6  # 实验 A：起飞后平地附近的视觉高度约为估计值的 1.6 倍。
+
+PROBE_LOOKAHEAD_M = 60.
+
 
 @dataclass
 class TouchProbe:
@@ -367,7 +401,7 @@ class TouchProbe:
         # 只有未触地才冷却，避免在同一深谷原地连探。GPT/Gemini 评审 2026-12-09，Claude
         # 视觉测高持续偏高（中位≥95 米）时提前下探：2026-12-10 新芽山谷实跑，视觉 115–165 米处触地实测 85–162 米，
         # 视觉 ≤90 米处实测 29–91 米；地形下降造成的偏高只能靠触地纠正。Claude
-        if (getattr(flight, "visual_high", False) is True and self.attempts < self.limit and self.misses < 2
+        if (getattr(flight, "visual_high", False) is True and not vars(flight).get("floor", 0.) and self.attempts < self.limit and self.misses < 2
                 and now - self.last >= 25 and (flight.ground_time is None or now - flight.ground_time >= 20)):
             return True
         return (self.attempts < self.limit and self.misses < 2 and now - self.last >= 40
@@ -395,15 +429,15 @@ class TouchProbe:
             a = b
 
     @classmethod
-    def target_ahead(cls, sample, points, book):
+    def target_ahead(cls, sample, points, book, meters=PROBE_LOOKAHEAD_M, width=100):
         # 截取前方航线，按扫描球的水平半径筛选未确认目标。触地后的可信距离有限，
         # 下探点要贴近目标（原 120 米会白白飞掉三分之一可信距离）。
-        for a, _, (dx, dy), limit in cls.segments(sample, points, PROBE_LOOKAHEAD_M):
+        for a, _, (dx, dy), limit in cls.segments(sample, points, meters):
             for key, (x, y) in book.targets.items():
                 if key in book.scanned:
                     continue
                 x, y = x-a[0], y-a[1]
-                if 0 <= x*dx+y*dy <= limit and abs(x*dy-y*dx)*sample.m_per_px <= 100:
+                if 0 <= x*dx+y*dy <= limit and abs(x*dy-y*dx)*sample.m_per_px <= width:
                     return True
         return False
 
@@ -419,7 +453,55 @@ class TouchProbe:
                        for start, end, _, _ in cls.segments(sample, points, 40) for zone in areas)
 
 
-PROBE_LOOKAHEAD_M = 60.
+DESIRED_CAP_M = 150.
+PROBE_RETURN_CAP_M = 150.
+OWNER_ACTION_LEAD_M = 5.
+OWNER_CLIMB_LEAD_M = 20.  # 爬升提前触发：实跑 2026-12-10 主人三连爬升触发后 7 秒内仍撞上崖壁
+OWNER_ACTION_STALE_M = 80.
+OWNER_TAKEOFF_DOWN_SKIP_M = 60.  # 起飞后这段里程内不照录制下降：脱困续跑时主人此前的爬升已丢，照降会扎进林子（实跑 2026-12-11 fls 第 1 段第 80 点）
+OWNER_TAKEOFF_M = 22.  # 低头回放实测离地 13–17 米，主人录制中位约 24 米
+OWNER_LOST_GLIDE_S = 10.
+# 主人录制时靠低头压镜头下降，录制里鼠标始终居中、俯仰录不到，回放只剩 Ctrl 段：
+# 2026-12-10 弗利斯城邦第 2 段从崖顶传送点出发，地势一路下降，视觉测高 108 米（主人约 10–30 米），
+# 撞进飞空艇骨架 6 次。回放时视觉测高中位偏高、前方没有主人爬升就降回贴地高度。Claude
+OWNER_HIGH_M = 60.
+OWNER_CLEAR_M = 25.
+OWNER_SETTLE_GAP_S = 10.
+OWNER_SETTLE_MAX_S = 8.
+OWNER_SETTLE_STEP_S = 2.    # 「偏高」一次最多降这么久
+OWNER_WALL_LIFT_S = 2.     # 回放顶住不动时往上抬升的秒数
+OWNER_WALL_LIFTS = 3       # 同一航点最多抬几次
+OWNER_LOST_RESTART_S = 12.  # 回放丢定位这么久才重启定位线程
+OWNER_LOST_SECONDS = 40.   # 回放丢定位这么久才按被困处理
+OWNER_LOST_LIFT_S = 7.     # 回放丢定位这么久就往上抬（多半钻进树冠了）
+OWNER_WALL_STILL_S = 6.    # 原地这么久没动就抬升
+OWNER_WALL_GAP_S = 4.      # 两次抬升至少隔这么久
+OWNER_ON_LINE_M = 40.      # 回放：离主人折线这么近才照主人升降
+OWNER_PASS_M = 10.         # 回放：离航点 10 米内算通过（主人 2026-12-11）
+OWNER_PASS_AHEAD_M = 30.   # 已越过航点（朝下一个点那侧）且 30 米内也算通过，不绕回来
+OWNER_AIR_WALL_M = 60.     # 回放时离目标航点这么近、位置不动这么久，按空气墙处理：算到达、转头去下一个点
+OWNER_AIR_WALL_S = 4.
+OWNER_FLOOR_M = 18.        # 回放离地低于这个就补升一点（主人 2026-12-11：新芽第 2 段 13–15 米撞树，「可以往上爬升一点点」）
+OWNER_FLOOR_TARGET_M = 25.
+OWNER_FLOOR_BACK_M = 50.   # 「贴树太低」补升后飞过这么远再降回去（主人 2026-12-11：补升后记得降回去）
+OWNER_CLIMB_GAP_M = 15.   # 比主人低这么多就补升
+OWNER_CLIMB_MAX_S = 3.
+OWNER_CLIMB_GAP_S = 8.
+OWNER_VISUAL_FRESH_S = 6.
+OWNER_LIFT_LIMIT = 3  # 两次主人爬升之间最多补升几次
+OWNER_SETTLE_LIMIT = 6  # 两次主人爬升之间最多补降几次（读数偏高时防止一路降到地面）
+PROBE_RETURN_MARGIN_M = 10.
+LEVEL_M = 12.
+ROCK_MARGIN_M = 15.
+SCAN_REACH_M = 82.
+SCAN_WAIT_S = 3.
+FLOOR_DECAY_M = 300.
+HIT_RADIUS_M = 60.
+HIT_MARGIN_M = 40.
+TELEPORT_LOOKAHEAD_M = 200.
+TELEPORT_CAP_M = 120.
+TELEPORT_ROCK_M = 20.
+TELEPORT_SPOT_RADIUS_M = 80.
 TRUST_MOVE_M = 375.      # 无地形网格时：离触地点水平 375 米内可信（= 原 25 秒 × 15 m/s，但不含原地爬升耗时）
 TRUST_MOVE_SECONDS = 38.
 
@@ -492,8 +574,13 @@ class FlightHeight:
     # 历史标定用的爬升倍率。巡航按前进状态计速，触地配对用于修正离地估算。
     climb_gain: float = 1.
     visual_high: bool = False  # 视觉测高中位持续 ≥95 米（任务侧设置，触地后清除）
+    visual_median: float | None = None  # 近期视觉测高中位（≥6 个读数时任务侧设置）
+    visual_epoch: int = 0  # 回放下降后加一，任务侧据此清空旧读数
+    visual_recent: tuple | None = None  # (时间, 最近 3 个读数中位)，回放补升用
 
     canopy: float = 0.
+    takeoff_escape: bool = False
+    takeoff_blocked: bool = False
     awaiting_takeoff: bool = False
     ground_time: float | None = None
     ground_level: int | None = None
@@ -714,15 +801,37 @@ class FlightHeight:
             self.climb_gain = max(.7, min(3., self.climb_gain * ratio ** .4))
         return self.climb_gain
 
-    def correction(self, rise=0, rock=False):
-        # 地势提示的提前爬升不受 55 米上限：巡航 50 米时上限会把 +30 截成 +5。Claude 2026-12-09
-        desired = min(55., self.target + 3 * rise + 5 * bool(rock)) + 30 * self.terrain_climb + self.canopy
+    floor: float = 0.
+    floor_xy: tuple | None = None
+    floor_pending: float = 0.
+    arrival_hover: float | None = None
+    teleport_pending: bool = False
+    retry_transfer: bool = False
+    hit_floor: float = 0.
+    last_rise: int = 0
+    desired: float = 0.
+
+    def recovery_floor(self, xy):
+        self.floor = max(self.floor, min(DESIRED_CAP_M, self.cruise_height + 20))
+        self.floor_xy = xy
+
+    def decay_floor(self, xy, scale, clear):
+        if clear and self.floor_xy and math.dist(xy, self.floor_xy) * scale >= FLOOR_DECAY_M:
+            self.floor, self.floor_xy, self.hit_floor = 0., None, 0.
+
+    def correction(self, rise=0, rock=False, coverage=False):
+        # 近处目标在短前视净空时临时释放保底，经过后仍恢复原保底。
+        floor = 0. if coverage else self.floor
+        triggered = rise >= 3 or rock
+        margin = FLY_WALL_BUDGET_M if triggered else 30 * self.terrain_climb
+        desired = min(DESIRED_CAP_M, max(floor, self.target + margin)) + self.canopy
+        self.last_rise, self.desired = rise, desired
         error = desired - self.cruise_height
         raw_error = self.raw_goal(desired) - self.height
-        if error > (0 if rise or rock else 10) or self.adjusting == 1 and error > .5:
+        if error > (0 if triggered or floor > self.cruise_height else 10) or self.adjusting == 1 and error > .5:
             self.adjusting = 1
-            return min(1., raw_error / self.up)
-        if not rock and (error < -5 or self.adjusting == -1 and error < -.5):
+            return min(2., raw_error / self.up)
+        if not rise and not rock and self.cruise_height > max(self.target + 10, floor + 5) and (error < -5 or self.adjusting == -1 and error < -.5):
             self.adjusting = -1
             return max(-2., raw_error / self.down)
         self.adjusting = 0
@@ -738,6 +847,7 @@ CRUISE_SPEED_MPS = 8.
 # 218 次跑图触地：起飞后几秒内就比积分高 30–45 米且之后不再增长）。起飞爬升改为原地悬停爬升，巡航中的
 # 带前进爬升按此倍率记账。Claude 2026-12-10（Gemini/GPT 评审一致认为前进中爬升更快是首要原因）
 FORWARD_CLIMB_GAIN = 1.5
+FLY_WALL_BUDGET_M = 35.
 # 按下 Ctrl 后约 0.9 秒才开始明显下降（原地标定截距 1.2–1.4 秒含触地识别延迟）。巡航修正原来每次只按 ≤0.5 秒，
 # 实际几乎没降，积分却扣 4 米——爬升记满、下降记空，越飞越高（2026-12-10 fls：空格 220 次 vs Ctrl 194 次，
 # 无地形爬升时实测仍比估算高 30 米）。巡航下降改为一次按 需要时长+滞后，只记滞后之后的部分。Claude
@@ -896,6 +1006,72 @@ def rose_in_place(before, after):
 TAKEOFF_VERIFY = False  # 见 Navigator 起飞处说明
 
 
+def _project(path, cum, xy, lo=0, hi=None):
+    """点投影到折线上的累计长度（像素）；只在 [lo, hi) 段里找最近的。返回 (s, 距离, 段号)。"""
+    best = (math.inf, 0., 0)
+    hi = len(path) - 1 if hi is None else min(hi, len(path) - 1)
+    for k in range(max(0, lo), max(hi, 1) if len(path) > 1 else 1):
+        if len(path) == 1:
+            return 0., math.dist(path[0], xy), 0
+        (x1, y1), (x2, y2) = path[k], path[k + 1]
+        dx, dy = x2 - x1, y2 - y1
+        size = dx * dx + dy * dy
+        t = min(1., max(0., ((xy[0] - x1) * dx + (xy[1] - y1) * dy) / size)) if size else 0.
+        d = math.hypot(x1 + t * dx - xy[0], y1 + t * dy - xy[1])
+        if d < best[0]:
+            best = (d, cum[k] + t * math.sqrt(size), k)
+    return best[1], best[0], best[2]
+
+
+def owner_actions_for(route, near_px=150.):
+    """录制动作按「沿路线飞过的距离」排好：每个动作投影到本段折线上得到里程 _s。
+    传送切开的分段只保留靠近本段的动作（约 40 米内），保持录制顺序且里程不倒退。"""
+    actions = list(getattr(route, "actions", None) or [])
+    if not actions or not route.waypoints:
+        return []
+    path = [(w.x, w.y) for w in route.waypoints]
+    cum = [0.]
+    for a, b in zip(path, path[1:]):
+        cum.append(cum[-1] + math.dist(a, b))
+    out, last_k, last_s = [], 0, 0.
+    for a in actions:
+        xy = float(a["x"]), float(a["y"])
+        s, d, k = _project(path, cum, xy, last_k)
+        # 爬升放宽到 2 倍：去掉云里航点后线被拉直，弗利斯第 5 段有 3 次爬升离线 46–68 米被丢，下降却都留着（净下降多 2 秒）
+        if d > (2 * near_px if a.get("key") == "up" else near_px):
+            continue
+        s = max(s, last_s)
+        out.append({**a, "_s": s})
+        last_k, last_s = k, s
+    return out
+
+
+def owner_heights_for(route, near_px=150.):
+    """主人离地读数投影到本段折线：[(里程, 米)]，按里程排序。"""
+    readings = list(getattr(route, "heights", None) or [])
+    if not readings or len(route.waypoints) < 2:
+        return []
+    path = [(w.x, w.y) for w in route.waypoints]
+    cum = [0.]
+    for a, b in zip(path, path[1:]):
+        cum.append(cum[-1] + math.dist(a, b))
+    out = []
+    for r in readings:
+        s, d, _ = _project(path, cum, (float(r["x"]), float(r["y"])))
+        if d <= near_px and math.isfinite(float(r["m"])):
+            out.append((s, float(r["m"])))
+    return sorted(out)
+
+
+def owner_height_at(heights, progress, scale, behind_m=25., ahead_m=35.):
+    """当前里程附近（后 25 米到前 35 米）主人离地读数的中位；少于 3 个读数返回 None（单个读数噪声大，审查 2026-12-10）。"""
+    lo, hi = progress - behind_m / scale, progress + ahead_m / scale
+    near = sorted(m for s, m in heights if lo <= s <= hi)
+    if len(near) < 3:
+        return None
+    return near[len(near) // 2]
+
+
 class Navigator:
     """注入定位、输入和时钟。只在持续前进、角色已跟随镜头后纠偏。"""
 
@@ -918,11 +1094,23 @@ class Navigator:
         self.wall_sample = wall_sample
         self.route_event = route_event
         self.terrain = terrain
+        self.lookahead = terrain
+        self.last_climb_end = -math.inf
         self.cruise_camera = None
+        self.camera_flat = None  # 回放低头时：丢定位滑行前放平（按不到主人按键，低头会一路下沉）
         self.camera_due = 0.
         self.frame = self.observe = self.cloud = self.forward_held = None
         self.on_skip = None
         self.on_tick = on_tick
+        self.scan_near = lambda state: False
+        self.cruise_descend = None
+        self.arrival_floor = None
+        self.remaining_index = 0
+        self._hit_spots = {}
+        self.cloud_hold_until = -math.inf
+        self.cloud_seconds = 0.
+        self.cloud_last_tick = None
+        self.scan_ahead = lambda state, points, lead: False
         self.last_restart = -math.inf
         self.on_frozen = on_frozen  # 定位结果卡住不动时调用（请地图服务重启定位）
         self.ground_until = 0.0  # 上不了坐骑时先步行到此刻
@@ -952,13 +1140,27 @@ class Navigator:
              teleported=False):
         if not route.waypoints:
             raise ValueError("路线没有途径点")
+        if teleported:
+            self._hit_spots = dict.fromkeys(self._hit_spots, True)
+            self.cloud_hold_until = -math.inf
+            self.cloud_seconds = 0.
         self.climb_grace = -math.inf
+        # 有录制升降操作的路线：高度完全按主人的按键回放，自动测高/下探/地形爬升都关掉。
+        self.owner_actions = owner_actions_for(route) or None
+        self.owner_heights = owner_heights_for(route) if self.owner_actions else []
+        self.owner_index = 0
+        self.owner_route, self.owner_path, self.owner_cum, self.owner_progress = route, None, None, 0.
+        self.first_arrival_fix = None
+        self.drop_used = False
         if self.flight:
             self.flight.level = self.flight.last_anchor = self.flight.anchor_time = None
         self.trail = deque(maxlen=32)
         self.denied = None
         self.ground_until = 0.
         self.last_route_position = None
+        # 每段重新开始：上一段留下的比例尺会让「丢定位就抬升」在本段还没定位过时触发，爬升记事件用到空坐标而报错
+        self.owner_scale = None
+        self.owner_wall_lifts = (None, 0)
         self.terrain_ready = self.descent_ready = -math.inf
         self.terrain_anchor = None
         self.probe_start = None
@@ -986,12 +1188,13 @@ class Navigator:
                     self.remaining_route = route
                     self.remaining_index = index
                     self.detour_count = 0
+                    self.city_checked = False
                     result = self._point(route, point, following, first, visit)
                     if result == "skip" and previous_skip and route.source != "drawn":
                         self.forward(False)
                         if self.climb and self.state().mounted is True:
                             self.log("连续两个航点受阻，爬高约 30 米后重试")
-                            self._climb(30 / (self.flight.up if self.flight else 8.))
+                            self._climb(30 / (self.flight.up if self.flight else 8.), hover=True)
                             # 重试穿越障碍时保留爬升余量；云层紧急下降仍由 _point 处理。
                             self.descent_ready = self.clock() + 15
                             result = self._point(route, point, following, False, visit)
@@ -1031,16 +1234,16 @@ class Navigator:
             self.probe_start = None
             self.last_ground = now - self.probe_period / 2
 
-    def _descend(self, duration, *, lagged=False):
+    def _descend(self, duration, *, lagged=False, cruise=False):
         grounded = self.flight.grounded if self.flight else None
         press = duration + DESCENT_LAG if lagged else duration
-        held = self.descend(press)
+        held = (self.cruise_descend if cruise and self.cruise_descend else self.descend)(press)
         held = press if held is None else held
         if self.flight and self.flight.grounded == grounded:
             booked = max(0., held - DESCENT_LAG) if lagged else held
             self.flight.terrain_credit = max(0., self.flight.terrain_credit - booked * self.flight.down)
             self.flight.integrate(-booked)
-            if lagged and self.record_flight:
+            if (lagged or cruise) and self.record_flight:
                 # GPT 85：实跑时直接区分巡航修正与云遮短按，并保留中断后的实际记账秒数。
                 self.record_flight(cruise_descent_held=held, cruise_descent_booked=booked)
 
@@ -1058,20 +1261,33 @@ class Navigator:
                 self.flight.integrate(held if hover else held * FORWARD_CLIMB_GAIN)
             return rose and airborne and held >= .9*duration
         finally:
-            self.climb_grace = self.clock() + 2
+            self.last_climb_end = self.clock()
+            self.climb_grace = self.last_climb_end + 2
             self.route_event("climb_end", *self.last_route_position)
 
-    def _recovery_climb(self, region):
+    def _hold_hit_floor(self, region, xy, scale):
+        flight = self.flight
+        for spot, armed in self._hit_spots.items():
+            area, hx, hy = spot
+            if area != region or math.dist((hx, hy), xy) * scale > HIT_RADIUS_M:
+                self._hit_spots[spot] = True
+            elif armed and self.clock() >= self.cloud_hold_until:
+                if not flight.hit_floor:
+                    flight.floor_xy = xy
+                flight.hit_floor = max(flight.hit_floor, min(DESIRED_CAP_M, flight.target + HIT_MARGIN_M))
+                flight.floor = max(flight.floor, flight.hit_floor)
+
+    def _recovery_climb(self, region, duration=1.5):
         # 原有的 1.5 秒悬停爬升同时用于观察上方净空，仍按原方式记账。
         before = climb_view(self.frame()) if self.frame else None
-        completed = self._climb(1.5)
+        completed = self._climb(duration, hover=True)
         added = 0
         if completed and before is not None and rose_in_place(before, climb_view(self.frame())):
             for _ in range(3):
                 fix = self.state()
                 if not fix.located or fix.region != region or fix.mounted is not True:
                     break
-                if not self._climb(5. / (self.flight.up if self.flight else 8.), check_rise=True):
+                if not self._climb(5. / (self.flight.up if self.flight else 8.), hover=True, check_rise=True):
                     break
                 added += 5
         self._detour_event("退出加高", extra_climb_m=added)
@@ -1099,10 +1315,11 @@ class Navigator:
             return Waypoint(*choice[0], scan=False)
         self.log("两侧绕行均不可行，沿原线脱困")
 
-    def _retreat(self, route, state):
+    def _retreat(self, route, state, msg="窄缝无法骑乘，沿来路步行退出", event="narrow"):
         x, y, scale = state.x, state.y, state.m_per_px
-        self.route_event("narrow", route.region, x, y)
-        self.log("窄缝无法骑乘，沿来路步行退出")
+        if event:
+            self.route_event(event, route.region, x, y)
+        self.log(msg)
         self.forward(False)
         target = next((p for p in reversed(self.trail)
                        if distance_m(*p, x, y, scale) >= 15), None)
@@ -1153,6 +1370,7 @@ class Navigator:
         return True
 
     def _point(self, route, point, following, first, visit):
+        scan_deadline = None
         goal = point
         detour_until = None
         vmg_interval = False
@@ -1163,12 +1381,17 @@ class Navigator:
         remounted = False
         lost = None
         waiting_for_fix = False
-        closest = math.inf
-        started = self.clock()
+        entered = started = self.clock()
+        deadline_hard = entered + 240
+        closest = best = math.inf
+        best_t = entered
+        # 打转判定要求水平上确实飞了一段（原地爬升、定位冻结不算打转）。Claude
+        travel = travel_best = 0.
+        last_xy = None
+        arrive = self.arrive_m or route.arrive_m
         pin = None  # (时间, x, y)：最近一次离开 PIN_METERS 范围时的位置
         from src.kibo.minimap_cloud import moving as scene_moves, thumbnail
         frames = deque(maxlen=FROZEN_FRAMES)
-        cloud_seconds = 0.
         warning_ready = -math.inf
         cloud_lost = False
         slip_since = None
@@ -1176,13 +1399,15 @@ class Navigator:
         pressed_static_since = None
         frozen, last_raw = 0, None
         straight = False
-        while self.clock() - started < 180 or self.clock() - self.last_restart < 18:
+        while self.clock() < deadline_hard and (self.clock() - started < 180 or self.clock() - self.last_restart < 18):
             previous_straight, straight = straight, False
             was_cruising, vmg_interval = vmg_interval, False
             state = self.state()
             now = self.clock()
             valid = (state.located and state.region == route.region and
                      state.m_per_px is not None and state.m_per_px > 0)
+            if valid and self.flight and self.flight.teleport_pending and self.first_arrival_fix is None:
+                self.first_arrival_fix = now
             if state.mounted is not True:
                 self._cancel_probe(now)
             if self.frame:
@@ -1207,10 +1432,27 @@ class Navigator:
                 self.log(f"绕行点{action}，返回原目标")
                 point, detour_until = goal, None
                 anchor = window = pin = slip_since = None
-                closest = math.inf
+                closest = best = math.inf
+                best_t = now
+                travel_best = travel
                 history.clear()
+            if self.owner_actions:
+                # 回放主人路线不做「进云」处理：雪山上一片白会被当成云，松开前进连降 5 秒再按被困传送
+                # （实跑 2026-12-11 弗利斯第 2 段第 51 点，主人就是从这片雪山上飞过去的）。云里的航点已从路线里去掉。Claude
+                severity = 0
             if self.observe:
                 self.observe(state, valid and not identical and severity < 2, severity)
+            if now >= self.cloud_hold_until:
+                self.cloud_seconds = 0.
+            elif severity == 0 and self.cloud_last_tick is not None:
+                self.cloud_seconds = max(0., self.cloud_seconds - .1 * (now - self.cloud_last_tick))
+            self.cloud_last_tick = now
+            if severity:
+                self.cloud_hold_until = now + 5.
+            cloud_hold = now < self.cloud_hold_until
+            if severity == 2 and self.flight:
+                self.flight.floor = self.flight.hit_floor = self.flight.floor_pending = 0.
+                self.flight.floor_xy = None
             if cloud_lost and valid:
                 severity = 0
                 cloud_lost = False
@@ -1218,24 +1460,26 @@ class Navigator:
                 cloud_lost = True
             if severity == 2:
                 self.forward(False)
-                if cloud_seconds >= 5:
+                if self.cloud_seconds >= 5:
+                    self.log("画面判断一直在云里，下压 5 秒仍没出来，按被困处理")
                     return "stuck"
                 self._descend(.5)
-                cloud_seconds += .5
+                self.cloud_seconds += .5
                 anchor = window = None
                 history.clear()
                 continue
-            cloud_seconds = 0.
             advancing = self.forward_held() if self.forward_held else bool(history)
             # 前兆只在「估计已经不低」时才下压，防止雪地等误报把坐骑一路压到地面。Claude 2026-12-08
-            if (severity == 1 and valid and not self.takeoff_pending and advancing
+            if (severity == 1 and valid and not self.owner_actions and not self.takeoff_pending and advancing
                     and (self.flight is None or self.flight.height >= self.flight.target)
                     and now >= max(self.climb_grace,warning_ready)):
-                self._descend(.5)
+                self._descend(.5, lagged=True)
                 warning_ready = self.clock() + 1.
             if not (state.located and state.region == route.region and
                     state.m_per_px and state.m_per_px > 0):
-                if lost is not None and now - lost >= 1.2:
+                # 回放主人路线：丢定位后沿原方向继续飞一会儿（主人的线是飞过的安全线；1080p 下森林/水晶一带小地图
+                # 常认不出，原地悬停只会一直丢定位直到按被困传送，实跑 2026-12-10 新芽山谷第 3 段连续三次）。Claude
+                if lost is not None and now - lost >= (OWNER_LOST_GLIDE_S if self.owner_actions else 1.2):
                     self.forward(False)
                 frozen, last_raw = 0, None
                 pressed_static_since = None
@@ -1249,22 +1493,43 @@ class Navigator:
                 if lost is None:
                     lost = now
                     restarted = now - self.last_restart < 18
-                if now - lost >= 5 and not restarted and now - lost < LOST_SECONDS and self._restart_locator(now):
+                    if self.owner_actions and getattr(self, "camera_flat", None):
+                        self.camera_flat()
+                # 重启定位线程要重新加载地图（十几秒没有定位）。回放时 5 秒就重启反而把短暂丢失拖成 25 秒被困
+                # （实跑 2026-12-11 新芽第 3 段开头两次；主人录制时同一处 6 秒自己恢复）：回放 12 秒才重启、40 秒才算被困。Claude
+                lost_limit = OWNER_LOST_SECONDS if self.owner_actions else LOST_SECONDS
+                if (now - lost >= (OWNER_LOST_RESTART_S if self.owner_actions else 5) and not restarted
+                        and now - lost < lost_limit and self._restart_locator(now)):
                     # 定位丢了 5 秒：可能是定位线程卡住，先请地图服务重启定位
                     restarted = True
-                    self.log("定位丢失 5 秒，重启定位")
-                if waiting_for_fix and now-lost < LOST_SECONDS:
+                    self.log(f"定位丢失 {now - lost:.0f} 秒，重启定位")
+                if (self.owner_actions and OWNER_LOST_LIFT_S <= now - lost < lost_limit
+                        and getattr(self, "owner_scale", None)
+                        and now - getattr(self, "owner_wall_t", -1e9) >= OWNER_LOST_LIFT_S
+                        and self._owner_wall_lift(self.owner_scale)):
+                    # 实跑 2026-12-11 新芽第 2 段：钻进树冠后小地图认不出，悬停 25 秒才传送。先往上抬出树冠
+                    self.forward(False)
+                if waiting_for_fix and now-lost < lost_limit:
                     self._restart_locator(now)
-                elif now - lost >= LOST_SECONDS and now - self.last_restart >= 18:
+                elif now - lost >= lost_limit and now - self.last_restart >= 18:
                     # 还是没定位：按被困处理，由任务传送到后面的点重新开始（不再直接停止跑图）
-                    self.log(f"超过 {LOST_SECONDS} 秒没有定位，按被困处理")
+                    self.log(f"超过 {lost_limit:.0f} 秒没有定位，按被困处理")
                     return "stuck"
                 self.sleep(0.3)
                 continue
             lost = None
             x, y, scale = state.x, state.y, state.m_per_px
+            self.owner_scale = scale
+            if self.flight:
+                self._hold_hit_floor(route.region, (x, y), scale)
             self.last_route_position = (route.region, x, y)
-            if self.leave_city and self.leave_city(state):
+            remaining = distance_m(x, y, point.x, point.y, scale)
+            # 每个途径点最多真正走出城区一次（防止离城和转向来回拉扯）；没在城区时每次都要查，半路进城也能走出来。Claude
+            left_city = bool(self.leave_city and not self.city_checked and remaining > 2 * arrive
+                             and self.leave_city(state))
+            if left_city:
+                self.city_checked = True
+            if left_city:
                 first = False
                 anchor = pin = window = None
                 history.clear()
@@ -1296,6 +1561,20 @@ class Navigator:
             if frozen >= FROZEN_FRAMES and pushing and not static_stall and self.denied is None:
                 # 三次位置与朝向相同，清空受阻判定窗口。
                 frozen_since = now if frozen_since is None else frozen_since
+                # 这个分支每轮都会松开前进，下一轮「没在按前进」就退出分支、frozen_since 清零，永远攒不到 4 秒
+                # （实跑 2026-12-11 弗利斯第 5 段：抬升没触发，干等 30 秒后传送）。改用不清零的 pin 计时。Claude
+                still = (now - pin[0] if pin is not None and distance_m(pin[1], pin[2], x, y, scale) <= PIN_METERS else 0.)
+                if self.owner_actions and remaining <= OWNER_AIR_WALL_M and still >= OWNER_AIR_WALL_S:
+                    # 主人 2026-12-11：新芽第 3 段第 41 点一带有空气墙，「直接转头继续」——主人录制里也是到这里折返
+                    self.log("顶到空气墙（位置不动），按已到达处理，转头去下一个点")
+                    self.forward(False)
+                    return False
+                if (self.owner_actions and still >= OWNER_WALL_STILL_S
+                        and now - getattr(self, "owner_wall_t", -1e9) >= OWNER_WALL_GAP_S and self._owner_wall_lift(scale)):
+                    frozen, last_raw, frozen_since = 0, None, None
+                    history.clear()
+                    anchor = window = None
+                    continue
                 if now-frozen_since >= LOST_SECONDS:
                     return "stuck"
                 waiting_for_fix = True
@@ -1342,7 +1621,6 @@ class Navigator:
             elif self.denied is None and now - pin[0] >= PIN_SECONDS and now - self.last_restart >= 18:
                 self.log(f"{PIN_SECONDS} 秒没离开原地 {PIN_METERS} 米，判定被困")
                 return "stuck"
-            remaining = distance_m(x, y, point.x, point.y, scale)
             if first and remaining > 60:
                 raise ValueError(f"距路线起点 {remaining:.1f} 米，请先传送到起点附近再开始")
             first = False
@@ -1365,6 +1643,14 @@ class Navigator:
                 anchor = window = None
                 history.clear()
                 self.forward(False)
+                if self.flight.takeoff_blocked:
+                    self.flight.takeoff_blocked = False
+                    self.route_event("grounded", route.region, x, y)
+                    return "stuck"
+                if self.flight.takeoff_escape:
+                    self.flight.takeoff_escape = False
+                    self._retreat(route, state, "起飞失败，沿来路退出再起飞", event=None)
+                    pin = None
                 self.sleep(self.tick)
                 continue
             riding = self.climb is not None and now >= self.ground_until and self.denied is None
@@ -1390,11 +1676,54 @@ class Navigator:
                 self.flight.canopy = canopy_extra(route.region, x, y)
                 if self.flight.canopy or state.mounted is not True or not riding:
                     self._cancel_probe(now)
+            if self.flight and self.flight.teleport_pending and self.owner_actions:
+                self.flight.teleport_pending = self.flight.retry_transfer = False
+                self.first_arrival_fix = None
+                self.takeoff_pending = True
+            if self.flight and self.flight.teleport_pending and self.arrival_floor and not cloud_hold:
+                self.forward(False)
+                settle = self.first_arrival_fix + 2.5 - now
+                if settle > .001:
+                    self.sleep(settle)
+                    continue
+                self.first_arrival_fix = None
+                self.flight.floor_pending = self.arrival_floor(state, route.waypoints[self.remaining_index:])
+                self.flight.floor_xy = (x, y)
+                self.flight.teleport_pending = self.flight.retry_transfer = False
+                self.takeoff_pending = True
             if self.takeoff_pending and (not self.flight or state.mounted is True):
+                pin = anchor = window = None
+                history.clear()
                 self.takeoff_pending = False
+                arrival = self.flight and self.flight.arrival_hover is not None
                 duration = self.takeoff
-                if self.flight:
-                    remaining_height = self.flight.raw_goal(self.flight.target) - self.flight.height
+                if self.flight and self.owner_actions:
+                    # 主人起飞只原地爬约 1.4 秒（~11 米），之后的升降全按录制回放。
+                    self.flight.floor_pending = self.flight.floor = self.flight.hit_floor = 0.
+                    takeoff_goal = OWNER_TAKEOFF_M
+                    self._owner_forget_height()
+                    self.owner_settles = self.owner_lifts = 0
+                    self.owner_floor_back = None
+                    self.owner_takeoff_s = getattr(self, "owner_progress", 0.)
+                    duration = max(0., self.flight.raw_goal(takeoff_goal) - self.flight.height) / self.flight.up
+                elif self.flight:
+                    takeoff_goal = self.flight.target
+                    if self.flight.floor_pending and self.flight.cruise_height >= takeoff_goal - 1:
+                        self.forward(False)
+                        if self.scan_near(state):
+                            if scan_deadline is None:
+                                scan_deadline = now + SCAN_WAIT_S
+                            if now < scan_deadline:
+                                self.takeoff_pending = True
+                                self.sleep(min(self.tick, scan_deadline - now))
+                                continue
+                        self.flight.hit_floor = 0.
+                        self.flight.floor = self.flight.floor_pending
+                        self.flight.floor_pending = 0.
+                        scan_deadline = None
+                    if not cloud_hold and not self.flight.floor_pending:
+                        takeoff_goal = max(takeoff_goal, self.flight.floor)
+                    remaining_height = self.flight.raw_goal(takeoff_goal) - self.flight.height
                     duration = max(0., remaining_height / self.flight.up)
                 if duration and (not self.flight or state.mounted is True):
                     # 起飞后原地悬停爬升（与原地标定一致），爬够再前进。Claude 2026-12-10
@@ -1409,8 +1738,15 @@ class Navigator:
                     # 每次松键后仍有惯性上升却没记账。画面确认关闭时恢复一次按够。
                     pulse = (duration / math.ceil(duration / 2.)
                              if self.flight and verify else duration)
-                    rose = self._climb(pulse,
-                                       hover=bool(self.flight), check_rise=verify)
+                    if arrival:
+                        hover = min(self.flight.arrival_hover, pulse)
+                        self.flight.arrival_hover = 0.
+                        rose = not hover or self._climb(hover, hover=True)
+                        if rose and pulse > hover:
+                            self.forward(True)
+                            rose = self._climb((pulse-hover) / FORWARD_CLIMB_GAIN)
+                    else:
+                        rose = self._climb(pulse, hover=bool(self.flight), check_rise=verify)
                     if verify and not rose:
                         self.route_event("takeoff_end", route.region, x, y)
                         # Claude 审查 GPT 86：水面等低纹理画面可能误判没升起，连续 3 次才转入脱困；
@@ -1425,11 +1761,17 @@ class Navigator:
                         continue
                     self.takeoff_unconfirmed = 0
                     if self.flight:
-                        self.takeoff_pending = self.flight.cruise_height < self.flight.target - 1
+                        self.takeoff_pending = bool(self.flight.floor_pending or self.flight.cruise_height < takeoff_goal - 1)
+                    if arrival and not self.takeoff_pending:
+                        self.flight.arrival_hover = None
                     self.route_event("takeoff_end", route.region, x, y)
                     continue
+                if arrival:
+                    self.flight.arrival_hover = None
             if detour_until is None and not fallen and remaining <= (self.arrive_m or route.arrive_m):
                 return False
+            if self.owner_actions and detour_until is None and owner_passed(x, y, point, following, scale):
+                return False  # 主人 2026-12-11：点位只要在附近就算通过，不要特地绕回来过点位
             moving = bool(history)
             history = [p for p in history if now - p[0] <= 1]
             heading = state.heading
@@ -1444,6 +1786,30 @@ class Navigator:
                     track = bearing(ox, oy, x, y)
                     if abs(angle_diff(heading, track)) > HEADING_TRUST_DEG:
                         heading = track
+            if last_xy is not None:
+                travel += distance_m(*last_xy, x, y, scale)
+            last_xy = (x, y)
+            if remaining < best - 2:
+                best, best_t, travel_best = remaining, now, travel
+            moved = travel - travel_best
+            if (detour_until is None and not fallen and remaining <= max(30, 3 * arrive) and now - best_t >= 10
+                    and moved >= 60):
+                if best <= 2.5 * arrive or self.owner_actions:
+                    # 回放：主人的线从这附近飞过、扫描半径够大；定位差的地方（新芽第 3 段起点，主人录制也丢 6 秒）
+                    # 打转多半是定位跳动，按到达接着飞，不记跳点（实跑 2026-12-11）
+                    self.log("绕点打转，按已到达处理")
+                    return False
+                self.log("绕点打转无进展，跳过该途径点")
+                return "skip"
+            if (detour_until is None and not fallen and remaining <= max(80, 6 * arrive)
+                    and now - best_t >= 20 and moved >= 150):
+                # 大圈打转（定位延迟下圈子会漂出 30 米，2026-12-10 GPT 89 仿真 180 秒才超时）：20 秒没更近就跳过。Claude
+                if self.owner_actions:
+                    # 主人 2026-12-11：点位只要在附近就算通过，不特地绕回来；回放时绕圈一律按已到达接着飞，不记跳点
+                    self.log("绕点打转，按已到达处理")
+                    return False
+                self.log("绕点打转无进展，跳过该途径点")
+                return "skip"
             closest = min(closest, remaining)
             near_point = closest <= (self.arrive_m or route.arrive_m) + 8 * self.tick
             if detour_until is None and not fallen and near_point and following and heading is not None and (
@@ -1469,20 +1835,24 @@ class Navigator:
                 slip_since = (now if slip_since is None else slip_since) if slip else None
             else:
                 slip_since = None
-            blocked |= slip_since is not None and now-slip_since >= 1.2
+            # 回放主人路线时不用「侧滑」「1.2 秒速度低」判受阻：主人的升降/低头会让速度起伏，
+            # 实跑 2026-12-11 弗利斯第 1 段主人看着都是误判。真撞上靠 4 秒几乎没动、画面静止判。Claude
+            light = not self.owner_actions
+            blocked |= light and slip_since is not None and now-slip_since >= 1.2
             if window and now - window[0] >= 1.2 and riding:
                 elapsed = now - window[0]
                 actual = distance_m(window[1], window[2], x, y, scale) / elapsed
                 progress_speed = (window[3] - remaining) / elapsed
-                blocked |= (actual < .2 * speed
-                            or (abs(turn) < 1 and progress_speed < .2*speed and actual < speed))
+                blocked |= light and (actual < .2 * speed
+                                      or (abs(turn) < 1 and progress_speed < .2*speed and actual < speed))
                 if not blocked:
                     self.speeds.append((now, actual))
 
                 window = None
             if anchor and now - anchor[0] >= 4:
                 travelled = distance_m(anchor[1], anchor[2], x, y, scale)
-                stalled = travelled < 1.5 or (riding and travelled/(now-anchor[0]) < self.sensitivity*speed)
+                stalled = travelled < (3. if self.owner_actions else 1.5) or (
+                    light and riding and travelled/(now-anchor[0]) < self.sensitivity*speed)
                 blocked |= stalled
                 if not riding and not stalled:
                     failures = 0
@@ -1502,7 +1872,7 @@ class Navigator:
                              and failures == 0 and not blocked)
             if blocked or predicted:
                 self._cancel_probe(now)
-            probing = (self.flight and not self.flight.canopy and self.probe_period > 0
+            probing = (self.flight and not self.owner_actions and not self.flight.canopy and self.probe_period > 0
                        and self.descend and riding and state.mounted is True and not blocked
                        and not predicted and now >= self.climb_grace
                        and now - self.last_ground >= self.probe_period)
@@ -1546,9 +1916,22 @@ class Navigator:
                         self.takeoff_pending = True
                     self.unmounted_since = None
                 else:
+                    if self.owner_actions and failures == 1 and not predicted:
+                        # 主人 2026-12-11：这里是误判，能直接继续。回放第一次判受阻不退回、不标记，
+                        # 接着往前飞；真卡住的话几秒后第二次判定再按 L2 脱困。Claude
+                        self.log("回放：位置几秒没动，先继续往前飞，不退回")
+                        self.forward(True)
+                        history.clear()
+                        anchor = window = pin = slip_since = None
+                        continue
+                    if self.owner_actions and failures == 2 and not predicted and self._owner_wall_lift(scale):
+                        history.clear()
+                        anchor = window = pin = slip_since = None
+                        continue
                     self.forward(False)
                     kind = "L1" if failures == 1 else "L2"
                     self.route_event(kind, route.region, x, y)
+                    self._hit_spots.setdefault((route.region, x, y), False)
                     self.log(f"{kind} 受阻，沿来路退出")
                     if getattr(self, "relevel", None):
                         try:
@@ -1577,10 +1960,19 @@ class Navigator:
                     if detour_until is not None:
                         self._detour_event("绕行受阻", detour_xy=(point.x, point.y))
                         point, detour_until = goal, None
-                        closest = math.inf
+                        closest = best = math.inf
+                        best_t = now
+                        travel_best = travel
                         pin = slip_since = None
                     detour = (self._choose_detour(route, (x, y), goal, scale, radius)
                               if radius is not None else None)
+                    duration = 3 + 1.5 * failures if failures == 2 else 1.5
+                    if radius is None:
+                        self._climb(duration, hover=True)
+                    else:
+                        self._recovery_climb(route.region, duration)
+                    if self.flight:
+                        self.flight.recovery_floor((x, y))
                     if failures == 2 and detour is None:
                         sample = self.state()
                         if not sample.located or sample.region != route.region:
@@ -1592,64 +1984,105 @@ class Navigator:
                         self.forward(True)
                         self.sleep(1.8)
                         self.forward(False)
-                    if radius is None:
-                        self._climb(1.5)
-                    else:
-                        self._recovery_climb(route.region)
-                        if detour:
-                            point, detour_until = detour, self.clock()+40.
-                            closest = math.inf
-                            pin = slip_since = None
+                    if detour:
+                        point, detour_until = detour, self.clock()+40.
+                        closest = best = math.inf
+                        best_t = now
+                        travel_best = travel
+                        pin = slip_since = None
                 anchor = window = None
                 history.clear()
+                best, best_t = math.inf, self.clock()
+                travel_best = travel
                 # 脱困动作后重新开始计「坐标不变」，免得把脱困期间的静止当成定位冻结。Claude 2026-12-08
                 frozen, last_raw = 0, None
                 frames.clear()
                 pressed_static_since = None
                 continue
-            if (detour_until is None and self.touch_probe and riding and state.mounted is True and previous_straight
+            if self.owner_actions and riding and state.mounted is True and not severity and self._owner_on_line(x, y, scale):
+                if (self._owner_step(x, y, scale) or self._owner_lift_back(scale) or self._owner_lift(scale)
+                        or self._owner_settle(scale)):
+                    history.clear()
+                    anchor = window = pin = None
+                    continue
+            if (not self.owner_actions and detour_until is None and self.touch_probe and riding and state.mounted is True and previous_straight
                     and aligned and not (blocked or predicted or severity or self.flight.awaiting_takeoff)
                     and now >= self.climb_grace and self.touch_probe(state, route, self.remaining_index)):
                 history.clear()
                 anchor = window = pin = None
                 continue
+            descent_blocked = False
+            drop = 0
+            checked_terrain = False
+            coverage = False
             clear_ahead = False
             ahead_rise = ahead_rock = 0
             if riding and heading is not None and abs(turn) <= 40:
-                if (state.mounted is not False and self.terrain and (self.flight or now >= self.terrain_ready)
+                if (not self.owner_actions and state.mounted is not False and self.lookahead and (self.flight or now >= self.terrain_ready)
                         and abs(angle_diff(bearing(x, y, point.x, point.y), heading)) <= 30
                         and (self.flight or self.terrain_anchor is None or distance_m(*self.terrain_anchor, x, y, scale) >= 30)):
-                    grid = self.terrain(route.region)
+                    grid = self.lookahead(route.region)
                     if grid is not None and remaining > 0:
-                        fraction = min(1., min(22., max(8., speed * 2)) / remaining)
-                        end = (x + fraction * (point.x-x), y + fraction * (point.y-y))
                         if self.flight:
-                            obstacles, rise = grid.ahead((x,y), end)
+                            points = [(x, y), (point.x, point.y)]
+                            if detour_until is not None:
+                                points.append((goal.x, goal.y))
+                            points.extend((wp.x, wp.y) for wp in route.waypoints[self.remaining_index + 1:])
+                            rock_m, rise, drop = grid.green_profile(points, 100., scale)
+                            obstacles = rock_m <= 30
+                            wall = obstacles or grid.green_rise(points, 50., scale)[1] >= 3
                         else:
+                            reach = min(22., max(8., speed * 2))
+                            fraction = min(1., reach / remaining)
+                            end = (x + fraction * (point.x-x), y + fraction * (point.y-y))
                             _, obstacles, rise = grid.segment((x,y), end)
                         clear_ahead = not (rise or obstacles) and self.flight is not None and grid.point(x, y)[0] != 255
+                        if self.flight:
+                            far_rock, far_rise = grid.green_rise(points, 150., scale)
+                            descent_blocked = far_rise > 0 or far_rock <= 150
+                            if drop < 2:
+                                self.drop_used = False
+                            checked_terrain = True
+                            self.flight.decay_floor((x, y), scale, clear_ahead and not descent_blocked)
                         ahead_rise, ahead_rock = rise, obstacles
                         duration = (self.flight.correction(rise, obstacles) if self.flight else
                                     min(.8, .25 + .15 * rise + .2 * bool(obstacles)))
-                        if ((rise or obstacles) and duration > 0 and not probing
+                        if ((rise >= (3 if self.flight else 1) or obstacles) and duration > 0 and not probing and not cloud_hold
                                 and (not self.flight or state.mounted is True and now >= self.climb_grace)):
-                            self.forward(True)
+                            hover = bool(self.flight and wall)
+                            self.forward(not hover)
                             self.route_event("terrain", route.region, x, y)
                             before = self.flight.height if self.flight else 0.
-                            self._climb(duration)
+                            if hover:
+                                if self._climb(3.5, hover=True):
+                                    self.forward(True)
+                                    self._climb(1.5)
+                            else:
+                                self._climb(min(duration, .7))
                             if self.flight:
                                 gained = max(0., self.flight.height - before)
                                 self.flight.terrain_credit = min(24., self.flight.terrain_credit + gained)
                             self.terrain_anchor = (x,y)
                             self.terrain_ready = now + 8.
-                            self.log("前方地形上升或有岩障，调整巡航高度")
+                            self.log(f"前方地形升层 {rise}，岩障 {bool(obstacles)}，"
+                                     f"目标 {self.flight.desired:.0f} 米，保底 {self.flight.floor:.0f} 米"
+                                     if self.flight else "前方地形上升或有岩障，调整巡航高度")
                             anchor = window = None
                             history.clear()
                             continue
-                if self._anticipate(x, y, heading, scale, speed):
+                if not self.owner_actions and not cloud_hold and self._anticipate(x, y, heading, scale, speed):
                     anchor = window = None
                     history.clear()
                     continue
+            if self.flight:
+                if not checked_terrain:
+                    self.flight.decay_floor((x, y), scale, True)
+                if self.flight.floor and (not checked_terrain or clear_ahead) and not descent_blocked:
+                    lead = SCAN_REACH_M + 2 * speed * max(0., self.flight.cruise_height - self.flight.target) / self.flight.down
+                    upcoming = route.waypoints[self.remaining_index:]
+                    if detour_until is not None:
+                        upcoming = [point, *upcoming]
+                    coverage = self.scan_near(state) or self.scan_ahead(state, upcoming, lead)
             vertical_move = False
             if probing:
                 anchor = window = None
@@ -1663,30 +2096,43 @@ class Navigator:
                     self.last_ground, self.probe_start = self.clock(), None
                 else:
                     self._descend(min(self.tick, .6))
-            if self.flight and riding and state.mounted is True and now >= self.climb_grace and not probing:
-                correction = self.flight.correction(ahead_rise, rock or ahead_rock)
+            if self.flight and riding and state.mounted is True and now >= self.climb_grace and not probing \
+                    and not self.owner_actions:
+                correction = self.flight.correction(ahead_rise, rock or ahead_rock, coverage)
                 # GPT 86：离开障碍至少八秒，直行且前方已清空，才分步归还。
                 refund = 0.
-                if (clear_ahead and not (rock or blocked or predicted or severity or turn)
+                if (self.flight.cruise_height > self.flight.target + 10 and now - self.last_climb_end >= 10
+                        and clear_ahead and not descent_blocked and not (rock or blocked or predicted or severity or turn)
                         and self.descend and now >= max(self.terrain_ready, self.descent_ready)):
                     import time
                     refund = self.flight.give_back(time.monotonic())
+                    if self.flight.floor and not coverage:
+                        margin = self.flight.cruise_height - self.flight.floor
+                        refund = min(refund, self.flight.height - self.flight.raw_goal(self.flight.floor)) if margin > 5 else 0.
                 if refund:
                     vertical_move = True
                     before = self.flight.height
-                    self._descend(refund / self.flight.down, lagged=True)
+                    self.forward(True)
+                    self._descend(min(.75, refund / self.flight.down), cruise=True)
                     # 视觉支持的超额高度此前可能未计入；偿还本身不能制造下一拍的虚假补爬。
                     floor = min(before, self.flight.raw_goal(self.flight.target))
                     self.flight.height = max(floor, self.flight.height)
                     self.descent_ready = self.clock() + 3.
-                elif correction > 0:
+                elif correction > 0 and not cloud_hold:
                     vertical_move = True
-                    self._climb(correction)
-                elif (correction < 0 and self.descend and not blocked and now >= self.descent_ready
-                      and self._height_trusted()):
+                    hover = self.flight.desired - self.flight.cruise_height > 20
+                    self.forward(not hover)
+                    self._climb(correction, hover=hover)
+                elif (correction < 0 and not descent_blocked and self.descend and not blocked and now >= self.descent_ready
+                      and checked_terrain and now - self.last_climb_end >= 10 and self._height_trusted()):
                     vertical_move = True
-                    self._descend(-correction, lagged=True)
-                    self.descent_ready = self.clock() + 1
+                    self.forward(True)
+                    duration = .75
+                    if drop >= 2 and not self.drop_used:
+                        duration = min(5., (self.flight.height - self.flight.raw_goal(self.flight.desired)) / self.flight.down)
+                        self.drop_used = True
+                    self._descend(duration, cruise=True)
+                    self.descent_ready = self.clock() + 2.5
             if turn:
                 self.turn(turn)
             if now >= self.climb_grace and not turning and not probing:
@@ -1721,7 +2167,182 @@ class Navigator:
             delay = max(0., self.tick - (self.clock() - now)) if probing else self.tick
             if delay:
                 self.sleep(delay)
+        self.log("单个途径点 180 秒未到达")
         return "stuck"  # 单个途径点 180 秒没到：也按被困处理，交给任务传送
+
+    def _owner_step(self, x, y, scale, lead_m=OWNER_ACTION_LEAD_M, stale_m=OWNER_ACTION_STALE_M):
+        """飞过的里程到了主人按键的位置就照按：up=空格（hover 时先松 W），down=Ctrl（始终按住 W）。
+        里程按当前航点附近的折线投影算，不要求离主人原轨迹 15 米内（航线化简后常偏 20 米以上，实跑漏掉大半）。
+        落后太多（>80 米）的旧动作跳过。返回是否执行了动作。"""
+        actions = self.owner_actions
+        here = self._owner_track(x, y)
+        if self.owner_index >= len(actions):
+            return False
+        lead, stale = lead_m / scale, stale_m / scale
+        while self.owner_index < len(actions) and actions[self.owner_index]["_s"] < here - stale:
+            self.owner_index += 1
+        if self.owner_index >= len(actions):
+            return False
+        ahead = max(lead, OWNER_CLIMB_LEAD_M / scale) if actions[self.owner_index]["key"] == "up" else lead
+        if actions[self.owner_index]["_s"] > here + ahead:
+            return False
+        j = self.owner_index
+        a = actions[j]
+        self.owner_index = j + 1
+        takeoff_s = getattr(self, "owner_takeoff_s", None)
+        if a["key"] != "up" and takeoff_s is not None and here - takeoff_s < OWNER_TAKEOFF_DOWN_SKIP_M / scale:
+            self.log(f"刚起飞，跳过主人录制下降 {float(a['dur']):.1f} 秒（{j+1}/{len(actions)}）")
+            return False
+        self._owner_forget_height()
+        if a["key"] == "up":
+            self.owner_settles = self.owner_lifts = 0
+            self.owner_floor_back = None  # 主人自己要爬升，补升的那点不用再降
+        duration = max(.05, min(8., float(a["dur"])))
+        if a["key"] == "up":
+            hover = bool(a.get("hover"))
+            self.forward(not hover)
+            self._climb(duration, hover=hover)
+            self.forward(True)
+        else:
+            self.forward(True)
+            # 主人按 Ctrl 时一直按着 W（两张图 152 次里 151 次）：边飞边降，不是停下垂直降。
+            # 之前走的是悬停下降，同样的秒数在原地就降完了，主人滑过去的树/石头回放会撞上（审查 2026-12-11）。Claude
+            self._descend(duration, cruise=True)
+        self.log(f"照主人录制{'原地' if a['key']=='up' and a.get('hover') else ''}"
+                 f"{'爬升' if a['key']=='up' else '下降'} {duration:.1f} 秒（{j+1}/{len(actions)}）")
+        return True
+
+    def _owner_settle(self, scale):
+        """回放时离地明显偏高（视觉测高中位 ≥60 米）且前方 60 米内没有主人爬升：降回约 25 米。"""
+        flight = self.flight
+        median = getattr(flight, "visual_median", None) if flight else None
+        owner = owner_height_at(getattr(self, "owner_heights", None) or [], self.owner_progress, scale)
+        if median is None or median < max(OWNER_HIGH_M, (owner or 0.) + 35.):
+            return False
+        now = self.clock()
+        if now - getattr(self, "owner_settle_t", -1e9) < OWNER_SETTLE_GAP_S:
+            return False
+        if getattr(self, "owner_settles", 0) >= OWNER_SETTLE_LIMIT:
+            return False
+        if self._owner_key_ahead(scale):  # 前方 60 米内有主人任何按键（爬升或下降）就交给主人
+            return False
+        floor = max(OWNER_CLEAR_M, owner or 0.)  # 降到主人这里的高度，不一律降到 25 米（否则马上又补升）
+        # 一次最多降 2 秒，隔 10 秒再按新读数接着降：单个偏高读数一口气降 5 秒曾把人压到废墟地面（04:30 新芽第 1 段）
+        seconds = max(.3, min(OWNER_SETTLE_STEP_S, (median - floor) / max(1., flight.down)))
+        self.owner_settle_t = now
+        self.owner_settles = getattr(self, "owner_settles", 0) + 1
+        self._owner_forget_height()
+        self.log(f"视觉测高 {median:.0f} 米偏高（主人贴地飞），下降 {seconds:.1f} 秒")
+        self.forward(True)
+        self._descend(seconds)
+        self._owner_forget_height()
+        return True
+
+    def _owner_track(self, x, y):
+        """按当前位置更新沿路线里程（单调不倒退）。主人最后一个按键之后也要继续更新（审查 2026-12-10）。"""
+        if self.owner_path is None:
+            path = [(w.x, w.y) for w in self.owner_route.waypoints]
+            cum = [0.]
+            for a, b in zip(path, path[1:]):
+                cum.append(cum[-1] + math.dist(a, b))
+            self.owner_path, self.owner_cum = path, cum
+        idx = getattr(self, "remaining_index", 0) or 0
+        here, _, _ = _project(self.owner_path, self.owner_cum, (x, y), idx - 2, idx + 2)
+        self.owner_progress = max(here, self.owner_progress)
+        return self.owner_progress
+
+    def _owner_on_line(self, x, y, scale):
+        """离主人折线 40 米内才照主人升降/补升（主人 2026-12-11：脱困传送到 366 米外再飞回来时，
+        途中照按了主人在航点那边的下降，撞进崖下）。"""
+        self._owner_track(x, y)
+        idx = getattr(self, "remaining_index", 0) or 0
+        _, d, _ = _project(self.owner_path, self.owner_cum, (x, y), idx - 2, idx + 2)
+        return d * scale <= OWNER_ON_LINE_M
+
+    def _owner_key_ahead(self, scale, ahead_m=60.):
+        limit = self.owner_progress + ahead_m / scale
+        for a in (self.owner_actions or [])[self.owner_index:]:
+            return a["_s"] <= limit
+        return False
+
+    def _owner_lift(self, scale):
+        """主人在这一带飞得比我们高 15 米以上（录制画面测得）且最近视觉测高新鲜：提前补升。
+        主人过崖、风车塔一带靠抬头升高，录制里只有空格段（实跑 2026-12-10 弗利斯第 2 段离地 14–22 米，主人 40–65 米）。"""
+        flight = getattr(self, "flight", None)
+        recent = getattr(flight, "visual_recent", None) if flight else None
+        heights = getattr(self, "owner_heights", None) or []
+        if not recent:
+            return False
+        now = self.clock()
+        stamp, current = recent
+        if now - stamp > OWNER_VISUAL_FRESH_S or now - getattr(self, "owner_lift_t", -1e9) < OWNER_CLIMB_GAP_S:
+            return False
+        if getattr(self, "owner_lifts", 0) >= OWNER_LIFT_LIMIT or self._owner_key_ahead(scale):
+            return False  # 前方有主人按键就交给主人，免得补升后再照录制爬一遍
+        owner = owner_height_at(heights, self.owner_progress, scale) if heights else None
+        if owner is not None and owner - current >= OWNER_CLIMB_GAP_M:
+            target, why = owner, f"主人这里约 {owner:.0f} 米"
+        elif current < OWNER_FLOOR_M:
+            target, why = max(OWNER_FLOOR_TARGET_M, owner or 0.), "贴树太低"
+        else:
+            return False
+        seconds = max(.3, min(OWNER_CLIMB_MAX_S, (target - current) / max(1., flight.up)))
+        self.owner_lift_t = now
+        self.owner_lifts = getattr(self, "owner_lifts", 0) + 1
+        self._owner_forget_height()
+        self.log(f"视觉测高 {current:.0f} 米，{why}，补升 {seconds:.1f} 秒")
+        if why == "贴树太低":
+            back = getattr(self, "owner_floor_back", None)
+            total = seconds * flight.up + (back[1] if back else 0.)
+            self.owner_floor_back = (self.owner_progress + OWNER_FLOOR_BACK_M / scale, total)
+        self.forward(True)
+        self._climb(seconds)
+        self._owner_forget_height()  # 升的过程中读数不准，升完再作废一次
+        return True
+
+    def _owner_wall_lift(self, scale):
+        """回放顶住不动（主人 2026-12-11：「这里卡住了，这里需要往上抬升」）：按着前进往上抬 2 秒翻过去，
+        同一航点最多 3 次，之后交给原有脱困。"""
+        flight = self.flight
+        if not flight:
+            return False
+        key = getattr(self, "remaining_index", None)
+        count = self.owner_wall_lifts[1] if getattr(self, "owner_wall_lifts", (None, 0))[0] == key else 0
+        if count >= OWNER_WALL_LIFTS:
+            return False
+        self.owner_wall_lifts = (key, count + 1)
+        self.owner_wall_t = self.clock()
+        # 顶住时抬的高度不记「要降回」：降回去就是回到刚才撞上的高度（审查 2026-12-11）
+        self._owner_forget_height()
+        self.log(f"回放：顶住不动，往上抬升 {OWNER_WALL_LIFT_S:.0f} 秒再继续（第 {count + 1} 次）")
+        self.forward(True)
+        self._climb(OWNER_WALL_LIFT_S)
+        self.forward(True)
+        self._owner_forget_height()
+        return True
+
+    def _owner_lift_back(self, scale):
+        """「贴树太低」补升过的高度，飞过 50 米后降回去；主人录制里接着要爬升就不再降。"""
+        back = getattr(self, "owner_floor_back", None)
+        if not back or self.owner_progress < back[0]:
+            return False
+        self.owner_floor_back = None
+        flight = self.flight
+        seconds = max(.3, min(OWNER_SETTLE_MAX_S, back[1] / max(1., flight.down)))
+        self._owner_forget_height()
+        self.log(f"补升处已飞过，降回 {seconds:.1f} 秒")
+        self.forward(True)
+        self._descend(seconds)
+        self._owner_forget_height()
+        return True
+
+    def _owner_forget_height(self):
+        """高度刚变过（起飞、主人按键、补降）：旧视觉读数作废，等新读数。"""
+        flight = getattr(self, "flight", None)
+        if flight:
+            flight.visual_median = None
+            flight.visual_recent = None
+            flight.visual_epoch = getattr(flight, "visual_epoch", 0) + 1
 
     def taboo_rows(self, now):
         return [dict(x=z.xy[0], y=z.xy[1], radius_m=self.taboo.radius_m,
@@ -1856,3 +2477,19 @@ def fit_climb_pair(samples):
                           else "无法区分")
             result["ctrl_comparison"] = conclusion
     return result
+
+
+LAG_BAD_MS = 800     # 左下角延迟到这么高（或显示「--ms」）算网络卡顿（主人 2026-12-11：网络卡顿时左下角能看到延迟）
+LAG_OK_MS = 500
+
+
+def parse_latency(text):
+    """左下角「206ms」→ 206；「--ms」（断线/没读数）→ inf；读不到 ms → None。"""
+    import re
+    t = "".join(str(text).split()).lower()
+    m = re.search(r"(\d{2,5})ms", t)
+    if m:
+        return int(m.group(1))
+    if re.search(r"[-—_~]{1,3}ms", t):
+        return float("inf")
+    return None

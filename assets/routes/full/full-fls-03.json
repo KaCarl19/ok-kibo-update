@@ -5,130 +5,180 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 4256.33,
-      "y": 4179.23,
+      "x": 2002.0,
+      "y": 3998.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4210.33,
-      "y": 3857.2299999999996,
+      "x": 2104.0,
+      "y": 4013.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4043.08,
-      "y": 3625.35,
+      "x": 2206.0,
+      "y": 4028.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4074.1178047228154,
-      "y": 3098.0516000000002,
+      "x": 2306.0,
+      "y": 4104.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4295.29,
-      "y": 2986.74,
+      "x": 2406.0,
+      "y": 4180.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3890.61,
-      "y": 2683.86,
+      "x": 2506.0,
+      "y": 4220.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4200.6716,
-      "y": 2481.6521952771845,
+      "x": 2606.0,
+      "y": 4260.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4217.84,
-      "y": 2818.66,
+      "x": 2779.0,
+      "y": 4265.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3902.1838235294117,
-      "y": 2110.9500000000003,
+      "x": 2952.0,
+      "y": 4270.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3761.83,
-      "y": 1986.95,
+      "x": 3125.0,
+      "y": 4275.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3748.27,
-      "y": 2274.7,
+      "x": 3298.0,
+      "y": 4280.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
+    }
+  ],
+  "actions": [
+    {
+      "x": 2050.0,
+      "y": 3988.0,
+      "key": "up",
+      "dur": 1.97,
+      "hover": false,
+      "t": 1036.94
     },
     {
-      "x": 3463.94,
-      "y": 2426.63,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2250.0,
+      "y": 4056.0,
+      "key": "up",
+      "dur": 0.41,
+      "hover": false,
+      "t": 1043.86
     },
     {
-      "x": 3751.5163199999997,
-      "y": 2800.18,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2438.0,
+      "y": 4196.0,
+      "key": "up",
+      "dur": 0.8,
+      "hover": false,
+      "t": 1050.94
     },
     {
-      "x": 3463.94,
-      "y": 2426.63,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2484.0,
+      "y": 4220.0,
+      "key": "up",
+      "dur": 0.2,
+      "hover": false,
+      "t": 1052.47
     },
     {
-      "x": 3375.4,
-      "y": 2286.42,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2538.0,
+      "y": 4242.0,
+      "key": "up",
+      "dur": 0.28,
+      "hover": false,
+      "t": 1054.28
     },
     {
-      "x": 3225.511428571429,
-      "y": 2207.785714285714,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2588.0,
+      "y": 4256.0,
+      "key": "up",
+      "dur": 0.88,
+      "hover": false,
+      "t": 1055.92
     },
     {
-      "x": 3194.88,
-      "y": 1900.22,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2674.0,
+      "y": 4266.0,
+      "key": "up",
+      "dur": 0.78,
+      "hover": false,
+      "t": 1058.64
     },
     {
-      "x": 3373.3716,
-      "y": 1819.2878047228155,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
+      "x": 2730.0,
+      "y": 4268.0,
+      "key": "up",
+      "dur": 0.39,
+      "hover": false,
+      "t": 1060.34
+    },
+    {
+      "x": 3056.0,
+      "y": 4276.0,
+      "key": "down",
+      "dur": 4.53,
+      "hover": false,
+      "t": 1070.23
+    },
+    {
+      "x": 3182.0,
+      "y": 4278.0,
+      "key": "up",
+      "dur": 0.31,
+      "hover": false,
+      "t": 1075.48
+    }
+  ],
+  "heights": [
+    {
+      "x": 2278.0,
+      "y": 4080.0,
+      "m": 9.6
+    },
+    {
+      "x": 2282.0,
+      "y": 4082.0,
+      "m": 8.7
+    },
+    {
+      "x": 2296.0,
+      "y": 4092.0,
+      "m": 12.4
     }
   ]
 }

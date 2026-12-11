@@ -36,8 +36,20 @@ class RouteOptimizer:
     def staging(self, region):
         return self.routes / "staging" / region
 
+    def replay(self, region):
+        """随包路线是主人手飞录制（带 actions）：不用自动规划去换它（源码环境跑完一圈会被换回旧式路线，2026-12-11 审查）。"""
+        for f in (self.root / "assets" / "routes" / "full").glob(f"full-{region}-*.json"):
+            try:
+                if '"actions"' in f.read_text(encoding="utf-8"):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def start(self, region):
         """后台开始优化这张图；已经在跑就不重复开。安装包不带 tools/plan_full.py，不优化。"""
+        if self.replay(region):
+            return False
         if not (self.root / "tools" / "plan_full.py").is_file():
             return False
         if (self.staging(region) / "READY").is_file():
@@ -61,7 +73,7 @@ class RouteOptimizer:
     def apply(self, region) -> bool:
         """暂存目录里有做好的新路线就换上（旧的移到 routes/old/），返回是否换了。"""
         staging = self.staging(region)
-        if self.busy(region) or not (staging / "READY").exists():
+        if self.replay(region) or self.busy(region) or not (staging / "READY").exists():
             return False
         new = sorted(staging.glob(f"full-{region}-*.json"))
         if not new:

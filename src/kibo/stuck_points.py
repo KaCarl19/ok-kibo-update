@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 
 # 事件文字 → 权重（越严重权重越高）
 WEIGHTS = (
+    ("无法起飞", 3.0),
     ("定位丢失", 3.0),
     ("没有定位", 3.0),
     ("认不出位置", 3.0),
@@ -122,6 +123,12 @@ def planning_avoid(path, region):
     if region == "xysg" and not any(dist((x, y), (4116, 5714)) < 1 for x, y, _ in zones):
         zones.append((4116., 5714., 45.))
     return zones
+
+
+STATIC_FLIGHT_SPOTS = {
+    "xysg": ((4408, 5212), (5226, 3976), (2450, 4165)),
+    "fls": ((4264, 4110), (2412, 5022), (4230, 5798)),
+}
 
 
 def load_avoid(path: Path, region: str):

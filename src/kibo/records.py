@@ -53,6 +53,8 @@ def merge_into(old: "KiboRecord", new: "KiboRecord") -> "KiboRecord":
     fill = {}
     if new.accuracy_m is not None and (old.accuracy_m is None or new.accuracy_m < old.accuracy_m):
         fill.update(x=new.x, y=new.y, accuracy_m=new.accuracy_m, note=new.note)
+    if not old.screenshot and new.screenshot:
+        fill["screenshot"] = new.screenshot
     if not old.route and new.route:
         fill["route"] = new.route
     return replace(old, **fill)
@@ -108,7 +110,7 @@ class RecordBook:
         if meters_per_px(region) is None:
             self._recent.append((now, x, y))
         record = KiboRecord(datetime.fromtimestamp(now, BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
-                            region, x, y, route, source, note, "", accuracy_m)
+                            region, x, y, route, source, note, screenshot, accuracy_m)
         with _FILE_LOCK:
             records = self._read_all()
             for i, old in enumerate(records):

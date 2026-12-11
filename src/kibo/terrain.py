@@ -42,7 +42,17 @@ class Terrain:
         return UNKNOWN, False
 
     def crossed_levels(self, a, b):
-        # 穿越网格线的参数将线段拆成单格区间，连很短的过角区间也计入。
+        for x, y in self._crossed_cells(a, b):
+            yield self.point(x, y)[0]
+
+    @staticmethod
+    def _crossed_cells(a, b):
+        # 每个穿过的网格取一个中点，短暂擦过的角落也要计入。
+        for _, xy in Terrain._cell_entries(a, b):
+            yield xy
+
+    @staticmethod
+    def _cell_entries(a, b):
         cuts = {0., 1.}
         for start, end in zip(a, b):
             low, high = sorted((start, end))
@@ -50,8 +60,8 @@ class Terrain:
                 cuts.add((line-start)/(end-start))
         times = sorted(cuts)
         for left, right in zip(times, times[1:]):
-            t = (left+right)/2
-            yield self.point(*(u+(v-u)*t for u,v in zip(a,b)))[0]
+            t = (left + right) / 2
+            yield left, tuple(u + (v-u)*t for u, v in zip(a, b))
 
     def segment(self, a, b):
         """按行进方向统计层界、进入岩石次数和累计上跨级数。"""
@@ -69,16 +79,73 @@ class Terrain:
 
     def ahead(self, a, b):
         """相对脚下已知层级，取前方最高处；同一层反复上下只预留一次净空。"""
-        base, rock = self.point(*a)
+        return self.max_rise([a, b], dist(a, b))
+
+    def max_rise(self, points, meters, scale=1.):
+        """沿折线按米截断，相对起点统计最高层差和岩障。"""
+        points = iter(points)
+        start = next(points, None)
+        if start is None:
+            return True, 0
+        base, rock = self.point(*start)
+        rock |= base == UNKNOWN
         rise = 0
-        pieces = max(1, ceil(dist(a, b) / STEP))
-        for i in range(1, pieces + 1):
-            t = i / pieces
-            level, obstacle = self.point(a[0] + t*(b[0]-a[0]), a[1] + t*(b[1]-a[1]))
-            rock |= obstacle
-            if base != UNKNOWN and level != UNKNOWN:
-                rise = max(rise, level-base)
+        for end in points:
+            length = dist(start, end) * scale
+            if not length:
+                continue
+            fraction = min(1., meters / length)
+            stop = tuple(u + fraction * (v-u) for u, v in zip(start, end))
+            for xy in (*self._crossed_cells(start, stop), stop):
+                level, obstacle = self.point(*xy)
+                rock |= obstacle or level == UNKNOWN
+                if base != UNKNOWN and level != UNKNOWN:
+                    rise = max(rise, level-base)
+            meters -= length
+            if meters <= 0:
+                break
+            start = end
         return rock, rise
+
+    def green_profile(self, points, meters, scale):
+        """按入格距离统计首处岩石、相对首个绿色层级的最大升幅和降幅。"""
+        first_rock = float("inf")
+        base = None
+        rise = drop = 0
+        travelled = 0.
+
+        def observe(xy, distance):
+            nonlocal first_rock, base, rise, drop
+            level, rock = self.point(*xy)
+            if rock:
+                first_rock = min(first_rock, distance)
+            if level in range(4):
+                if base is None:
+                    base = level
+                rise = max(rise, level - base)
+                drop = max(drop, base - level)
+
+        points = iter(points)
+        start = next(points, None)
+        if start is not None:
+            observe(start, 0.)
+        for end in points:
+            length = dist(start, end) * scale
+            if not length:
+                continue
+            span = min(length, meters - travelled)
+            stop = tuple(u + (v-u)*span/length for u, v in zip(start, end))
+            for fraction, xy in self._cell_entries(start, stop):
+                observe(xy, travelled + span*fraction)
+            travelled += span
+            observe(stop, travelled)
+            if travelled >= meters:
+                break
+            start = end
+        return first_rock, rise, drop
+
+    def green_rise(self, points, meters, scale=1.):
+        return self.green_profile(points, meters, scale)[:2]
 
     def edges(self):
         edge = np.zeros_like(self.rock)

@@ -33,7 +33,9 @@ def normalized_title(text):
 def map_header(title, floor):
     import re
     title = normalized_title(title)
-    return ("冒险地图" in title or "世界地图" in title
+    # 实跑 2026-12-10：「冒险地图·克大风车」被读成「冒地图克大风车」，传送连跳两点。左上角大世界 HUD 没有「地图」二字。
+    return ("冒险地图" in title or "世界地图" in title or ("地图" in title and "冒" in title[:3])
+            or (title.startswith("冒") and "地" in title[1:4])  # 2026-12-11 读成「冒检地扫克大风车」
             or (any(hint in title for hint in ("冒险地", "险地", "新芽山谷", "弗利斯城邦", "夏露露村"))
                 and re.search(r"[0-9]+层", normalized_title(floor)) is not None))
 

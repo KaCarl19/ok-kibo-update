@@ -17,6 +17,7 @@ RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许操作氪金内容"
 IDLE = "无命令自动结束(分钟)"
 DIR = "通道目录"
+AUTO = "程序打开时自动打开 AI 通道"
 
 
 class AIControlMixin:
@@ -283,8 +284,9 @@ class AIControlTask(AIControlMixin, BaseTask):
         super().__init__(*args, **kwargs)
         self.name = "AI 操控通道"
         self.description = "允许本机 AI 截图、读取定位和操作游戏。"
-        self.default_config.update({RISK: False, PAID: False, IDLE: 30, DIR: "user_data/ai_control"})
-        self.config_description.update({RISK: "开启后本机程序可模拟键鼠。", PAID: "高风险：允许抽卡、充值和购买，可能消耗货币或真实资金。重启任务生效。"})
+        self.default_config.update({RISK: False, PAID: False, IDLE: 30, DIR: "user_data/ai_control", AUTO: False})
+        self.config_description.update({RISK: "开启后本机程序可模拟键鼠。", PAID: "高风险：允许抽卡、充值和购买，可能消耗货币或真实资金。重启任务生效。",
+                                        AUTO: "程序每次打开、游戏进入大世界后自动打开 AI 通道；开始跑图等其他任务时自动让出，任务结束后再打开。"})
 
     def run(self):
         if self.config.get(RISK) is not True:
@@ -298,10 +300,15 @@ class AIControlTask(AIControlMixin, BaseTask):
             self._ai_child = client
             self.log_info(f"子会话模式：AI 通道键鼠走子会话输入助手（会话 {info.get('session')}）")
         limit = protocol.number(self.config.get(IDLE), .01, 525600) * 60
+        if self.config.get(AUTO) is True:
+            limit = float("inf")  # 常开：只在其他任务开始时让出
         self.ai_open(self.config.get(DIR), self.config.get(PAID) is True)
         last_ping = 0.
         try:
             while self.enabled and not self.exit_is_set() and time.monotonic() - self._ai_last < limit:
+                if any(t is not self and t.enabled for t in list(getattr(vars(self).get("executor"), "onetime_tasks", ()))):
+                    self.log_info("其他任务开始，AI 通道先让出，任务结束后自动再打开")
+                    break
                 op = self.ai_serve()
                 if op == "stop":
                     break
