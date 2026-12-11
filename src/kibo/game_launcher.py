@@ -27,6 +27,9 @@ def world_text(names):
     return sum(any(word in name for name in names) for word in WORLD_WORDS) >= 3
 
 
+# Esc 主菜单底部的固定入口（OCR 名字两端的「·」已去掉）。Claude
+MENU_WORDS = ("帮助", "心得", "家园中枢", "家园", "背包", "星临图志", "星源之庭", "成就")
+
 # 标题画面进入按钮：现版本是「开始旅程」。Claude
 ENTRY_WORDS = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "开始旅程", "重新连接", "重新连接游戏")
 
@@ -48,6 +51,13 @@ def decision(boxes, world, allow_paid=False, close_monthly=False):
             and not re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
         from types import SimpleNamespace
         return "点击", SimpleNamespace(base=(1920, 1080), x=950, y=962, width=20, height=20, name="关闭获得奖励")
+    # Esc 主菜单：底部一排固定入口，右侧有「商城」入口按钮但不是购买画面。只点右上角 ✕ 关掉（1080p 约 1868,44）。
+    # 2026-12-10 实测：轮盘误判后按 Esc 打开了主菜单，被当成氪金画面停了整轮。有价格/购买/充值字样仍按氪金画面处理。Claude
+    if (sum(word in names for word in MENU_WORDS) >= 4
+            and not any(word in text for word in ("充值", "购买", "抽取", "祈愿", "¥", "￥"))
+            and not re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
+        from types import SimpleNamespace
+        return "点击", SimpleNamespace(base=(1920, 1080), x=1850, y=26, width=36, height=36, name="关闭主菜单")
     if (any(word in text for word in ("充值", "购买", "月卡", "商城", "抽取", "祈愿", "礼包", "¥", "￥"))
             or re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
         if (close_monthly and "月卡" in text and not any(w in text for w in BUY_WORDS)

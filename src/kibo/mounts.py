@@ -140,10 +140,29 @@ def live_slots(frame):
 
 
 def wheel_open(frame):
-    """骑乘轮盘是否开着：至少两个格位上有橙色飞行徽章。不依赖读轮盘时截的参考图（那张可能截在展开动画中途）。"""
+    """骑乘轮盘是否开着：顶部「坐骑 | 载具」页签 + 至少一个格位上有橙色飞行徽章。
+    只看徽章会把城里的橙色灯火当成轮盘（2026-12-10 弗利斯城邦：误按 Esc 打开了主菜单，之后传送全失败）。"""
     if frame is None or not getattr(frame, "size", 0):
         return False
-    return len(live_slots(frame)[1]) >= 2
+    return wheel_tabs(frame) and len(live_slots(frame)[1]) >= 1
+
+
+def wheel_tabs(frame):
+    """轮盘顶部的页签条：选中的一侧是亮白圆角条，另一侧是暗色。按屏高居中量（1080p 实测选中侧 89% 白、另一侧 4%）。"""
+    h, w = frame.shape[:2]
+    cx = w / 2
+
+    def white(top, bottom, left, right):
+        roi = frame[round(top*h):round(bottom*h), max(0, round(cx+left*h)):round(cx+right*h), :3]
+        if not roi.size:
+            return 0.0
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return float(((hsv[..., 2] > 215) & (hsv[..., 1] < 40)).mean())
+
+    left, right = white(.143, .165, -.20, -.05), white(.143, .165, .05, .20)
+    # 页签条上下边缘分明：上方、下方都不能是一片亮白（云、雪地）
+    above, below = white(.105, .122, -.20, .20), white(.180, .195, -.20, .20)
+    return max(left, right) > .6 and min(left, right) < .25 and above < .3 and below < .3
 
 
 def ground_badge(frame, slot):
