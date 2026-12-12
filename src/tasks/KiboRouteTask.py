@@ -18,7 +18,7 @@ from uuid import uuid4
 from ok import BaseTask
 
 from src.kibo.game_launcher import LaunchPaused
-from src.kibo import mounts
+from src.kibo import game_locale, mounts
 from src.kibo.live_debug import RouteDebug, hint_boxes, live
 from src.kibo.apmap_client import DEFAULT_URL, APMapClient
 from src.kibo.scan import ScanCycler
@@ -45,6 +45,14 @@ TAKEOFF_SPOT_M = 15
 TAKEOFF_TRAP_M = 40
 
 
+def _foreign_flight_hud(task, frame):
+    if getattr(task, "_game_lang", None) not in game_locale.SERVERS or frame is None:
+        return False
+    # GPT：Space、Ctrl 和四个单键帽同时出现才是飞行提示，速度表单独无法区分悬停和落地。
+    from bsm.mount import detect_flight_keycaps
+    return detect_flight_keycaps(frame[:, :, :3], frame.shape[0])
+
+
 def _same_takeoff_spot(a, b, scale, radius):
     if a[0] != b[0]:
         return False
@@ -56,6 +64,7 @@ BOSS_AVOID_M = 60  # 首领周围禁飞半径（米）
 WHEEL_HOLD = 3.6  # 长按 T 开轮盘最长按住多久（秒）；子会话里轮盘 1.3–1.9 秒才展开稳定
 AUTO_PLAN = "自动规划未扫奇波"
 FULL_MAP = "整图全覆盖"
+MY_REPLAY = "回放我的录制"  # 玩家用「录制路线」飞一遍，这里照着复现（主人 2026-12-12）
 FULL_REGIONS = {"新芽山谷": "xysg", "弗利斯城邦": "fls"}
 BOTH_MAPS = "两图都跑"
 REGION_NAMES = {"xysg": "新芽山谷", "fls": "弗利斯城邦", "xll": "夏露露村"}
@@ -72,6 +81,17 @@ PITCH_WATCH = "俯仰漂移看门狗(试验)"
 OWNER_HORIZON = {"fls": .375, "xysg": .24}
 PITCH_PX_PER_DEG = 1100 / 90
 VFOV_HALF_TAN = 9 / 16  # 16:9、水平视场 90 度
+
+
+class _NoOptimizer:
+    def apply(self, region):
+        return False
+
+    def start(self, region):
+        pass
+
+    def busy(self, region):
+        return False
 
 
 def horizon_pitch_px(horizon):
@@ -303,7 +323,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
     """按路线自动跑图；APbetterMap 提示发现特殊奇波时截图并记录坐标。"""
 
     ADVANCED = "显示高级设置"
-    BASIC_SETTINGS = ("我已了解键鼠模拟的封号风险", "整图地图", "从第几段开始", "发现后", mounts.USE,
+    BASIC_SETTINGS = ("我已了解键鼠模拟的封号风险", "路线来源", "录制文件", "整图地图", "从第几段开始", "发现后", mounts.USE,
                       "骑乘方式", "前进键", "切人键", "跑完后补飞(分钟)", "自动关闭每日月卡画面")
     _previous_landing_unlocated = False
     _route_locator = None
@@ -328,6 +348,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "切人键": "1,2,3",
             "切人间隔(秒)": 4.0,
             "路线文件": "",
+            "录制文件": "",
             "路线来源": FULL_MAP,  # 新装直接能跑：随包带整图路线（2026-12-10 玩家反馈）
             "规划最长(分钟)": 5,
             "规划包含首领": False,
@@ -396,6 +417,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             "跑图时循环扫描": "游戏里切人会自动扫描并重置 15 秒扫描冷却；跑图时按切人键轮流切人来连续扫描（不按 Tab）",
             "切人间隔(秒)": "多久切一次人（= 扫描一次）；飞行约 8 米/秒、扫描约 100 米，4 秒足够重叠",
             "路线文件": "user_data/routes 下的路线 JSON",
+            "录制文件": f"（试验功能，建议先录一小段试回放）路线来源选「{MY_REPLAY}」时用：「录制路线」保存在 user_data/recorded_routes 下的 .json。"
+                        "沿你飞过的线走，在同样的位置照你按的空格/Ctrl 升降，镜头低到你录制时的角度；要骑录制时那只坐骑",
             "路线来源": "选择已有路线，或按今日覆盖每圈重新规划。自动规划前请打开内置大地图或副屏网页并开启扫图。",
             "规划最长(分钟)": "每圈预计飞行时间，至少保留一个可达航点",
             "规划包含首领": "一般不要开：首领周围 60 米是禁飞区（靠近会被拉进战斗），开了也只会绕开",
@@ -411,8 +434,10 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         self.config_type.update({
             mounts.USE: {"type": "drop_down", "options": [mounts.AUTOMATIC, mounts.NONE, *mounts.DIRECTIONS]},
             mounts.METHOD: {"type": "drop_down", "options": [mounts.AUTO, mounts.MOVE, mounts.CLICK]},
-            "路线来源": {"type": "drop_down", "options": ["路线文件", AUTO_PLAN, FULL_MAP]},
+            "路线来源": {"type": "drop_down", "options": ["路线文件", AUTO_PLAN, FULL_MAP, MY_REPLAY]},
             "整图地图": {"type": "drop_down", "options": [*FULL_REGIONS, BOTH_MAPS]},
+            "录制文件": {"type": "file_selector", "selector_type": "file",
+                         "dialog_title": "选择录制", "filter": "录制 (*.json)"},
             "路线文件": {"type": "file_selector", "selector_type": "file",
                          "dialog_title": "选择路线", "filter": "路线 (*.json)"},
             "发现后": {"type": "drop_down", "options": ["记录并继续", "记录并停止"]},
@@ -601,6 +626,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             return False  # 弹窗前根据旧画面选定的坐标已过期
         if (summary := vars(self).get("_run_summary")) and summary.deadline is not None:
             self._verify_backfill_screen(summary)
+        self._guard_foreign_map_input()
         if time.monotonic() >= getattr(self, "_wheel_click_until", math.inf):
             return False
         if self._child is None:
@@ -635,14 +661,23 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 # 使用 ok 的 OCR 后端，待机时不等待任务执行器解除暂停。
                 boxes, _ = self.ocr_fun("default")(relative_box(w, h, 0, 0, 1, 1), frame,
                                                     None, 1, self.ocr_default_threshold, "default")
-                return boxes or ()
+                return boxes or ()  # GPT：ocr_fun 构造文本框时已调用本任务的 fix_texts。
 
             def inspect(frame):
                 boxes = read_text(frame)
                 world = detect_minimap(frame) is not None and (
                     self._world_hud(frame) or launch.world_text([b.name for b in boxes]))
-                return launch.decision(boxes, world, self.config.get(launch.PAID),
-                                       self.config.get(launch.MONTHLY) is True)
+                lang = getattr(self, "_game_lang", None)
+                names = {b.name for b in boxes}
+                if len(names.intersection(launch.MENU_WORDS)) >= 4:
+                    self._feedback("esc_menu", frame)
+                state, box = launch.decision(boxes, world, self.config.get(launch.PAID) and lang == "zh-CN",
+                                             self.config.get(launch.MONTHLY) is True and lang == "zh-CN", lang=lang)
+                if state == "遇到氪金画面":
+                    self._feedback("paid_screen", frame)
+                if lang in game_locale.SERVERS and state != "就绪":  # 还没认出语言（黑屏、加载）时照国服流程走
+                    raise launch.LaunchPaused("请手动把游戏开到大世界后再开始跑图")
+                return state, box
 
             client = child or ChildInputClient()
             def click(x, y):
@@ -659,13 +694,16 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
                 def press_launcher(x, y):
                     # 只点启动器里已认出的「启动游戏」按钮（客户区像素），先把启动器放到前台。
+                    if getattr(self, "_game_lang", None) in game_locale.SERVERS:
+                        raise launch.LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                     agent.try_call("front")
                     self.sleep(.5)
                     check()
                     agent.call("click", x=x, y=y)
 
                 launch.prepare(manager, session, check, inspect, click, read_text=read_text,
-                               press_launcher=press_launcher, notify=self.log_info)
+                               press_launcher=press_launcher, notify=self.log_info,
+                               language=lambda: getattr(self, "_game_lang", None))
             except launch.LaunchPaused as error:
                 self.info_set("游戏准备", str(error))
                 self.log_info(f"游戏准备暂停：{error}")
@@ -693,11 +731,17 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         self._child_readonly = True  # 跑图里的 AI 通道在子会话模式下只读（截图/OCR/定位），键鼠只走助手
         self.log_info(f"子会话输入助手已就绪（会话 {info.get('session')}），跑图不占用你的鼠标键盘")
 
+    def _guard_foreign_map_input(self):
+        if getattr(self, "_game_lang", None) in game_locale.SERVERS:
+            if warning := self._route_screen_warning(self.next_frame()):
+                raise LaunchPaused(warning)
+
     def swipe_relative(self, from_x, from_y, to_x, to_y, duration=0.5, settle_time=0):
         if self._refresh_guard():
             return
         if (summary := vars(self).get("_run_summary")) and summary.deadline is not None:
             self._verify_backfill_screen(summary)
+        self._guard_foreign_map_input()
         if self._child is None:
             return super().swipe_relative(from_x, from_y, to_x, to_y, duration=duration, settle_time=settle_time)
         self._child.call("drag", x1=from_x, y1=from_y, x2=to_x, y2=to_y, seconds=duration)
@@ -862,6 +906,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             return
         why["有读数"] += 1
         self._vh_last = (now, reading.meters, reading.confidence)
+        if getattr(self, "_owner_replay", False):
+            history = getattr(self, "_report_heights", [])
+            self._report_heights = [(t, v) for t, v in history if now - t <= 15][-2:]
+            self._report_heights.append((now, reading.meters))
+            if len(self._report_heights) == 3:
+                self._report_height = now, median(v for _, v in self._report_heights)
         flight = getattr(self, "_flight", None)
         gated = "无飞行参照"
         if isinstance(flight, FlightHeight):
@@ -1122,7 +1172,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self.log_info(f"小地图视野与箭头偏差 {offset:.0f} 度")
             self._camera_leveled = True
             self._owner_pitch_px = 0
-            target = OWNER_HORIZON.get(vars(self).get("_owner_region")) if owner and vars(self).get("_owner_replay") else None
+            target = ((vars(self).get("_owner_horizon") or OWNER_HORIZON.get(vars(self).get("_owner_region")))
+                      if owner and vars(self).get("_owner_replay") else None)
             if target is not None:
                 # 只做开环：光流地平线量的是镜头相对飞行方向的角度，坐骑下沉时会偏低，闭环会越压越低（审查 2026-12-10）。
                 look = horizon_pitch_px(target)
@@ -1227,6 +1278,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self._hold_forward(True)
             else:
                 self.send_key_down(key)
+                if str(key).isdigit():
+                    self._last_digit = key, time.monotonic()
             if key in ("space", "ctrl") and getattr(self, "_in_navigation", False) and getattr(self, "_flight_row", None):
                 self._recorder.flight(**dict(self._flight_row, w=self._holding,
                     space="space" in self._pressed, ctrl="ctrl" in self._pressed))
@@ -1319,11 +1372,18 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if frame is not None:
                 boxes = self.ocr(.7, .5, 1., .85, frame=frame) or ()
                 hint = mounts.flight_hud("".join(b.name for b in boxes))
+                if hint in (None, "上马中"):
+                    if boxes and hint is None:
+                        self._feedback("hint_unknown", frame)
+                    if _foreign_flight_hud(self, frame):
+                        return "空中"
                 if hint == "上马中":
                     mounting += 1  # 最多再等约 3 秒坐骑出现
                     continue
                 if hint:
                     return hint
+        if mounting:
+            self._feedback("hint_unknown", frame)
         return None
 
     def _wheel_walk(self, state):
@@ -1459,6 +1519,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     self._mount_params = params
                     return hint
             self.log_info(f"未确认坐骑格「{slot.direction}」的选择或飞行提示")
+        self._feedback("wheel")
         self._close_open_wheel(wheel, slot)
         raise mounts.Unconfirmed(f"坐骑格「{slot.direction}」两次未确认，停止任务")
 
@@ -1520,6 +1581,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         if frame is None or not frame.size:
             raise RuntimeError("未取得轮盘画面")
         if label is None:
+            self._feedback("wheel", frame)
             raise RuntimeError("未确认骑乘轮盘，请检查界面和分辨率")
         slots, icons = mounts.live_slots(frame)
         self._still("wheel", frame)
@@ -1660,6 +1722,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
     def _prepare_mounts(self, state, root=None):
         if not self._wheel_requested():
+            return False
+        if (self.config.get("路线来源") == MY_REPLAY and not self.config.get(mounts.BATCH)
+                and self.config.get(mounts.USE) == mounts.AUTOMATIC):
+            # 自动选坐骑会试骑别的坐骑并留在上面；玩家在「使用坐骑格」指定了格子就照常换到那一格
+            self.log_info("回放你自己的录制：不换坐骑，沿用你当前骑的那只（请骑录制时的同一只，按键时长才对得上高度；"
+                          "也可以在「使用坐骑格」直接指定那一格）", notify=True)
             return False
         if (self.config.get("路线来源") == FULL_MAP and not self.config.get(mounts.BATCH)
                 and self._replay_routes()):
@@ -1944,6 +2012,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         if debug := getattr(self, "_debug", None):
             debug.note_boxes(self.executor._last_frame, self.executor._last_frame_time,
                              hint_boxes(boxes, ("起飞", "上升", "下降", "高度", "跳跃", "疾跑", "奔跑")))
+        if getattr(self, "_game_lang", None) in game_locale.SERVERS and mounts.flight_hud(text) in (None, "上马中"):
+            if text and "_feedback_sessions" in vars(self):
+                self._feedback("hint_unknown")
+            if _foreign_flight_hud(self, getattr(self.executor, "_last_frame", None)):
+                return False
         self._ground_mount_only = False
         if "起飞" in text and not any(word in text for word in ("不能起飞", "无法起飞")):
             return True
@@ -2856,7 +2929,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self._pixels(-max(-50., min(50., offset))*float(self.config.get(SENSITIVITY)))
             self.sleep(.2)
 
-    def _route_notice(self):
+    def _route_notice(self, sample=None):
         now = time.monotonic()
         if now < self._notice_due:
             return
@@ -2866,6 +2939,17 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         refused = "当前无法切换角色" in text
         if refused and not self._switch_refused:
             self._switch_count += 1
+        if sample is not None and getattr(self, "_owner_replay", False):
+            if refused and not self._switch_refused:
+                keys = sorted(self._pressed | ({"w"} if self._holding else set()))
+                previous = self._last_digit
+                last = f"{previous[0]}，间隔 {now-previous[1]:.2f} 秒" if previous else "无"
+                self.log_info(f"切换角色被拒：位置 {sample.region} ({sample.x}, {sample.y})，按住 {keys}，上次数字键 {last}")
+            if self._pending_scan is not None:
+                service, position = self._pending_scan
+                if not refused:
+                    service.record_scan(position)
+                self._pending_scan = None
         self._switch_refused = refused
         if re.search(r"(饱腹|食物|饲料|口粮).{0,9}(不足|耗尽|用完|为零|为0|已空)|没有.{0,5}(食物|饲料|口粮)|饱腹值[:：]?0(?![0-9])", text):
             self.info_set("跑图状态", "坐骑食物或饱腹不足，已暂停")
@@ -2874,6 +2958,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         fed = "吃掉" in text and "恢复" in text and "饱腹" in text
         if fed and not self._fed_notice:
             self.log_info("坐骑已食用背包食物并恢复饱腹值")
+        if text and not (fed or refused):
+            self._feedback("toast")
         self._fed_notice = fed
 
     def _recall_kibo(self):
@@ -2895,10 +2981,14 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         denied = "无法" in text and "坐骑" in text
         if denied:
             self.log_info(f"游戏提示：{text}")
+        if text and not denied:
+            self._feedback("toast")
         return denied
 
     def _full_regions(self, current_region):
         """整图模式要跑的区域。两图都跑时先跑人所在的图。"""
+        if plan := vars(self).get("_replay_plan"):
+            return [plan[0]]
         choice = self.config.get("整图地图")
         if choice == BOTH_MAPS:
             return sorted(FULL_REGIONS.values(), key=lambda r: r != current_region)
@@ -2994,6 +3084,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
     def _full_segments(self, region):
         """某张图的全部分段文件；没有就先用安装包自带的实测路线，源码环境再用 tools/plan_full.py 生成。"""
+        if plan := vars(self).get("_replay_plan"):
+            return list(plan[1]) if region == plan[0] else []
         import importlib.util
         import shutil
         from pathlib import Path
@@ -3137,6 +3229,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             text = "".join(b.name for b in self.ocr(0, 0, .25, .085) or ())
         except Exception:
             text = "?"
+        self._feedback("map_title")
         self.log_info(f"地图标题连续 {tries} 次认不出（读到「{text}」）")
         return False
 
@@ -3175,6 +3268,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self._wait_still()  # 切区域有缩放动画，动画没停时拖动地图没反应
                 return
             self.sleep(1)
+        self._feedback("world_map", frame)
         raise RuntimeError(f"世界地图上没找到「{name}」")
 
     @staticmethod
@@ -3499,16 +3593,15 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             summary.stop(f"{warning}，结束补飞")
 
     def _route_screen_warning(self, frame):
-        from src.kibo.ai_control import WORDS
-        from src.kibo.game_launcher import BUY_WORDS
         boxes = self.ocr(frame=frame) if frame is not None else ()
         if not boxes:
             return "无法确认当前界面"
         text = "\n".join("".join(b.name.split()) for b in boxes)
-        # 「前往」在地点介绍、任务提示里很常见（2026-12-10 传送面板介绍「居民最常前往的狩猎…」误判，补飞一开始就结束）；
-        # 付费画面一定同时带商城/充值/礼包/价格等词，这里不单独用它。点击类判断（game_launcher）仍保留「前往」。Claude
-        if (any(word in text for word in (*WORDS, *BUY_WORDS) if word != "前往") or
-                re.search(r"[$€£]\s*\d|\d+(?:\.\d+)?\s*(?:元(?![素纪单宵旦])|USD|CNY|RMB)", text, re.I)):
+        from src.kibo.game_launcher import MENU_WORDS
+        if len({b.name for b in boxes}.intersection(MENU_WORDS)) >= 4:
+            self._feedback("esc_menu", frame)
+        if any(word in text for word in game_locale.PAID_WORDS) or game_locale.PRICE.search(text):
+            self._feedback("paid_screen", frame)
             return "发现付费相关画面"
         return None
 
@@ -3533,7 +3626,10 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
     def _hint_text(self):
         try:
-            return "".join(b.name for b in self.ocr(0.7, 0.5, 1.0, 0.85) or ())
+            text = "".join(b.name for b in self.ocr(0.7, 0.5, 1.0, 0.85) or ())
+            if text and mounts.flight_hud(text) is None:
+                self._feedback("hint_unknown")
+            return text
         except Exception:
             return ""
 
@@ -3894,6 +3990,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 if gap > 1.3 and not zoomed and self._child is None:
                     if self._refresh_guard(clicking=True):
                         continue
+                    self._guard_foreign_map_input()
                     self.scroll_relative(.45, .5, -1)
                     self.sleep(.6)
                     scales, approx, zoomed = None, center, True
@@ -3932,10 +4029,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 title = normalized_title("".join(box.name for box in boxes))
             except Exception:
                 title = ""
-            if title:
-                if not titles_match(title, point.name):
-                    raise RuntimeError(f"面板标题与目标传送点不符（识别到「{title}」，要去「{point.name}」）")
-            else:
+            self._feedback("teleport_panel", panel)
+            lang = getattr(self, "_game_lang", None)
+            matched = lang != "ja" and title and titles_match(title, point.name)
+            if title and not matched and lang not in game_locale.SERVERS:
+                raise RuntimeError(f"面板标题与目标传送点不符（识别到「{title}」，要去「{point.name}」）")
+            if not matched:
                 # 没有 OCR 结果：确认右侧面板已打开，且传送点就在刚点的位置附近
                 # （地图会把点移到中心，但在地图边缘移不动，所以不能只看中心）。
                 ph, pw = panel.shape[:2]
@@ -4164,13 +4263,54 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             return True
         return False
 
+    def fix_texts(self, detected_boxes):
+        result = super().fix_texts(detected_boxes)
+        if "_feedback_sessions" in vars(self) and getattr(self, "_game_lang", None) in game_locale.SERVERS:
+            self._feedback_session(self._game_lang)
+        return result
+
+    def _feedback_session(self, lang):
+        if lang not in self._feedback_sessions:
+            self._feedback_sessions[lang] = game_locale.FeedbackShots(Path("user_data/server_feedback"), lang)
+            self.log_info(f"当前识别到{game_locale.SERVERS[lang]}。已适配地图名、步行提示和轮盘文字。"
+                          "飞行提示、传送面板、限制提示和付费画面仍待确认，遇到时会在本机留图。"
+                          "启动、登录和公告请手动处理。")
+        return self._feedback_sessions[lang]
+
+    def _feedback(self, kind, frame=None):
+        lang = getattr(self, "_game_lang", None)
+        if lang not in game_locale.SERVERS or "_feedback_sessions" not in vars(self):
+            return False
+        if frame is None:
+            frame = getattr(self.executor, "_last_frame", None)
+        return self._feedback_session(lang).save(kind, frame)
+
     def run(self):
         if self.config.get("我已了解键鼠模拟的封号风险") is not True:
             self.log_info("自动跑图会模拟键鼠：请先在任务设置里勾选「我已了解键鼠模拟的封号风险」", notify=True)
             return
+        self._game_lang = None
+        vars(self).pop("_server_votes", None)
+        self._feedback_sessions = {}
+        self._hud_saved = False
+        try:
+            return KiboRouteTask._run_route(self)
+        finally:
+            for lang, shots in self._feedback_sessions.items():
+                if shots.saved:
+                    self.log_info(f"检测到你在用{game_locale.SERVERS[lang]}，这个服的部分界面文字还没适配。"
+                                  f"已在 user_data/server_feedback/{lang}/ 保存 {shots.saved} 张截图"
+                                  "（已遮住 UID，只存在你电脑上，没有上传）。方便的话请把这个文件夹发给作者："
+                                  "在 B站私信作者，或到 https://github.com/KaCarl19/ok-kibo/issues 提交，帮助适配这个服。",
+                                  notify=True)
+            del self._feedback_sessions
+
+    def _run_route(self):
         self._takeoff_fail = self._takeoff_claim = self._last_landing = self._last_transfer = None
         self._owner_replay = False
+        self._report_heights, self._report_height = [], None
         self._owner_region = None
+        self._owner_horizon = None
         self._takeoff_traps = []
         self._takeoff_bad = set()
         self._mount_params = None
@@ -4183,6 +4323,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             except LaunchPaused:
                 return
             self._start_child()
+        self._last_digit = self._pending_scan = None
         self._notice_due = self._switch_count = 0
         self._switch_refused = self._fed_notice = self._align_after_mount = False
         self._ground_mark = None
@@ -4205,7 +4346,19 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         self._previous_landing_unlocated = False
         self._cross_target = None
         self._recorder = None
-        full = self.config.get("路线来源") == FULL_MAP
+        self._replay_plan = None
+        if self.config.get("路线来源") == MY_REPLAY and not self.config.get(mounts.BATCH):
+            from src.kibo import player_replay
+            recording = str(self.config.get("录制文件") or "").strip()
+            if not recording:
+                self.log_info(f"「{MY_REPLAY}」需要先在「录制文件」选一个录制（user_data/recorded_routes 下的 .json）", notify=True)
+                return
+            try:
+                self._replay_plan = player_replay.build(recording, log=self.log_info)
+            except (ValueError, OSError) as error:
+                self.log_info(f"录制不能回放：{error}", notify=True)
+                return
+        full = self.config.get("路线来源") in (FULL_MAP, MY_REPLAY)
         recording = self.config.get("跑图录像(供分析)")
         self._camera_leveled = False
         self._vh_prev, self._vh_dumps, self._vh_saved = None, 0, -float("inf")
@@ -4270,6 +4423,9 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 if expected_region and sample.located and sample.region != expected_region:
                     sample = replace(sample, fix=False, region=None, x=None, y=None,
                                      m_per_px=None, heading=None, score=None)
+                if sample.located and not self._hud_saved and self._game_lang in game_locale.SERVERS:
+                    self._feedback("hud", self.next_frame())
+                    self._hud_saved = True
                 debug.sample = sample
                 live.publish(lambda: debug.snapshot(self))
                 return sample
@@ -4286,7 +4442,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             route = None
             if not calibration:
                 if full:
-                    bind_region(FULL_REGIONS.get(self.config.get("整图地图")))
+                    bind_region(self._replay_plan[0] if self._replay_plan else FULL_REGIONS.get(self.config.get("整图地图")))
                 elif not auto:
                     route = Route.load(self.config.get("路线文件"))
                     bind_region(route.region)
@@ -4362,12 +4518,15 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
             def scan_tick(sample):
                 nonlocal gray, archive, observed_ground
-                self._route_notice()
+                self._route_notice(sample)
                 # 切人即扫描；掉坐骑由导航统一处理（上不了坐骑时会先步行）。
                 if cycler:
                     for _, key in cycler.tick():
                         self._tap(key, .08)
-                        service.record_scan(sample)
+                        if getattr(self, "_owner_replay", False):
+                            self._pending_scan = service, sample
+                        else:
+                            service.record_scan(sample)
                 self._combat_tick(state, sensitivity)
                 if flying and self._takeoff_if_landed(sample):
                     flight.record_ground_level(observed_valid, observed_level)
@@ -4640,8 +4799,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 probe.observe(now, airborne and valid, trusted)
                 xy = (sample.x,sample.y) if valid else None
                 bound = flight.bound.advance(now, route.region, xy, sample.m_per_px, zone)
+                estimate = height
+                if nav.owner_replay:
+                    estimate = ledger(route.region).replay_height(now, airborne, self._report_height)
                 ledger(route.region).observe_bound(now, xy, sample.m_per_px, bound if airborne else None,
-                                                   height, route.region, grid, labels)
+                                                   estimate, route.region, grid, labels)
                 debug.observe(route.region, ledger(route.region), zone, trusted is not None)
                 debug.blocked = False
                 if self._recorder:
@@ -4649,7 +4811,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                         edge=[(p.x,p.y) for p in route.waypoints[target_index-1:target_index+1]] if target_index else None,
                         ground_time_age=now-flight.ground_time if flight.ground_time is not None else None,
                         ground_level=flight.ground_level, terrain_level=level, ground_continuous=flight.ground_continuous,
-                        height=height, height_integral=flight.height if airborne else None,
+                        replay_visual_height=estimate if nav.owner_replay else None, height=height, height_integral=flight.height if airborne else None,
                         height_bound=bound if airborne else None, height_trusted=trusted is not None,
                         anchor_age=age, w=self._holding, space="space" in self._pressed,
                         ctrl="ctrl" in self._pressed, cloud=severity, white=cloud_white, clarity_drop=cloud_drop)
@@ -4666,8 +4828,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     save_coverage(self._recorder.folder, ledgers)
                     book = ledgers[region]
                     est = len(book.estimate.scanned | book.scanned) if book.estimate is not None else len(book.scanned)
-                    self.log_info(f"{region} 已扫 {len(book.scanned)}（按估计高度 {est}），共 {len(book.targets)} 个目标，"
-                                  f"本段按上界确认 {len(book.segment_scanned)}")
+                    if book.replay:
+                        self.log_info(book.replay_report())
+                    else:
+                        self.log_info(f"{region} 已扫 {len(book.scanned)}（按估计高度 {est}），共 {len(book.targets)} 个目标，"
+                                      f"本段按上界确认 {len(book.segment_scanned)}")
                     book.segment_scanned.clear()
                     book.interrupt()
                     self._flight_row = None
@@ -4686,6 +4851,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self._note_skip(f"{seg_label or route.name}第 {target_index+1} 点", "原地脱困失败")
             self._coverage_break = lambda: ledger(route.region).interrupt()
             nav.on_skip = skip_point
+            nav.owner_forward_key_held = lambda: self.config.get("前进键") in self._pressed
             nav.forward_held = lambda: self._holding
             nav.frame = self.next_frame
             nav.cloud = cloud
@@ -4792,9 +4958,12 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                             record_gap(i, reason)
                     self._segment_failed = segment_failed
                     summary.maps[region].segments[seg_label] = "未到段尾"
-                    self._owner_replay = bool(route.actions)
-                    self._owner_region = route.region if route.actions else None
-                    if not route.actions:  # 主人录制路线转换时已经避过障碍，不再按自动跑图的经验改线
+                    self._report_heights, self._report_height = [], None
+                    replay = bool(route.actions) or route.replay
+                    self._owner_replay = replay
+                    self._owner_region = route.region if replay else None
+                    self._owner_horizon = route.horizon if replay else None
+                    if not replay:  # 主人录制路线转换时已经避过障碍，不再按自动跑图的经验改线
                         avoid_field_obstacles(route, METERS_PER_PIXEL[region])
                     register_segment()
                     plan_counts[segment_index-1] = len(route.waypoints)
@@ -4837,7 +5006,9 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                         part = Route.load(path)
                         clip_route(part, METERS_PER_PIXEL[region])
                         plan_counts.append(len(part.waypoints))
-                if self._run_full(regions, run_segment, RouteOptimizer(log=self.log_info)):
+                # 回放玩家自己的录制：不拿跑图录像去改他的线
+                optimizer = _NoOptimizer() if self._replay_plan else RouteOptimizer(log=self.log_info)
+                if self._run_full(regions, run_segment, optimizer):
                     finish()
                     self.log_info("整图已跑到末段，部分点段已跳过" if self._skipped else "整图全部跑完", notify=True)
                 return

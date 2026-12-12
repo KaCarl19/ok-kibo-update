@@ -3,13 +3,14 @@ from pathlib import Path
 from threading import Lock
 import time
 
+from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, canonical, detect, game_exe
+
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
 MONTHLY = "自动关闭每日月卡画面"
 # 每日 04:00 已购月卡的领取动画只需点一下关闭（主人 2026-12-10）。出现这些词说明是购买/续费界面，一律不点。
-BUY_WORDS = ("购买", "充值", "续费", "前往", "商城", "¥", "￥", "礼包", "首充")
+BUY_WORDS = tuple(w for w in PAID_WORDS if w != "月卡") + ("前往",)
 LOCK = Lock()
-GAME_NAMES = {"azurpromilia.exe", "azurpromiliajp.exe"}
 
 
 class LaunchPaused(Exception):
@@ -23,7 +24,7 @@ def world_text(names):
     """技能栏被跟随的奇波或景物挡住时（2026-12-10 实测卡 3 分钟），用大世界界面才有的文字判断：
     右侧「编队 / 骑乘 / 开启骑乘轮盘 / 星结奇波 / 动作表情」至少认出三项。只读画面文字。
     不看左上角 Esc：实测会被读成「Eso」。"""
-    names = [name.replace(" ", "").strip() for name in names]
+    names = [canonical(name).replace(" ", "").strip() for name in names]
     return sum(any(word in name for name in names) for word in WORLD_WORDS) >= 3
 
 
@@ -34,34 +35,38 @@ MENU_WORDS = ("帮助", "心得", "家园中枢", "家园", "背包", "星临图
 ENTRY_WORDS = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "开始旅程", "重新连接", "重新连接游戏")
 
 
-def decision(boxes, world, allow_paid=False, close_monthly=False):
+def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None):
+    languages = {detect(b.name) for b in boxes}
+    foreign = lang in ("ja", "zh-TW") or bool(languages.intersection(("ja", "zh-TW")))
     # 标题按钮前后有装饰点，OCR 会读成「·开始旅程」（2026-12-10 1.0.4 实测停在标题画面）。Claude
-    names = [box.name.replace(" ", "").strip().strip("·•∙.。・-—") for box in boxes]
+    names = [canonical(box.name).replace(" ", "").strip().strip("·•∙.。・-—") for box in boxes]
     text = "\n".join(names)  # 分隔各框，避免「10」+「元素…」拼出假价格。
     if any(word in text for word in ("密码", "验证码", "输入账号", "输入帐号", "输入手机号")):
         return "需要手动登录", None
     close = ("×", "✕", "关闭")
     # 大世界 HUD 已可见且没有弹窗按钮 → 就绪。任务栏文字（如「元素微粒转化」）不能当氪金词（2026-12-08 误判）。
     entry = ENTRY_WORDS
-    if world and not any(name in entry + ("×", "✕", "关闭") for name in names):
+    # 大世界就绪只是不点击，任务栏/活动文字含付费词也照旧判就绪（2026-12-08 误判过），付费词只拦后面的点击分支。Claude
+    if world and not any(name in entry + close for name in names):
         return "就绪", None
-    import re
+    paid = PRICE.search(text) or any(w in text for w in PAID_WORDS)
+    if foreign:
+        return ("遇到氪金画面" if paid else "请手动把游戏开到大世界后再开始跑图"), None
     # 每日 04:00 月卡奖励「获得 … 点击下方空白处关闭」（2026-12-10 04:00 实拍）：开关打开且无购买字样时点下方空白处。Claude
     if (close_monthly and "获得" in text and "空白处关闭" in text and not any(w in text for w in BUY_WORDS)
-            and not re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
+            and not PRICE.search(text)):
         from types import SimpleNamespace
         return "点击", SimpleNamespace(base=(1920, 1080), x=950, y=962, width=20, height=20, name="关闭获得奖励")
     # Esc 主菜单：底部一排固定入口，右侧有「商城」入口按钮但不是购买画面。只点右上角 ✕ 关掉（1080p 约 1868,44）。
     # 2026-12-10 实测：轮盘误判后按 Esc 打开了主菜单，被当成氪金画面停了整轮。有价格/购买/充值字样仍按氪金画面处理。Claude
     if (sum(word in names for word in MENU_WORDS) >= 4
-            and not any(word in text for word in ("充值", "购买", "抽取", "祈愿", "¥", "￥"))
-            and not re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
+            and not any(word in text for word in PAID_WORDS if word != "商城")
+            and not PRICE.search(text)):
         from types import SimpleNamespace
         return "点击", SimpleNamespace(base=(1920, 1080), x=1850, y=26, width=36, height=36, name="关闭主菜单")
-    if (any(word in text for word in ("充值", "购买", "月卡", "商城", "抽取", "祈愿", "礼包", "¥", "￥"))
-            or re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
+    if paid:
         if (close_monthly and "月卡" in text and not any(w in text for w in BUY_WORDS)
-                and not re.search(r"\d+(\.\d+)?\s*元(?![素纪单宵旦])", text)):
+                and not PRICE.search(text)):
             # 只关闭：有关闭键点关闭键，没有就点画面上方空白处。Claude
             from types import SimpleNamespace
             box = next((b for n, b in zip(names, boxes) if n in close
@@ -118,10 +123,9 @@ def _game_in(folder, depth=2):
     if not folder.is_dir():
         return None
     for level in range(depth + 1):
-        for name in ("AzurPromilia.exe", "AzurPromiliaJP.exe"):
-            found = sorted(folder.glob("/".join(["*"] * level + [name])))
-            if found:
-                return found[0]
+        for path in sorted(folder.glob("/".join(["*"] * level + ["*.exe"]))):
+            if game_exe(path.name):
+                return path
     return None
 
 
@@ -185,7 +189,7 @@ def game_path(manager, find_installed=installed_games):
     for value in paths:
         if value:
             path = Path(value)
-            if path.is_absolute() and path.name.lower() in GAME_NAMES and path.is_file():
+            if path.is_absolute() and game_exe(path.name) and path.is_file():
                 return path
     try:
         found = find_installed()
@@ -202,7 +206,7 @@ def game_path(manager, find_installed=installed_games):
 # 游戏要求从官方启动器启动（直接运行 exe 会提示「请使用启动器启动游戏」，主人 2026-12-10：不能绕过启动器）。
 LAUNCHER_NAME = "launcher.exe"
 LAUNCHER_WINDOW = {"exe": [LAUNCHER_NAME], "hwnd_class": "Chrome_WidgetWin_1", "title": None}
-GAME_WINDOW = {"exe": ["AzurPromilia.exe", "AzurPromiliaJP.exe"], "hwnd_class": "UnityWndClass", "title": None}
+GAME_WINDOW = {"exe": GAME_EXES, "hwnd_class": "UnityWndClass", "title": None}
 START_WORDS = ("启动游戏", "开始游戏")
 UPDATE_WORDS = ("更新", "下载", "修复", "安装", "暂停")
 
@@ -219,7 +223,11 @@ def launcher_path(game):
 
 def launcher_decision(names):
     """启动器画面：只在认到「启动游戏」按钮时点击；需要更新/下载时不点，交给玩家。"""
-    text = "".join(names)
+    if any(detect(name) in ("ja", "zh-TW") for name in names):
+        return "手动"
+    text = "\n".join(canonical(name) for name in names)
+    if PRICE.search(text) or any(word in text for word in PAID_WORDS):
+        return "手动"
     if any(name in START_WORDS for name in names):
         return "启动"
     if "运行中" in text or "游戏中" in text:
@@ -229,9 +237,11 @@ def launcher_decision(names):
     return "等待"
 
 
-def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.sleep, timeout=150):
+def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.sleep, timeout=150, language=None):
     """打开官方启动器，认到「启动游戏」后交给 press(x, y) 点击（键鼠由跑图任务发送），等到游戏窗口出现。
     press 为 None（未勾选键鼠风险确认）时不点，提示玩家自己点。"""
+    if game_exe(Path(game).name) and Path(game).name.lower() != GAME_EXES[0].lower():
+        raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
     path = launcher_path(game)
     if path is None:
         raise LaunchPaused("未找到游戏启动器 launcher.exe，请先用启动器打开游戏")
@@ -252,8 +262,13 @@ def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.
                     opened = True
             else:
                 frame = agent.frame()
-                names = [b.name.replace(" ", "").strip() for b in (read_text(frame) if frame is not None else ())]
+                boxes = read_text(frame) if frame is not None else ()
+                names = [b.name.replace(" ", "").strip() for b in boxes]
+                if language and language() in ("ja", "zh-TW"):
+                    raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 state = launcher_decision(names)
+                if state == "手动":
+                    raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 if state == "更新":
                     update_since = update_since or time.monotonic()
                     if time.monotonic() - update_since > 20:
@@ -265,7 +280,7 @@ def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.
                 if state == "启动" and not clicked:
                     if press is None:
                         raise LaunchPaused("已打开游戏启动器，请点「启动游戏」")
-                    boxes = [b for b in read_text(frame) if b.name.replace(" ", "").strip() in START_WORDS]
+                    boxes = [b for b in boxes if b.name.replace(" ", "").strip() in START_WORDS]
                     if boxes:
                         box = boxes[0]
                         check()
@@ -288,7 +303,7 @@ def save_shot(frame):
 
 
 def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None, sleep=time.sleep,
-            notify=None):
+            notify=None, language=None):
     agent = manager.child_session_client()
     launched = False
     next_shot = 0
@@ -302,9 +317,11 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
             raise LaunchPaused("子会话已切换")
         if not info["exists"]:
             if not launched:
+                if language and language() in ("ja", "zh-TW"):
+                    raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 if read_text is None:
                     raise LaunchPaused("请先用启动器打开游戏")
-                start_via_launcher(agent, game_path(manager), read_text, check, press_launcher, sleep=sleep)
+                start_via_launcher(agent, game_path(manager), read_text, check, press_launcher, sleep=sleep, language=language)
                 launched = True
                 continue
         else:

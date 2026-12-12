@@ -11,6 +11,7 @@ import numpy as np
 from ok import BaseTask
 
 from src.kibo import ai_control as protocol
+from src.kibo.game_locale import LocaleOCR, observe
 from src.kibo.camera import move_mouse_relative, turn_steps
 
 RISK = "我已了解键鼠模拟的封号风险"
@@ -20,7 +21,13 @@ DIR = "通道目录"
 AUTO = "程序打开时自动打开 AI 通道"
 
 
-class AIControlMixin:
+def _lang_refusal(task):
+    if getattr(task, "_game_lang", None) is None:
+        return "还没从画面认出游戏语言（画面上没有可读文字），暂时 AI 操控只读"
+    return "当前游戏语言的付费画面识别还没验证，AI 操控只读"
+
+
+class AIControlMixin(LocaleOCR):
     """AI 命令处理；AIControlTask 单独运行，自动跑图任务也可在等待间隙顺带处理。"""
 
     _child_readonly = False
@@ -69,7 +76,8 @@ class AIControlMixin:
             if time.monotonic() - stamp <= .5 and np.array_equal(frame, old):
                 return boxes
         boxes = self.ocr(frame=frame)
-        self.cache = time.monotonic(), frame.copy(), boxes
+        self._locale_frame = frame.copy()
+        self.cache = time.monotonic(), self._locale_frame, boxes
         return boxes
 
     def _read_image(self, op, a, frame, cid):
@@ -155,6 +163,9 @@ class AIControlMixin:
         if op in ("stop", "release_all"):
             self._release_all()
         elif op == "up":
+            if getattr(self, "_game_lang", None) != "zh-CN":
+                self._release_all()
+                raise ValueError(_lang_refusal(self))
             if a["key"] not in self.held:
                 raise ValueError("此键未被通道按下")
             self._release(a["key"])
@@ -172,11 +183,11 @@ class AIControlMixin:
                 raise ValueError("尚未定位：" + str(service.status))
             return "已定位", {k: getattr(state, k) for k in ("region", "x", "y", "heading", "m_per_px")}
         else:
+            if op in protocol.INPUT and getattr(self, "_game_lang", None) in ("ja", "zh-TW"):
+                raise ValueError(_lang_refusal(self))
             if self._child_readonly:
                 if op not in ("shot", "ocr"):
                     raise ValueError("子会话 AI 通道仅支持读取画面和定位")
-            else:
-                self._front()
             frame = self._frame()
             if op in ("shot", "ocr"):
                 return self._read_image(op, a, frame, cid)
@@ -184,9 +195,21 @@ class AIControlMixin:
             for field in ("x", "y", "x1", "y1", "x2", "y2"):
                 if field in a:
                     a[field] = protocol.pixel(a[field], w if field.startswith("x") else h)
+            boxes = None
+            if (not self.allow_paid or getattr(self, "_game_lang", None) != "zh-CN"
+                    or not np.array_equal(vars(self).get("_locale_frame"), frame)):
+                boxes = self._boxes(frame)
+                observe(self, [b.name for b in boxes])
+            if getattr(self, "_game_lang", None) != "zh-CN":
+                raise ValueError(_lang_refusal(self))
+            if self._ai_child is None and not self.hwnd.is_foreground():
+                self._front()
+                boxes = self._boxes(self._frame(), fresh=True)
+                if getattr(self, "_game_lang", None) != "zh-CN":
+                    raise ValueError(_lang_refusal(self))
             if not self.allow_paid:
                 point = (a["x1"], a["y1"]) if op == "drag" else (a["x"], a["y"]) if "x" in a else None
-                protocol.guard(op, a, self._boxes(frame), w, point, h)
+                protocol.guard(op, a, boxes, w, point, h)
             front = self._ai_child is not None or self.hwnd.is_foreground()
             if not self.enabled or self.exit_is_set() or not front:
                 raise ValueError("任务已停止或游戏已失去焦点")
@@ -199,6 +222,8 @@ class AIControlMixin:
                     self._release_all()
                     if self._ai_child is None and not self.hwnd.is_foreground():
                         raise ValueError("检测到氪金界面，失去焦点，无法退出")
+                    if getattr(self, "_game_lang", None) != "zh-CN":
+                        raise ValueError(_lang_refusal(self))
                     if not (op == "key" and a["key"] == "esc"):
                         self._input("key", {"key": "esc"})
                     self.cache = None
@@ -292,6 +317,8 @@ class AIControlTask(AIControlMixin, BaseTask):
         if self.config.get(RISK) is not True:
             self.log_info("请先勾选「我已了解键鼠模拟的封号风险」")
             return
+        self._game_lang = None
+        vars(self).pop("_server_votes", None)
         from src.kibo.map_service import uses_child_session
         if uses_child_session():
             from src.kibo.camera_agent import ChildInputClient

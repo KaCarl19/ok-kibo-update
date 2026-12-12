@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from src.kibo.game_locale import JAPANESE_PAID, PAID_WORDS as WORDS, PRICE, canonical
+
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "user_data" / "ai_control"
 FIELDS = {
     "shot": ("region?", "w?"), "ocr": ("region?",), "state": (),
@@ -20,9 +22,6 @@ FIELDS = {
 INPUT = {"click", "move", "drag", "scroll", "key", "down", "mouse"}
 BUTTONS = {"left", "right", "middle"}
 PAID_KEYS = set()  # 已知直接打开商城或抽卡的快捷键登记在这里。
-WORDS = "商城 充值 购买 支付 礼包 月卡 通行证 抽卡 祈愿 招募 唤星 星石 钻石 代币兑换 首充 累充 儲值 購買 禮包 祈願 鑽石".split()
-PRICE = re.compile(r"(?:[¥￥元]\d+(?:\.\d+)?|\d+(?:\.\d+)?元)")
-
 
 def now():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
@@ -104,13 +103,21 @@ def pixel(v, size, edge=False):
     return min(size if edge else size - 1, p)
 
 
-def paid_screen(boxes):
-    text = "".join("".join(b.name.split()) for b in boxes)
-    for word in ("支付", "购买", "充值", "購買", "儲值"):
+def paid_screen(boxes, *, near_entry=False):
+    text = "".join("".join(canonical(b.name).split()) for b in boxes)
+    raw = "".join("".join(b.name.split()) for b in boxes)
+    for word in JAPANESE_PAID:
+        if word in raw:
+            return word
+    for word in ("支付", "购买", "充值", "储值", *JAPANESE_PAID):
         if word in text:
             return word
-    match = PRICE.search(text)
-    return match.group() if match else None
+    match = PRICE.search(text) or re.search(r"\d+(?:\.\d+)?元", text)
+    if match:
+        return match.group()
+    if not near_entry:
+        return next((word for word in WORDS if word in text), None)
+    return None
 
 
 # 主菜单（Esc）右侧轮换横幅（如「星临旅记」「桃笺为契」）多为卡池/活动入口，文字不固定，整块拦截。
@@ -118,14 +125,14 @@ MENU_BANNER = (0.70, 0.60, 1.0, 0.77)  # 相对坐标：左、上、右、下
 
 
 def main_menu(boxes):
-    text = "".join("".join(b.name.split()) for b in boxes)
+    text = "".join("".join(canonical(b.name).split()) for b in boxes)
     return "商城" in text and "委托" in text
 
 
 def guard(op, args, boxes, width, point=None, height=None):
     if op == "key" and args["key"] == "esc":
         return
-    hit = paid_screen(boxes)
+    hit = paid_screen(boxes, near_entry=True)
     if hit:
         raise ValueError(f"氪金界面，命中「{hit}」")
     if not boxes:
@@ -135,7 +142,7 @@ def guard(op, args, boxes, width, point=None, height=None):
     if op == "down" and args["key"].startswith("mouse_"):
         for b in boxes:
             for word in WORDS:
-                if word in "".join(b.name.split()):
+                if word in "".join(canonical(b.name).split()):
                     raise ValueError(f"鼠标按住位置未知，屏幕含「{word}」")
     if point and height and main_menu(boxes):
         left, top, right, bottom = MENU_BANNER
@@ -147,5 +154,5 @@ def guard(op, args, boxes, width, point=None, height=None):
         for b in boxes:
             if b.x-pad <= x <= b.x+b.width+pad and b.y-pad <= y <= b.y+b.height+pad:
                 for word in WORDS:
-                    if word in "".join(b.name.split()):
+                    if word in "".join(canonical(b.name).split()):
                         raise ValueError(f"操作位置靠近「{word}」")

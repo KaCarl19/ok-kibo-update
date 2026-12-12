@@ -76,6 +76,23 @@ class Coverage:
         self.skipped = []
         self.since = {}
         self.previous = None
+        self.replay = False
+        self.air_seconds = self.visual_seconds = 0.
+        self.visual_interval = None
+
+    def replay_height(self, now, airborne, recent):
+        self.replay = True
+        if self.visual_interval is not None:
+            start, expires = self.visual_interval
+            self.air_seconds += max(0., now - start)
+            self.visual_seconds += max(0., min(now, expires) - start)
+        expires = recent[0] + 15 if recent else now
+        self.visual_interval = (now, expires) if airborne else None
+        return recent[1] if airborne and recent and 0 <= now - recent[0] <= 15 else None
+
+    def replay_report(self):
+        share = f"{100*self.visual_seconds/self.air_seconds:.1f}%" if self.air_seconds else "暂无飞行时间"
+        return f"全图 {len(self.targets)} 个目标，估计覆盖 {len(self.estimate.scanned | self.scanned)} 个（含上界确认），有可用视觉高度的飞行时间占比 {share}。"
 
     def observe(self, now, xy, scale, height, estimated=None):
         if self.estimate is not None:
@@ -88,6 +105,7 @@ class Coverage:
                       lambda point: target_bound(height, region, xy, point, grid, labels))
 
     def interrupt(self):
+        self.visual_interval = None
         self.since.clear()
         if self.estimate is not None:
             self.estimate.since.clear()

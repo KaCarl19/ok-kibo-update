@@ -8,11 +8,12 @@ from pathlib import Path
 
 from ok import BaseTask
 
+from src.kibo.game_locale import LocaleOCR
 from src.kibo.map_service import MapService
 from src.kibo.records import BEIJING
 from src.kibo.route_recorder import save_recording
 from src.kibo.speed_gauge import speed_digits
-from src.tasks.KiboRouteTask import FULL_REGIONS, KiboRouteTask
+from src.tasks.KiboRouteTask import FULL_REGIONS, MY_REPLAY, KiboRouteTask
 
 # 只读按键状态（主人 2026-12-10：「非常精准的录制我的操作和画面和路线」，供只能飞坐骑学习）。
 # 只查游戏里会用到的键和鼠标按键，只在录制期间查，不记打字内容。
@@ -86,11 +87,11 @@ class KeyLog:
             self._thread.join(1)
 
 
-class RecordRouteTask(BaseTask):
+class RecordRouteTask(LocaleOCR, BaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "录制路线"
-        self.description = "手动飞行，点停止后保存路线到 user_data/recorded_routes。"
+        self.description = f"手动飞行，点停止后保存路线和你的升降按键到 user_data/recorded_routes；之后可在自动跑图里选「{MY_REPLAY}」照着复现。"
         self.default_config.update({"地图": "自动识别", "录制间隔(秒)": 0.25, "画面间隔(秒)": 0.5,
                                     "保存名称": ""})
         self.config_type["地图"] = {"type": "drop_down", "options": [*FULL_REGIONS, "自动识别"]}
@@ -153,11 +154,13 @@ class RecordRouteTask(BaseTask):
             name = str(self.config.get("保存名称") or "").strip() or f"录制_{label}_{datetime.now(BEIJING):%Y%m%d_%H%M}"
             if frames_dir is not None:
                 self.log_info(f"录制画面已存到 {frames_dir}（每 {frame_every:g} 秒一张，只留本地）")
-            result = save_recording(Path("user_data/recorded_routes"), name, region, samples, scale)
+            folder = Path("user_data/recorded_routes")
+            result = save_recording(folder, name, region, samples, scale)
+            # 按键记录和路线同名（重名时路线会存成 名称_2.json，按键也要跟着），回放靠它找到升降操作
+            stem = result[0].stem if result else name
             try:
-                folder = Path("user_data/recorded_routes")
                 folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"{name}.keys.json").write_text(json.dumps(
+                (folder / f"{stem}.keys.json").write_text(json.dumps(
                     {"poll_s": KEY_POLL_S, "frames": str(frames_dir) if frames_dir else None,
                      "events": key_log.events, "mouse": key_log.mouse}, ensure_ascii=False), "utf8")
                 self.log_info(f"按键记录 {len(key_log.events)} 次按下/松开，鼠标移动 {len(key_log.mouse)} 次")
@@ -166,6 +169,8 @@ class RecordRouteTask(BaseTask):
             if result:
                 path, count, distance = result
                 self.log_info(f"已保存录制路线：{path}，{count} 个点，约 {distance:.0f} 米")
+                self.log_info(f"回放：在「自动跑图」把路线来源选「{MY_REPLAY}」，录制文件选 {path.name}。"
+                              "请骑录制时的同一只坐骑（试验功能，建议先录一小段试回放）", notify=True)
             else:
                 self.log_info("有效路线点少于 2 个，未保存录制路线")
 

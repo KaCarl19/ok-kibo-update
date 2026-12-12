@@ -158,9 +158,12 @@ class RunSummary:
             for g in remaining:
                 yield f"- {g.segment}第 {g.index} 点（{g.point.x:.0f}, {g.point.y:.0f}）：{g.reason}；{g.result}"
             if (book := books.get(region)) is not None:
-                estimated = book.scanned | (book.estimate.scanned if book.estimate is not None else set())
-                yield f"全图 {len(book.targets)} 个目标，按高度上界确认 {len(book.scanned)}，按估计高度含已确认 {len(estimated)}。"
-                yield f"本轮补飞范围仍有 {len(result.targets - book.scanned)} 个上界未确认目标。"
+                if book.replay:
+                    yield book.replay_report()
+                else:
+                    estimated = book.scanned | (book.estimate.scanned if book.estimate is not None else set())
+                    yield f"全图 {len(book.targets)} 个目标，按高度上界确认 {len(book.scanned)}，按估计高度含已确认 {len(estimated)}。"
+                    yield f"本轮补飞范围仍有 {len(result.targets - book.scanned)} 个上界未确认目标。"
             for key, status in result.attempts.items():
                 yield f"- 扫描目标 {key}：{status}"
             yield f"特殊奇波记录 {len(result.sightings)} 处。"

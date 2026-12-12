@@ -28,9 +28,8 @@ HOLD_TIMEOUT = 2.0      # 有键按着时，多久没命令就全部松开
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
 COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "release_all", "quit"}
-VERSION = 4  # 命令集或行为变了就加一（4：点击前先产生鼠标移动事件）；客户端发现旧助手会让它退出再重启
+VERSION = 5  # GPT：让旧助手重启，以按游戏进程名验证各服窗口。
 GAME_CLASS = "UnityWndClass"
-GAME_TITLE = "AzurPromilia"
 
 VK = {"space": 0x20, "shift": 0x10, "lshift": 0xA0, "ctrl": 0x11, "alt": 0x12, "esc": 0x1B, "escape": 0x1B,
       "tab": 0x09, "enter": 0x0D, "return": 0x0D, "capslock": 0x14, "up": 0x26, "down": 0x28, "left": 0x25,
@@ -85,10 +84,16 @@ class SendInputBackend:
         from ctypes import wintypes
         u = self.user32
         hwnd = u.FindWindowW(GAME_CLASS, None)
-        buf = ctypes.create_unicode_buffer(256)
+        import psutil
+        from src.kibo.game_locale import game_exe
+        pid = wintypes.DWORD()
         if hwnd:
-            u.GetWindowTextW(hwnd, buf, 256)
-        if not hwnd or GAME_TITLE.lower() not in buf.value.lower():
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        try:
+            name = psutil.Process(pid.value).name() if pid.value else ""
+        except psutil.Error:
+            name = ""
+        if not game_exe(name):
             raise ValueError("子会话里没找到游戏窗口")
         rect = wintypes.RECT()
         u.GetClientRect(hwnd, ctypes.byref(rect))

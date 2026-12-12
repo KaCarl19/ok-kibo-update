@@ -11,6 +11,7 @@ except ImportError:
 import numpy as np
 from ok import ConfigOption
 
+from src.kibo.game_locale import GAME_EXES, game_exe
 from src.ui import ok_patches
 
 ok_patches.apply()
@@ -18,14 +19,14 @@ ok_patches.apply()
 def launcher_for(path):
     """游戏 exe → 官方启动器；找不到启动器就不自动启动（返回 None，ok 会提示手动打开游戏）。"""
     from pathlib import Path
-    from src.kibo.game_launcher import GAME_NAMES, launcher_path
-    if not path or Path(path).name.lower() not in GAME_NAMES:
+    from src.kibo.game_launcher import launcher_path
+    if not path or not game_exe(Path(path).name):
         return path
     found = launcher_path(path)
     return str(found) if found else None
 
 
-version = "v1.0.7"
+version = "v1.0.8"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -96,7 +97,7 @@ config = {
         }
     },
     'windows': {  # Windows游戏请填写此设置
-        'exe': ['AzurPromilia.exe', 'AzurPromiliaJP.exe'],  # 蓝色星原：旅谣 国服 / 日服
+        'exe': GAME_EXES,  # 蓝色星原：旅谣 国服 / 日服
         # optional, if set, will search the exe only
         'hwnd_class': 'UnityWndClass',
         'interaction': ['Pynput', 'PostMessage', 'Genshin', 'PyDirect','ForegroundPostMessage'], # Genshin:某些操作可以后台, 部分游戏支持 PostMessage:可后台点击, 极少游戏支持 ForegroundPostMessage:前台使用PostMessage Pynput/PyDirect:仅支持前台使用
