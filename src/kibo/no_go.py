@@ -15,11 +15,23 @@ DEFAULT = {"fls": [{"name": "弗利斯城邦城区", "polygon": [
 CONFIG = Path(__file__).resolve().parents[2] / "user_data/no_go.json"
 # 随安装包发布的实测禁飞区（建筑、陡崖）；玩家本地没有 user_data/no_go.json 时用它（Claude 2026-12-10）
 BUNDLED = Path(__file__).resolve().parents[2] / "assets/no_go.json"
+# 空气墙围住、飞不进去的地方，由 tools/build_air_walls.py 从游戏数据算出；玩家自己的 no_go.json 不影响它
+AIR_WALLS = Path(__file__).resolve().parents[2] / "assets/air_walls.json"
 
 
 @lru_cache(maxsize=2)
 def _overrides(path, stamp):
     return json.loads(path.read_text(encoding="utf-8")) if stamp is not None else {}
+
+
+@lru_cache(maxsize=2)
+def _air_walls(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return {region: [r for r in rows if r["polygon"] and r["margin_m"] >= 0]
+                for region, rows in data.items() if isinstance(rows, list)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
 
 
 def definitions(region):
@@ -35,7 +47,13 @@ def definitions(region):
             pass
     config = _overrides(path, stamp)
     areas = config.get(region, DEFAULT.get(region, []))
-    return [*areas, *outer_buildings(region)]
+    return [*areas, *outer_buildings(region), *_air_walls(AIR_WALLS).get(region, ())]
+
+
+def walled_off(region, x, y):
+    """这一点是不是在空气墙围住、飞不进去的地方里。"""
+    return any(cv2.pointPolygonTest(np.array(area["polygon"], np.float32), (float(x), float(y)), False) >= 0
+               for area in _air_walls(AIR_WALLS).get(region, ()))
 
 
 def outer_buildings(region):

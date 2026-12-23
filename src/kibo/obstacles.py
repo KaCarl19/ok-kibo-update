@@ -132,7 +132,16 @@ class Obstacles:
 
 
 def raster(region):
+    # 门槛是照原来那套瓦片的颜色调的。底图换过以后障碍还认这一张，一格都不变（docs/spec/base-map.md）。
+    frozen = ROOT/"assets/terrain"/f"{region}_colour.webp"
+    if frozen.is_file():
+        image = cv2.imdecode(np.fromfile(frozen,np.uint8),1)
+        return image, np.ones(image.shape[:2],bool)
     cache = ROOT/"apmap/maps/cache"
+    # 首次运行时地图页可能尚未打开，障碍检测也需要完整的底图和覆盖掩码。
+    if not all((cache/f"{region}_z7_d2{s}.png").is_file() for s in ("", "_mask")):
+        from apmap.bsm.mapdata import build_maps
+        build_maps(cache.parent, regions=[region])
     def read(suffix, mode):
         return cv2.imdecode(np.fromfile(cache/f"{region}_z7_d2{suffix}.png",np.uint8),mode)
     return (cv2.resize(read("",1),None,fx=.5,fy=.5,interpolation=cv2.INTER_AREA),

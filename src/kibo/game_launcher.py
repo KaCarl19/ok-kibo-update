@@ -1,23 +1,104 @@
-"""子会话启动流程。画面判定与操作分开，键鼠由跑图任务发送。"""
+"""子会话启动流程：看启动器和标题页，决定下一步点哪里。画面判定与操作分开，键鼠由 camera.enter_world 发（docs/spec/start.md）。"""
 from pathlib import Path
+import logging
+import re
 from threading import Lock
 import time
 
+from src.kibo import kicked
 from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, canonical, detect, game_exe
 
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
 MONTHLY = "自动关闭每日月卡画面"
-# 每日 04:00 已购月卡的领取动画只需点一下关闭（主人 2026-12-10）。出现这些词说明是购买/续费界面，一律不点。
-BUY_WORDS = tuple(w for w in PAID_WORDS if w != "月卡") + ("前往",)
+ENTER = "自动启动并进入大世界"             # 跑图设置里的开关，默认开：能不能替用户点「启动游戏」和「开始旅程」
+# 已购月卡与获得物品可能分两层显示，分别识别后关闭。出现这些词说明是购买/续费界面，一律不点。
+_PAYMENT_WORDS = (*PAID_WORDS, "付费", "付款", "扣款", "金额", "订阅")
+BUY_WORDS = tuple(w for w in _PAYMENT_WORDS if w != "月卡") + ("前往",)
 LOCK = Lock()
+logger = logging.getLogger("ok.kibo.game_launcher")
 
 
 class LaunchPaused(Exception):
     """结束本次准备，保留现场。"""
 
 
+class UpdateRequired(LaunchPaused):
+    """更新只能由玩家处理。"""
+    def __init__(self, message="请在游戏中处理资源更新，再回到大世界。"):
+        super().__init__(message)
+
+
+class SignedOut(LaunchPaused):
+    """游戏自己把号退出来了（kicked.py）。那句话已经说全了，别再往后添字。"""
+
+
+class LauncherClickStale(Exception):
+    """输入助手关遮挡窗口用的时间超过了点击请求的有效期，没有点。可以重新看画面再点。"""
+
+
+LAUNCHER_STALE_LIMIT = 3
+LAUNCH_UNCLEAR = "未能确认官方启动器状态"      # 不知道启动器开没开成。不能再开一次
+
+
+def try_again(reason) -> str:
+    """停下来的话大多是写给跑图看的。作业和软件打开时没有「开始跑图」，换成「再试一次」；只报了状态的，补上该怎么办。"""
+    if isinstance(reason, SignedOut):
+        return re.sub("再点(?:一次)?开始", "再试一次", str(reason))
+    text = re.sub("(?:再|重新)(?:点开始|开始跑图|开始|开跑)", "再试一次", str(reason)).replace("子会话", "后台桌面").rstrip("。")
+    return text + ("。" if "请" in text else "。请到后台桌面里弄好，再试一次。")
+
+
+PAID_PAGE = "遇到氪金画面"
+OUT = "游戏把号退出来了"            # 那个「退出登录」的框，是哪一种、怎么说的跟在后面（kicked.Out）
+NOT_FRONT = "游戏不在后台桌面的最前面，软件没有动它。请到后台桌面里点一下游戏，再点继续。"
+STILL_THERE = "游戏里弹出了一个要你自己点的提示框，软件没能关掉。请到后台桌面里点它右上角的 ×，再点开始。"
+BOXES, FADE_S = 2, 5.               # 断线的框最多替他关这么多次；点了 × 以后，这么久还在才算没关掉
+INSIDE, STRANGE = "停在游戏里的某一页", "停在没见过的一页"      # 不用重开游戏，关掉那一页就是大世界。怎么走由外面定（camera.enter_world）
+LOADING = "游戏自己的加载画面"               # 只等。它说明用户已经登好了
+WAIT_S, SURE_S = 180, 8                         # 下面几种等这么久；一直是它，过了这么久才算数：标题页淡入、刚进大世界的那几眼也很像
+# 已经在游戏里面、只能等的几种：(刚看到时说什么, 等过了头说什么)。认是哪一种在 channel/lost.py
+WAITS = {
+    "正在打架": ("有奇波在打你，软件先等着。请打完或者跑开，之后会自己接着走，最多等 3 分钟", "角色还在打架，等了 3 分钟也没停。请打完或者跑开，再点继续。"),
+    "正在放剧情": ("游戏像是正在放剧情，软件不会乱点。请看完这段剧情，看完会自己接着走；要是停在别的画面，请关掉它。最多等 3 分钟",
+                   "游戏像是还在放剧情，已经等了 3 分钟。请看完这段剧情，再点继续。"),
+    "小地图认不出": ("看着已经在大世界了，可是左上角的小地图认不出来，软件先等着。请看看它是不是被挡住了", "看着已经在大世界了，可是左上角的小地图一直认不出来。请看看它是不是被挡住了，再点继续。"),
+}
+SIGN_IN = "游戏要登录。请到「后台桌面」里登录，登好以后会自己接着进大世界，最多等 10 分钟"
+ASKS = {SIGN_IN, *(note for note, _ in WAITS.values())}        # 要用户动手的几句。光写进日志他看不到
+LOOKED = (INSIDE, STRANGE, LOADING, *WAITS)      # 照场景表再认一遍才有的几种（channel/lost.py）。只看不动的地方都当「未知」
+RESOURCE_PROMPTS = ("需要更新", "需更新", "本地资源需要", "本地資源需要",
+                    "发现新版本", "发现更新", "立即更新", "更新资源", "资源更新", "资源需下载",
+                    "资源下载", "下载资源", "下载中", "正在下载", "暂停下载", "下载游戏",
+                    "更新中", "更新游戏", "版本过低", "版本不一致", "安装中", "正在安装",
+                    "修复中", "需要修复", "检查更新", "正在校验", "更新客户端",
+                    "立即下载", "开始下载", "开始更新", "立即安装", "立即修复", "资源合并中")
+
+
+def _normalised_names(names: list[str]) -> list[str]:
+    return ["".join(name.split()).strip(" ·•∙.。・-—")
+            for name in names if isinstance(name, str)]
+
+
+def _resource_matches(names: list[str]) -> tuple[str, ...]:
+    """返回触发资源阻断的本地文本线索，供诊断日志使用。"""
+    parts = _normalised_names(names)
+    text = "".join(parts)
+    matches = [word for word in RESOURCE_PROMPTS if word in text]
+    matches.extend(name for name in parts if name in ("更新", "下载", "安装", "修复"))
+    if ("本地资源" in text and "更新" in text
+            and any(word in text for word in ("提示", "确定", "退出"))):
+        matches.append("本地资源+更新+操作词")
+    return tuple(dict.fromkeys(matches))
+
+
+def resource_prompt(names: list[str]) -> bool:
+    """合并相邻 OCR 框，避免「需要」「更新」在遮罩里被各自漏掉。"""
+    return bool(_resource_matches(names))
+
+
 WORLD_WORDS = ("编队", "骑乘", "开启骑乘轮盘", "星结奇波", "唤回奇波", "动作表情")
+HOME_WORDS = ("家园中枢",)
 
 
 def world_text(names):
@@ -28,6 +109,23 @@ def world_text(names):
     return sum(any(word in name for name in names) for word in WORLD_WORDS) >= 3
 
 
+def home_text(names):
+    """家园右侧固定入口。这个证据只表示已进入家园，不能单独放行菜单画面。"""
+    names = [canonical(name).replace(" ", "").strip() for name in names]
+    return any(word in names for word in HOME_WORDS)
+
+
+def home_confirm_box(boxes):
+    """返回家园退出确认框中的唯一确认按钮，无法唯一确认时返回 None。
+    要认到「是否…离开家园」这句问话：家园画面上一直写着「离开家园」，光凑得出这几个字会把退出游戏的框也点掉。"""
+    names = [canonical(getattr(box, "name", "")).replace(" ", "").strip()
+             for box in boxes]
+    candidates = [box for box, name in zip(boxes, names) if name in ("确认", "确定")]
+    if len(candidates) == 1 and re.search("是否.{0,2}(?:退出|离开)家园", "".join(names)):
+        return candidates[0]
+    return None
+
+
 # Esc 主菜单底部的固定入口（OCR 名字两端的「·」已去掉）。Claude
 MENU_WORDS = ("帮助", "心得", "家园中枢", "家园", "背包", "星临图志", "星源之庭", "成就")
 
@@ -35,48 +133,228 @@ MENU_WORDS = ("帮助", "心得", "家园中枢", "家园", "背包", "星临图
 ENTRY_WORDS = ("点击进入", "进入游戏", "开始游戏", "点击进入游戏", "开始旅程", "重新连接", "重新连接游戏")
 
 
+_PASSIVE_CHECKS = ("检查中", "正在检查", "正在校验", "校验中")
+UPDATE_WORDS = ("更新", "下载", "修复", "安装", "暂停")
+_RESOURCE_ACTIONS = (*UPDATE_WORDS, "校验", "检查中", "正在检查")
+_STATIC_UPDATE_WORDS = ("更新说明", "任务已更新", "活动更新", "版本说明", "公告更新")
+_LOGIN_WORDS = ("登录", "登陆", "密码", "验证码", "手机号", "账号", "帐号", "扫码", "授权",
+                "实名认证", "身份证", "用户协议", "隐私政策")
+_MODAL_WORDS = ("确定", "确认", "取消", "退出", "同意", "拒绝", "继续", "重试", "知道了",
+                "弹窗", "提示", "警告", "异常", "错误", "失败", "是否", "稍后", "返回登录")
+
+
+def _passive_check(names: list[str]) -> bool:
+    """只有整帧唯一一个无操作的检查状态可等待。标题、启动按钮和其它框都不豁免。"""
+    return len(names) == 1 and names[0].rstrip("…") in _PASSIVE_CHECKS
+
+
+def _startup_matches(names: list[str]) -> tuple[str, ...]:
+    # 启动比大世界内的普通任务文字更严格。合框只用于否决，不能拼出可点的按钮。
+    if _passive_check(names):
+        return ()
+    joined = "".join(names)
+    rules = list(_resource_matches(names))
+    # 启动器的静态公告经常带「更新」字样。单独出现这些标签时，不能把已完成的资源更新再次拦下。
+    for word in _RESOURCE_ACTIONS:
+        if word == "更新" and any(static in joined for static in _STATIC_UPDATE_WORDS):
+            continue
+        if word in joined:
+            rules.append(word)
+    if rules:
+        rules.extend(word for word in ("确定", "确认", "取消", "退出") if word in joined)
+    return tuple(dict.fromkeys(rules))
+
+
+def _context_resource_prompt(names: list[str]) -> bool:
+    """保留原诊断入口。标题页没有独立豁免。"""
+    return bool(_startup_matches(_normalised_names(names)))
+
+
+def _paid(names: list[str], *, exempt: str = "") -> bool:
+    # 保留原框边界和合框两种读法。例如「6元」「素材」合并后会变成「6元素材」。
+    text = "".join(names)
+    return bool(PRICE.search("\n".join(names)) or PRICE.search(text)
+                or any(word != exempt and word in text for word in _PAYMENT_WORDS))
+
+
+def _modal(text: str) -> bool:
+    # 开场厂商画面的健康忠告「抵制不良游戏，拒绝盗版游戏…」是固定文字，没有按钮（2026-12-21 实测被当成弹窗）。
+    text = text.replace("适龄提示", "").replace("退出骑乘", "").replace("拒绝盗版游戏", "")
+    return any(word in text for word in _MODAL_WORDS)
+
+
+# 标题页底部两行版权信息的字段名。2026-12-20 实测第二行以「审批文号」开头，不在原名单里，
+# 整行被当成未知文字，「开始旅程」因此从未被点击。OCR 也可能把一行拆成几个字段。
+_TITLE_FOOTER_FIELDS = ("游戏著作权人", "著作权人", "出版单位", "出版服务单位", "运营单位", "批准文号", "审批文号",
+                        "著作权登记号", "出版物号", "网络游戏出版物号", "ISBN", "©", "Copyright")
+
+
+def _title_label(name: str) -> bool:
+    """入口周围只接受静态标题、版本和备案信息，未知文字不能与入口一起放行。"""
+    return (name in ("蓝色星原", "蓝色星原：旅谣", "蓝色星原:旅谣", "旅谣", "适龄提示", "16+", "CADPA")
+            or name.upper() == "AZURPROMILIA"
+            or re.fullmatch(r"(?:AppVer|ResVer)(?:[:：]?[a-zA-Z0-9._-]+)?", name) is not None
+            # 标题页淡入时版本号可能只读出开头几个字母（2026-12-21 实测「App」）。
+            or (len(name) >= 3 and ("AppVer".startswith(name.rstrip(":：")) or "ResVer".startswith(name.rstrip(":："))))
+            # 资源版本那行很淡，OCR 常丢掉「ResVer」前缀，只剩一长串数字、点和冒号（2026-12-21 实测）。
+            or (len(name) >= 16 and re.fullmatch(r"[:：]?\d+(?:[.:：]\d+){2,}", name) is not None)
+            or name.startswith(_TITLE_FOOTER_FIELDS)
+            or re.fullmatch(r"国新出审[〔\[【(（]\d{4}[〕\]】)）]\d+号", name) is not None
+            or "ICP备" in name or "公网安备" in name)
+
+
+def _title_entry(names: list[str]) -> bool:
+    """只供已有的标题诊断使用，不能授权忽略资源提示或点击。"""
+    parts = _normalised_names(names)
+    text = "\n".join(parts)
+    return ((title_screen(text) or ("AppVer" in text and "ResVer" in text))
+            and sum(name in ENTRY_WORDS for name in parts) == 1)
+
+
+# 一两个字符也可能是按钮：关闭键、是/否、OK。这些永远不算图标碎片。
+_CONTROL_GLYPHS = frozenset(("×", "✕", "✖", "X", "√", "✓", "是", "否", "OK", "NO", "GO", "ON"))
+_ICON_NOISE_LIMIT = 6
+
+
+_BUTTON_CHARS: frozenset[str] | None = None
+
+
+def _button_chars() -> frozenset[str]:
+    """按钮和提示里会出现的字。OCR 把按钮拆成单字、中间又隔着别的框时，合并读法查不到，靠这张表拦下。"""
+    global _BUTTON_CHARS
+    if _BUTTON_CHARS is None:
+        _BUTTON_CHARS = frozenset("".join((
+            *_MODAL_WORDS, *_LOGIN_WORDS, *RESOURCE_PROMPTS, *_RESOURCE_ACTIONS, *_PAYMENT_WORDS,
+            *ENTRY_WORDS, *START_WORDS, "立即", "允许", "跳过", "重启", "前往", "打开", "关闭", "选择",
+            "切换", "点击", "元円圆")))
+    return _BUTTON_CHARS
+
+
+def _icon_noise(name: str) -> bool:
+    """标题页右侧一列图标会被 OCR 读成零碎字符（2026-12-20 实测「然」「G」「MJ」）。
+    只放过：只剩装饰点的空框、单个字、两位英文数字。符号、是/否/OK 一类按钮、
+    以及任何可能是按钮一半的单字都不放过。更长的未知文字照旧拦下。"""
+    if not name:
+        return True
+    if not name.isalnum() or name.upper() in _CONTROL_GLYPHS:
+        return False
+    if len(name) == 1:
+        return name not in _button_chars()
+    return len(name) == 2 and name.isascii()
+
+
+def _ambiguous_entry(names: list[str], *, launcher: bool) -> bool:
+    targets = START_WORDS if launcher else ENTRY_WORDS
+    count = sum(name in targets for name in names)
+    if not count and (launcher or not title_screen("\n".join(names))):
+        return False
+    if count > 1:
+        return True
+    unknown = [name for name in names
+               if name not in targets and not _title_label(name)
+               and not (launcher and (name == "公告" or name in _STATIC_UPDATE_WORDS))]
+    if launcher:
+        return bool(unknown)
+    return len(unknown) > _ICON_NOISE_LIMIT or not all(_icon_noise(name) for name in unknown)
+
+
+_UPDATE_BUTTON_WORDS = (*UPDATE_WORDS, "确定", "确认", "取消", "退出", "重试", "继续", "同意", "拒绝", "前往", "立即", "稍后")
+
+
+def _update_button(names: list[str]) -> bool:
+    """更新画面上有没有要玩家点的按钮。按钮是单独一小块短文字；「正在…」「…中」的进度行不算。"""
+    return any(len(name) <= 6 and not name.startswith("正在") and not name.endswith("中")
+               and any(word in name for word in _UPDATE_BUTTON_WORDS) for name in names)
+
+
+def _boot_progress(names: list[str]) -> bool:
+    """游戏进标题页前的自动检查进度：整帧除标题文字外只有一行「正在检查更新…(98.00%)」这类状态。
+
+    2026-12-21 实测这一行被当成更新提示。没有按钮、没有别的文字才算；下载、失败、发现新版本都不算。
+    """
+    rest = [name for name in names if not _title_label(name)]
+    return (len(rest) == 1 and re.fullmatch(
+        r"正在(?:检查|校验)(?:更新|资源|文件)?[.…·]*(?:[（(]\d{1,3}(?:\.\d{1,2})?%[）)])?", rest[0]) is not None)
+
+
 def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None):
     languages = {detect(b.name) for b in boxes}
     foreign = lang in ("ja", "zh-TW") or bool(languages.intersection(("ja", "zh-TW")))
     # 标题按钮前后有装饰点，OCR 会读成「·开始旅程」（2026-12-10 1.0.4 实测停在标题画面）。Claude
-    names = [canonical(box.name).replace(" ", "").strip().strip("·•∙.。・-—") for box in boxes]
-    text = "\n".join(names)  # 分隔各框，避免「10」+「元素…」拼出假价格。
-    if any(word in text for word in ("密码", "验证码", "输入账号", "输入帐号", "输入手机号")):
+    names = _normalised_names([canonical(box.name) for box in boxes])
+    text = "\n".join(names)
+    joined = "".join(names)
+    if _passive_check(names) or _boot_progress(names):
+        return "等待", None
+    # 自动登录成功后顶部闪过「…欢迎回来」和「切换账号」（2026-12-21 实测）。横幅自己会消失，只等不点；
+    # 除这一个按钮外还有别的登录字样，仍按登录页停下。
+    welcome = any("欢迎回来" in name for name in names) and names.count("切换账号") == 1
+    login_text = "".join(name for name in names if name != "切换账号") if welcome else joined
+    if any(word in login_text for word in _LOGIN_WORDS):
         return "需要手动登录", None
+    if _startup_matches(names):
+        # 主人 2026-12-21：「加载时间不是一直一模一样的，只要你识别到开始旅程就点击进入游戏」。
+        # 进标题页前的检查、下载、更新完毕等进度和提示没有按钮，只等；有按钮要玩家点、
+        # 或者和标题入口同屏出现时，照旧停下，不代点。
+        if (_update_button(names) or _modal(joined) or _paid(names)
+                or any(name in ENTRY_WORDS or name in START_WORDS for name in names)):
+            return "需要手动处理游戏更新", None
+        return "等待", None
+    # 开机健康提示页（「警告：游戏前详阅读」加癫痫说明）是静态说明，没有按钮，几秒后自己消失。
+    # 2026-12-20 实测它含「警告」被当成弹窗，启动准备因此暂停。登录和更新判断在前，不受影响。
+    if "游戏前详阅读" in joined and "癫痫" in joined and not any(n in ("确定", "确认", "取消", "退出", "同意", "拒绝") for n in names):
+        return "等待", None
+    if _modal(joined):
+        return "需要人工确认弹窗", None
+    if welcome and not _paid(names):
+        return "等待", None
     close = ("×", "✕", "关闭")
     # 大世界 HUD 已可见且没有弹窗按钮 → 就绪。任务栏文字（如「元素微粒转化」）不能当氪金词（2026-12-08 误判）。
     entry = ENTRY_WORDS
     # 大世界就绪只是不点击，任务栏/活动文字含付费词也照旧判就绪（2026-12-08 误判过），付费词只拦后面的点击分支。Claude
-    if world and not any(name in entry + close for name in names):
+    # 奖励遮罩后可能还能看到小地图，不能据此判定已回到大世界。
+    reward = "获得" in text and "空白处关闭" in text
+    card = "月卡" in text and any(word in text for word in ("今日奖励", "每日奖励", "空白处关闭"))
+    menu_count = sum(word in names for word in MENU_WORDS)
+    if home_text(names) and menu_count < 4 and not any(name in entry + close for name in names):
+        return "家园", None
+    if world and not (reward or card) and menu_count < 4 and not any(name in entry + close for name in names):
         return "就绪", None
-    paid = PRICE.search(text) or any(w in text for w in PAID_WORDS)
+    paid = _paid(names)
     if foreign:
         return ("遇到氪金画面" if paid else "请手动把游戏开到大世界后再开始跑图"), None
+    if _ambiguous_entry(names, launcher=False):
+        return ("遇到氪金画面" if paid else "需要人工确认标题画面"), None
     # 每日 04:00 月卡奖励「获得 … 点击下方空白处关闭」（2026-12-10 04:00 实拍）：开关打开且无购买字样时点下方空白处。Claude
-    if (close_monthly and "获得" in text and "空白处关闭" in text and not any(w in text for w in BUY_WORDS)
-            and not PRICE.search(text)):
+    if (reward or card) and (not close_monthly or "前往" in joined or _paid(names, exempt="月卡")):
+        return ("遇到氪金画面" if paid else "请手动关闭每日奖励画面"), None
+    if reward:
         from types import SimpleNamespace
-        return "点击", SimpleNamespace(base=(1920, 1080), x=950, y=962, width=20, height=20, name="关闭获得奖励")
+        return "点击", SimpleNamespace(base=(1920, 1080), x=950, y=962, width=20, height=20, name="关闭获得奖励", daily_layer="items")
     # Esc 主菜单：底部一排固定入口，右侧有「商城」入口按钮但不是购买画面。只点右上角 ✕ 关掉（1080p 约 1868,44）。
     # 2026-12-10 实测：轮盘误判后按 Esc 打开了主菜单，被当成氪金画面停了整轮。有价格/购买/充值字样仍按氪金画面处理。Claude
     if (sum(word in names for word in MENU_WORDS) >= 4
-            and not any(word in text for word in PAID_WORDS if word != "商城")
-            and not PRICE.search(text)):
+            and not _paid(names, exempt="商城")):
         from types import SimpleNamespace
         return "点击", SimpleNamespace(base=(1920, 1080), x=1850, y=26, width=36, height=36, name="关闭主菜单")
     if paid:
-        if (close_monthly and "月卡" in text and not any(w in text for w in BUY_WORDS)
-                and not PRICE.search(text)):
+        if card:
             # 只关闭：有关闭键点关闭键，没有就点画面上方空白处。Claude
             from types import SimpleNamespace
             box = next((b for n, b in zip(names, boxes) if n in close
                         and getattr(b, "y", 1e9) < 270 and getattr(b, "x", 0) > 1100
                         and getattr(b, "width", 99) < 90), None)  # 只认右上角的关闭键（1080p 坐标）
-            return "点击", box or SimpleNamespace(base=(1920, 1080), x=960, y=120, width=20, height=20, name="关闭月卡画面")
-        if not (allow_paid and "月卡" in text):
-            return "遇到氪金画面", None
-        targets = close
+            if box is not None:
+                return "点击", SimpleNamespace(x=box.x, y=box.y, width=box.width, height=box.height,
+                                              name="关闭月卡画面", daily_layer="card")
+            return "点击", SimpleNamespace(base=(1920, 1080), x=960, y=120, width=20, height=20,
+                                         name="关闭月卡画面", daily_layer="card")
+        # 保留旧参数，付费界面不能因允许处理月卡而获得点击权限。
+        return "遇到氪金画面", None
     elif "公告" in text:
+        if (sum(name in close for name in names) != 1
+                or any(name not in close and name != "公告" and not _title_label(name) for name in names)):
+            return "请手动关闭公告", None
         targets = close
     elif any(word in text for word in ("加载中", "正在加载", "连接中")):
         return "等待", None
@@ -203,16 +481,54 @@ def game_path(manager, find_installed=installed_games):
     raise LaunchPaused("没找到游戏：请先用官方启动器打开一次游戏并进入大世界，再开跑")
 
 
+LOOK_S = 20.                                        # 隔这么久看一次游戏还在不在。只看进程名，一次两毫秒
+
+
+def game_open():
+    """游戏在不在运行，日服、繁中服的也算。只看进程名。"""
+    import psutil
+    return any(game_exe(one.info["name"] or "") for one in psutil.process_iter(["name"]))
+
+
+def note_version(game):
+    """记下游戏是哪一版，好和本机的地形数据核对。只认国服：日服、繁中服的版本号是不是同一套还没见过，记错了会一直当成对不上，贴地就再也用不了。"""
+    from src.kibo import game_version
+    return game_version.note(game) if Path(game).name.lower() == GAME_EXES[0].lower() else None
+
+
+def look_once(manager):
+    """自己开游戏的人不走 prepare()，不看一眼就永远不知道游戏更新过。游戏开着的时候不看它的文件夹。返回记下的版本号，没记是 None。"""
+    if game_open():
+        return None
+    try:
+        return note_version(game_path(manager))
+    except LaunchPaused:
+        return None                                 # 没找到游戏，当作没见过
+
+
+def watch_version(manager, leaving):
+    """软件开着时守着：一打开看一眼，每次发现游戏关了再看一眼。在后台线程里叫，leaving 亮了就走。manager() 每次现要，设备会换。"""
+    was = True                                      # 一打开也当成刚关掉
+    while not leaving.is_set():
+        try:
+            now = game_open()
+            if was and not now:
+                look_once(manager())
+            was = now
+        except Exception:
+            logger.exception("没看成游戏是哪一版，过一会儿再看")
+        leaving.wait(LOOK_S)
+
+
 # 游戏要求从官方启动器启动（直接运行 exe 会提示「请使用启动器启动游戏」，主人 2026-12-10：不能绕过启动器）。
 LAUNCHER_NAME = "launcher.exe"
 LAUNCHER_WINDOW = {"exe": [LAUNCHER_NAME], "hwnd_class": "Chrome_WidgetWin_1", "title": None}
 GAME_WINDOW = {"exe": GAME_EXES, "hwnd_class": "UnityWndClass", "title": None}
 START_WORDS = ("启动游戏", "开始游戏")
-UPDATE_WORDS = ("更新", "下载", "修复", "安装", "暂停")
 
 
 def launcher_path(game):
-    """游戏目录旁边的官方启动器，如 H:\\AzurPromilia\\1.0.2.2\\launcher.exe（多个版本取最新）。"""
+    """游戏目录旁边的官方启动器，如 D:\\AzurPromilia\\1.0.2.2\\launcher.exe（多个版本取最新）。"""
     game = Path(game)
     roots = [game.parent.parent, game.parent]
     found = [p for root in roots for p in [root / LAUNCHER_NAME, *root.glob(f"*/{LAUNCHER_NAME}")] if p.is_file()]
@@ -221,141 +537,913 @@ def launcher_path(game):
     return max(found, key=lambda p: p.stat().st_mtime)
 
 
+_NEWS_TABS = ("新闻", "活动", "公告")
+_NEWS_DATE = re.compile(r"\d{2}[-./]\d{2}")
+
+
+def _news_headlines(names, regions):
+    """启动器的新闻列表：每行是「标题 + 右侧日期」，排在「新闻 / 活动 / 公告」页签下面。
+    标题是静态公告，常带「更新」「维护」字样。2026-12-20 实测「12月17日更新维护停机公告」
+    被当成更新提示，「启动游戏」因此四次没有点出去。
+    三个页签必须各出现一次并排成一行，日期在页签行下方，标题在日期同一行的左侧。
+    按钮、进度和弹窗文字不在其内。"""
+    tabs = [regions[i] for name in _NEWS_TABS for i, other in enumerate(names) if other == name]
+    if len(tabs) != len(_NEWS_TABS):
+        return set()
+    xs, ys = [x for x, _ in tabs], [y for _, y in tabs]
+    if xs != sorted(xs) or max(ys) - min(ys) > .02:
+        return set()
+    dates = [(x, y) for i, (x, y) in enumerate(regions) if _NEWS_DATE.fullmatch(names[i])
+             and 0 < y - max(ys) <= .16 and xs[0] - .05 <= x <= xs[-1] + .10]
+    rows = set()
+    for i, name in enumerate(names):
+        x, y = regions[i]
+        if len(name) < 6 or any(word in name for word in RESOURCE_PROMPTS):
+            continue
+        if any(abs(dy - y) <= .012 and 0 < dx - x <= .30 for dx, dy in dates):
+            rows.add(i)
+    return rows
+
+
+def launcher_labels(boxes, frame):
+    """从官方启动器 OCR 中剥离静态公告，窗口化桌面帧只保留保守局部区域。"""
+    names = [b.name.replace(" ", "").strip() for b in boxes]
+    if not hasattr(frame, "shape"):
+        return names
+    height, width = frame.shape[:2]
+    # ChildSession 默认是 1920×1080，启动器窗口也按 16:9 画面捕获。
+    # 旧的上限 1.72 把所有 16:9 帧排除，导致静态过滤和唯一按钮核验永远不生效。
+    if not (width >= 800 and height > 0 and 1.60 <= width / height <= 1.82):
+        return names
+    regions = []
+    for b in boxes:
+        x, y = (b.x + b.width / 2) / width, (b.y + b.height / 2) / height
+        if not (0 < x < 1 and 0 < y < 1 and 0 < b.width <= width and 0 < b.height <= height):
+            return names
+        regions.append((x, y))
+
+    def unique(pattern, x, y, dx, dy):
+        indices = [i for i, (u, v) in enumerate(regions)
+                   if abs(u-x) <= dx and abs(v-y) <= dy and re.fullmatch(pattern, names[i])]
+        return indices[0] if len(indices) == 1 else None
+
+    # OCR 可能同时扫到桌面上的同名文件或快捷方式。先按启动器按钮的下半区
+    # 选唯一候选，不能因为桌面噪声而放行任意一个同名框。
+    exact = [i for i, name in enumerate(names) if name in START_WORDS]
+    windowed = [i for i in exact
+                if .50 < regions[i][0] < .97 and .50 < regions[i][1] < .98]
+    if len(windowed) != 1:
+        if exact:
+            return names
+        # 按钮还没显示出来的一帧（页面还在加载）：新闻标题同样是静态的，剥掉后等下一帧。
+        # 这里没有按钮，不会产生点击；按钮位置上的更新、登录等字样照旧拦下。
+        news = _news_headlines(names, regions)
+        return [name for i, name in enumerate(names) if i not in news]
+    start = unique("启动游戏", .805, .895, .04, .035)
+    # 先处理实机启动器常见的宣传横幅。公告日期或标签 OCR 缺失时，
+    # 完整布局分支不能运行，但固定横幅仍能证明这是官方启动器页面。
+    promo = {i for i, name in enumerate(names)
+             if regions[i][0] < .35 and regions[i][1] > .60
+             and ("点击就玩" in name or "云·蓝色星原" in name
+                  or "云.蓝色星原" in name)}
+    # 启动器可以是桌面上的窗口，按钮会落在完整桌面帧的中下部。
+    # 只接受唯一精确文字，且必须在右下区域，避免把桌面其它文字当成目标。
+    candidates = [start] if start is not None else []
+    candidates.extend(i for i in windowed if i not in candidates)
+    news = _news_headlines(names, regions)
+    for candidate in candidates:
+        # 完整布局仍要求左下固定宣传语作为来源证据。窗口化布局的宣传语
+        # 可能在桌面合成或 OCR 中丢失，只要右下唯一按钮和敏感词门禁通过，
+        # 仍允许这个受限候选继续做二次核对。
+        if not promo and candidate not in windowed:
+            continue
+        sx, sy = regions[candidate]
+        # 完整桌面帧中的启动器通常约占屏幕的 16:9 中央区域。按钮右下锚点
+        # 只能推出一个有上限的区域，避免把任务栏、桌面图标和其它窗口混进门禁。
+        # 区域内未知文字仍保留，交给 block_sensitive 触发人工确认。
+        local = (max(0.0, sx - .52), min(1.0, sx + .08),
+                 max(0.0, sy - .52), min(1.0, sy + .10))
+        inside = {i for i, (x, y) in enumerate(regions)
+                  if local[0] <= x <= local[1] and local[2] <= y <= local[3]}
+        inside.discard(candidate)
+        static = {"新闻", "活动", "公告", *(_STATIC_UPDATE_WORDS),
+                  "云·蓝色星原", "云.蓝色星原", "点击就玩"}
+        unknown = [i for i in inside
+                   if i not in news and names[i] not in static
+                   and not ("点击就玩" in names[i] or "云·蓝色星原" in names[i]
+                            or "云.蓝色星原" in names[i])
+                   and not re.fullmatch(r"(?:游戏|当前)?版本[号:：]*[0-9.]+", names[i])
+                   and not re.fullmatch(r"\d{2}[-./]\d{2}", names[i])]
+        # 按钮在整窗布局的固定位置时，这一帧就是启动器窗口本身：敏感词查全页。
+        # 桌面帧里按钮在别处，窗口之外是桌面图标和任务栏，只查按钮附近。
+        # 没见过的普通文字两种情况都只看按钮附近。
+        scope = range(len(names)) if candidate == start else inside
+        raw = _normalised_names([canonical(n) for i, n in enumerate(names)
+                                 if i in scope and i not in promo and i not in news and i != candidate])
+        joined = "".join(raw)
+        blocked = (_startup_matches(raw) or _paid(raw) or _modal(joined)
+                   or any(word in joined for word in (*_LOGIN_WORDS, "立即", "允许", "跳过", "重启",
+                                                      "前往", "打开", "关闭", "选择", "切换", "同意", "检查")))
+        confidence = getattr(boxes[candidate], "confidence", None)
+        if blocked or unknown:
+            logger.info(
+                "启动器 OCR 诊断 candidate=%r confidence=%r inside=%r raw=%r blocked=%r unknown=%r",
+                names[candidate], confidence,
+                [(names[i], round(regions[i][0], 4), round(regions[i][1], 4),
+                  getattr(boxes[i], "confidence", None)) for i in sorted(inside)],
+                raw, blocked, [names[i] for i in unknown],
+            )
+        if not blocked and not unknown and (confidence is None or confidence >= .65):
+            return [names[candidate]]
+    tabs = [unique(label, x, .795, .025, .02)
+            for label, x in zip(("新闻", "活动", "公告"), (.26, .335, .405))]
+    headline = unique(r"\d{1,2}月\d{1,2}日(?:更新维护停机|停机维护更新|停机更新维护)公告",
+                      .30, .85, .055, .018)
+    date = unique(r"\d{2}[-./]\d{2}", .425, .85, .025, .018)
+    if None in (start, headline, date, *tabs) or not .90 <= getattr(boxes[start], "confidence", 0) <= 1:
+        return names
+    if any(detect(name) in ("ja", "zh-TW") for name in names):
+        return names
+    # 官方启动器左下角固定宣传语不是操作提示。它含有“点击”二字，必须
+    # 先按位置剥离，否则会把真实的“启动游戏”按钮误判为未知操作。
+    promo = set()
+    for i, name in enumerate(names):
+        x, y = regions[i]
+        if x < .28 and y > .68 and ("点击就玩" in name or "云·蓝色星原" in name
+                                    or "云.蓝色星原" in name):
+            promo.add(i)
+    # 仅删静态公告和固定宣传语再做全屏敏感检查，其他分框操作词仍然生效。
+    raw = _normalised_names([canonical(n) for i, n in enumerate(names)
+                             if i != headline and i not in promo])
+    joined = "".join(raw)
+    if (_startup_matches(raw) or _paid(raw) or _modal(joined)
+            or any(word in joined for word in (*_LOGIN_WORDS, "立即", "点击", "允许", "跳过", "重启",
+                                               "前往", "打开", "关闭", "选择", "切换", "同意", "检查"))):
+        return names
+    static = {headline, date, *tabs, *promo}
+    static.add(unique(r"(?:游戏|当前)?版本[号:：]*[0-9.]+", .8, .96, .05, .02))
+    # 专题海报的两行标题必须同时出现在左下角，不能仅凭文字长度过滤弹窗。
+    poster = (unique(r"专题.?", .07, .685, .025, .02),
+              unique(r"[\u4e00-\u9fff]·蓝色星原", .085, .85, .03, .02),
+              unique(r"[\u4e00-\u9fff]{4}", .08, .885, .03, .018))
+    if None not in poster:
+        static.update(poster)
+    for i, (x, y) in enumerate(regions):
+        if len(names[i]) == 1 and ((.85 < x < .99 and .08 < y < .13 and not re.search(
+                r"[\u4e00-\u9fff]", names[i])) or (.95 < x < .99 and .30 < y < .38 and names[i].isdigit())):
+            static.add(i)
+    return [name for i, name in enumerate(names) if i not in static]
+
+
+def _launcher_target_boxes(boxes, frame):
+    """返回经过同一坐标边界筛选的启动按钮框，拒绝桌面同名噪声和重复目标。"""
+    exact = [box for box in boxes
+             if canonical(getattr(box, "name", "")).replace(" ", "").strip() in START_WORDS]
+    if len(exact) == 1 or not hasattr(frame, "shape"):
+        return exact
+    height, width = frame.shape[:2]
+    if not (width > 0 and height > 0 and 1.60 <= width / height <= 1.82):
+        return []
+    lower = [box for box in exact
+             if .50 < (box.x + box.width / 2) / width < .97
+             and .50 < (box.y + box.height / 2) / height < .98]
+    return lower if len(lower) == 1 else []
+
+
 def launcher_decision(names):
     """启动器画面：只在认到「启动游戏」按钮时点击；需要更新/下载时不点，交给玩家。"""
     if any(detect(name) in ("ja", "zh-TW") for name in names):
         return "手动"
-    text = "\n".join(canonical(name) for name in names)
-    if PRICE.search(text) or any(word in text for word in PAID_WORDS):
+    names = _normalised_names([canonical(name) for name in names])
+    text = "".join(names)
+    if _passive_check(names):
+        return "等待"
+    if _startup_matches(names):
+        return "更新"
+    if (_paid(names) or any(word in text for word in _LOGIN_WORDS)
+            or _modal(text) or _ambiguous_entry(names, launcher=True)):
         return "手动"
-    if any(name in START_WORDS for name in names):
-        return "启动"
     if "运行中" in text or "游戏中" in text:
         return "运行中"
-    if any(word in text for word in UPDATE_WORDS):
-        return "更新"
+    if any(name in START_WORDS for name in names):
+        return "启动"
     return "等待"
 
 
-def start_via_launcher(agent, game, read_text, check, press=None, *, sleep=time.sleep, timeout=150, language=None):
-    """打开官方启动器，认到「启动游戏」后交给 press(x, y) 点击（键鼠由跑图任务发送），等到游戏窗口出现。
-    press 为 None（未勾选键鼠风险确认）时不点，提示玩家自己点。"""
+def _same_session(info, session):
+    if (type(session) is not int or session <= 0
+            or not isinstance(info, dict) or type(info.get("session")) is not int
+            or info["session"] != session):
+        raise LaunchPaused("子会话已切换")
+
+
+def _window_state(info, session):
+    _same_session(info, session)
+    if type(info.get("exists")) is not bool:
+        raise LaunchPaused("窗口状态未确认")
+    return info["exists"]
+
+
+def block_sensitive(names: list[str], *, launcher: bool = False) -> None:
+    names = _normalised_names([canonical(name) for name in names])
+    text = "".join(names)
+    matches = _startup_matches(names)
+    if matches:                                 # 命中的都是上面词表里的词，不是画面上的原文
+        logger.info("启动核验暂停，原因=要更新（%s），界面=%s", "、".join(matches), "启动器" if launcher else "游戏")
+        raise UpdateRequired()
+    for blocked, reason in ((_paid(names), "付费提示"), (any(word in text for word in _LOGIN_WORDS), "登录提示"),
+                            (_modal(text), "弹窗遮挡"), (_ambiguous_entry(names, launcher=launcher), "按钮或页面不明确")):
+        if blocked:
+            logger.info("启动核验暂停，原因=%s，界面=%s", reason, "启动器" if launcher else "游戏")
+            raise LaunchPaused("需要人工确认登录、付费或弹窗")
+
+
+def _waiting_window(info: dict[str, object], *, foreground: bool = True) -> tuple[int, ...]:
+    """等待不能跨窗口。旧代理仅提供句柄，提供尺寸时也必须始终一致。
+
+    foreground=False 用在等游戏加载：这段时间不做任何输入，子会话前台常常还是启动器，
+    只核对是不是同一个窗口。点击前的核对仍然要求前台。
+    """
+    if info.get("exists") is not True or (foreground and info.get("foreground") is not True):
+        raise LaunchPaused("等待期间窗口不在前台")
+    keys = ("hwnd", "width", "height") if "width" in info or "height" in info else ("hwnd",)
+    values: list[int] = []
+    for key in keys:
+        value = info.get(key)
+        if type(value) is not int or value <= 0:
+            raise LaunchPaused("等待期间窗口身份不明确")
+        values.append(value)
+    return tuple(values)
+
+
+def _window_geometry(info: dict[str, object]) -> tuple[int, ...]:
+    if info.get("exists") is not True:
+        raise LaunchPaused("启动器窗口不存在")
+    keys = ("hwnd", "width", "height") if "width" in info or "height" in info else ("hwnd",)
+    values: list[int] = []
+    for key in keys:
+        value = info.get(key)
+        if type(value) is not int or value <= 0:
+            raise LaunchPaused("启动器窗口身份不明确")
+        values.append(value)
+    return tuple(values)
+
+
+def _keep_block_shot(frame, names):
+    """启动器被门禁拦下时在本机留一张截图，事后能看清是哪段文字。登录画面不留，保存失败不影响流程。"""
+    text = "".join(_normalised_names([canonical(name) for name in names]))
+    if getattr(frame, "ndim", None) != 3 or any(word in text for word in _LOGIN_WORDS):
+        return
+    try:
+        save_shot(frame)
+    except Exception:
+        logger.info("启动器截图没有保存成功")
+
+
+def _check_launcher_page(names, frame, *, update_shot=True):
+    """update_shot=False：更新提示还在等它自己消失的那几帧不留截图，真正停下的那一帧才留。"""
+    try:
+        block_sensitive(names, launcher=True)
+    except LaunchPaused as error:
+        if update_shot or not isinstance(error, UpdateRequired):
+            _keep_block_shot(frame, names)
+        raise
+
+
+# 启动器首页不动时截图接口没有新画面：每次约等 4 秒返回空，约 10 秒后重建截图才出下一帧。
+# 一次重建偶尔会漏掉首帧，按两轮留出次数。
+_REVIEW_FRAME_TRIES = 8
+
+
+def review_launcher(agent, session, window, east, south, read_text, check, *, sleep=time.sleep):
+    """点「启动游戏」前的第二次核对：同一会话、同一窗口，新的一帧里按钮还在原位，且没有任何提示。
+    启动器在不在前台不管：按钮有没有被盖住，由输入助手的命中测试判断，盖住了由它关掉挡着的窗口（主人 2026-12-21）。"""
+    def verify(info):
+        _same_session(info, session)
+        if info.get("exists") is not True:
+            raise LaunchPaused("\u542f\u52a8\u5668\u7a97\u53e3\u4e0d\u5b58\u5728")
+        if (_window_geometry(info) != _window_geometry(window)
+                or not (0 < east < info["width"] and 0 < south < info["height"])):
+            raise LaunchPaused("\u542f\u52a8\u5668\u7a97\u53e3\u6216\u5c3a\u5bf8\u5df2\u53d8\u5316")
+        check()
+
+    if not all(type(window.get(key)) is int for key in ("width", "height")):
+        raise LaunchPaused("\u542f\u52a8\u5668\u7a97\u53e3\u5c3a\u5bf8\u672a\u786e\u8ba4")
+    verify(window)
+    current = agent.call("window_info")
+    verify(current)
+    frame = agent.frame()
+    # 2026-12-20 04:04 实测：页面静止，第二帧为空，被当成画面变化而放弃。
+    # 空帧时重新核对窗口再取，次数有上限，等不到就停下，不点击。
+    for _ in range(_REVIEW_FRAME_TRIES - 1):
+        if frame is not None:
+            break
+        sleep(1)
+        current = agent.call("window_info")
+        verify(current)
+        frame = agent.frame()
+    if frame is None:
+        raise LaunchPaused("一直截不到启动器画面，没有点「启动游戏」。请到「子会话」里手动点「启动游戏」，进到大世界后再点开始。")
+    if frame.shape[:2] != (window["height"], window["width"]):
+        raise LaunchPaused("\u542f\u52a8\u5668\u753b\u9762\u5df2\u53d8\u5316")
+    boxes = read_text(frame)
+    names = launcher_labels(boxes, frame)
+    _check_launcher_page(names, frame)
+    matches = _launcher_target_boxes(boxes, frame)
+    if launcher_decision(names) != "\u542f\u52a8" or len(matches) != 1:
+        raise LaunchPaused("\u542f\u52a8\u6e38\u620f\u6309\u94ae\u672a\u786e\u8ba4")
+    box = matches[0]
+    if abs(box.x + box.width/2 - east) > 4 or abs(box.y + box.height/2 - south) > 4:
+        # 2026-12-22 实测：启动器页面还在动，两帧里按钮差几个像素。没点，交给上层重新看画面（有次数上限）。
+        raise LauncherClickStale("\u542f\u52a8\u6e38\u620f\u6309\u94ae\u5df2\u79fb\u52a8")
+    final = agent.call("window_info")
+    verify(final)
+    if final.get("foreground") is not True:
+        blocker = final.get("foreground_window")
+        logger.info("启动器不在前台，前台窗口类=%r，按钮横向位置=%.3f，照常交给命中测试点击",
+                    blocker.get("class") if isinstance(blocker, dict) else None, east / final["width"])
+
+
+_UPDATE_FRAMES = 3
+
+
+AGAIN_S = 45.                                       # 点过「启动游戏」这么久，游戏还没开、按钮也还在：那一下没点进去。点上了的，十几秒就看得到窗口
+
+
+def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=time.sleep, timeout=150, language=None):
+    """打开官方启动器，认到「启动游戏」后交给 press(x, y, window=…) 点击（键鼠由 camera.enter_world 发），等到游戏窗口出现。
+    press 为 None（用户关了「自动启动并进入大世界」）时不点，提示玩家自己点。"""
     if game_exe(Path(game).name) and Path(game).name.lower() != GAME_EXES[0].lower():
         raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
     path = launcher_path(game)
     if path is None:
         raise LaunchPaused("未找到游戏启动器 launcher.exe，请先用启动器打开游戏")
-    deadline = time.monotonic() + timeout
-    opened = clicked = False
-    update_since = None
+    started = time.monotonic()
+    deadline = started + timeout
+
+    def before_action():
+        check()
+        if time.monotonic() >= deadline:
+            raise LaunchPaused("启动器核验超时，未继续操作")
+
+    opened = clicked = again = False
+    stale, clicked_at = 0, 0.
+    waiting = None
+    update_frames = 0
+
+    def still_loading():
+        """启动器刚打开时新闻栏还没画完，新闻标题里的「更新」会被当成更新提示（2026-12-21 实测）。
+        更新提示要连续 _UPDATE_FRAMES 帧都在才停下，期间不点击；真的要更新时提示不会自己消失。"""
+        nonlocal update_frames
+        update_frames += 1
+        return update_frames < _UPDATE_FRAMES
+
     try:
         while time.monotonic() < deadline:
             check()
             agent.call("configure", window=GAME_WINDOW)
-            if agent.call("window_info").get("exists"):
+            game_info = agent.call("window_info")
+            if _window_state(game_info, session):
+                check()
+                logger.info("已检测到游戏窗口，启动器阶段耗时 %.1f 秒", time.monotonic() - started)
                 return True
+            check()
             agent.call("configure", window=LAUNCHER_WINDOW)
             info = agent.call("window_info")
-            if not info.get("exists"):
+            exists = _window_state(info, session)
+            check()
+            if waiting is not None and _waiting_window(info, foreground=False) != waiting:
+                raise LaunchPaused("检查期间启动器窗口已变化")
+            if not exists:
                 if not opened:
-                    agent.call("launch", path=str(path), cwd=str(path.parent))
+                    before_action()
+                    reply = agent.call("launch", path=str(path), cwd=str(path.parent))
+                    if type(reply) is not dict or reply.get("ok") is not True:
+                        raise LaunchPaused(LAUNCH_UNCLEAR)
                     opened = True
             else:
                 frame = agent.frame()
                 boxes = read_text(frame) if frame is not None else ()
-                names = [b.name.replace(" ", "").strip() for b in boxes]
+                names = launcher_labels(boxes, frame)
+                try:
+                    _check_launcher_page(names, frame, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
+                except UpdateRequired:
+                    if not still_loading():
+                        raise
+                    sleep(2)
+                    continue
                 if language and language() in ("ja", "zh-TW"):
                     raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 state = launcher_decision(names)
                 if state == "手动":
                     raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 if state == "更新":
-                    update_since = update_since or time.monotonic()
-                    if time.monotonic() - update_since > 20:
-                        if frame is not None:
-                            save_shot(frame)
-                        raise LaunchPaused("启动器需要更新或下载游戏，请手动在启动器里完成后再开跑")
-                else:
-                    update_since = None
+                    if still_loading():
+                        sleep(2)
+                        continue
+                    raise UpdateRequired()
+                update_frames = 0
+                if state == "等待" and _passive_check(_normalised_names(names)):
+                    waiting = _waiting_window(info, foreground=False)
+                if state == "启动" and clicked and not again and time.monotonic() - clicked_at >= AGAIN_S and not game_open():
+                    again, clicked = True, False             # 只补这一次。12-23 实机：点击说是点到了，启动器却没有反应，干等两分钟就停了
+                    logger.info("点过「启动游戏」%d 秒了，游戏没有开，启动器还停在原处：再点一次", AGAIN_S)
                 if state == "启动" and not clicked:
                     if press is None:
                         raise LaunchPaused("已打开游戏启动器，请点「启动游戏」")
-                    boxes = [b for b in boxes if b.name.replace(" ", "").strip() in START_WORDS]
+                    boxes = _launcher_target_boxes(boxes, frame)
                     if boxes:
                         box = boxes[0]
                         check()
-                        press(int(box.x + box.width / 2), int(box.y + box.height / 2))
-                        clicked = True
+                        east, south = int(box.x + box.width / 2), int(box.y + box.height / 2)
+                        try:
+                            try:
+                                review_launcher(agent, session, info, east, south, read_text, check, sleep=sleep)
+                            except UpdateRequired:
+                                if not still_loading():
+                                    raise
+                                sleep(2)
+                                continue
+                            before_action()
+                            press(east, south, window=info)
+                        except LauncherClickStale as reason:
+                            # 没有点下去：按钮还在动，或窗口刚被关掉、点击请求过期。下一轮重新识别、重新复核（审查 2026-12-21）。
+                            stale += 1
+                            if stale >= LAUNCHER_STALE_LIMIT:
+                                raise LaunchPaused("启动器画面一直不稳定或按钮被盖住，请手动点「启动游戏」")
+                            logger.info("启动器这一轮没有点（%s），重新看画面", reason or "点击请求过期")
+                            sleep(2)
+                            continue
+                        clicked, clicked_at = True, time.monotonic()
+                        opened = True
+                        logger.info("启动游戏回执已确认，耗时 %.1f 秒", time.monotonic() - started)
                         sleep(5)
             sleep(2)
+        if clicked:
+            raise LaunchPaused("启动游戏后未看到游戏窗口，未重复点击，请检查子会话")
         raise LaunchPaused("启动器没有启动游戏，请手动点「启动游戏」")
     finally:
         agent.try_call("configure", window=GAME_WINDOW)
 
 
 def save_shot(frame):
+    """存不下（硬盘满了、被占着）只写日志：停下来的缘故比这张图要紧。"""
     import cv2
     folder = Path("user_data/launch_shots")
-    folder.mkdir(parents=True, exist_ok=True)
-    ok, image = cv2.imencode(".jpg", frame)
-    if ok:
-        (folder / f"{time.time_ns()}.jpg").write_bytes(image.tobytes())
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        ok, image = cv2.imencode(".jpg", frame)
+        if ok:
+            (folder / f"{time.time_ns()}.jpg").write_bytes(image.tobytes())
+    except (OSError, cv2.error):
+        logger.warning("画面没存下来", exc_info=True)
 
 
-def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None, sleep=time.sleep,
-            notify=None, language=None):
-    agent = manager.child_session_client()
-    launched = False
-    next_shot = 0
-    next_note = time.monotonic() + 10
-    deadline = time.monotonic() + 180
-    next_front_note = 0
-    while time.monotonic() < deadline:
+def _sent_out(out, frame=None, said=""):
+    """游戏自己把号退出来了，怎么停。该拦的先记下来，再存图。"""
+    told = kicked.stop(out, said=said)
+    if frame is not None:
+        save_shot(frame)
+    return LaunchPaused(said) if said else UpdateRequired() if out.kind == kicked.UPDATE else SignedOut(told)
+
+
+def _wait_for_slow_world(agent, session, hwnd, deadline, check, inspect, sleep, notify, puzzled):
+    """过了原期限只观察当前窗口。没有点击、切前台或再启动操作。"""
+    def current():
         check()
         info = agent.call("window_info")
-        if info.get("session") != session:
-            raise LaunchPaused("子会话已切换")
+        if not (info.get("session") == session and info.get("exists")
+                and info.get("hwnd") == hwnd and info.get("foreground")):
+            raise LaunchPaused("慢加载期间子会话或前台已变化，请确认后重新开始")
+
+    ready, doubts, outs, still = False, 0, [], None
+    current()
+    if notify is not None:
+        notify("加载已超过 3 分钟，继续观察最多 2 分钟，不再点击。可在任务界面停止。")
+    while outs or time.monotonic() < deadline:
+        current()
+        frame = agent.frame()
+        if frame is None and outs:                      # 那个框一动不动，十来秒才有一张新图
+            frame = still
+        state, box = inspect(frame) if frame is not None else (PAID_PAGE if doubts else "未知", None)
+        if state in LOOKED:                             # 加载完冒出来的剧情、页面。这时只看不动，等过了头再说
+            state = "未知"
+        if state == OUT:
+            outs, still = [*outs, box], frame
+            kicked.glimpse(puzzled, box)
+        else:
+            outs = []
+        doubts = doubts + 1 if state == PAID_PAGE else 0
+        if 0 < max(doubts, len(outs)) < 3:              # 和外面一样，连着三眼都像付费画面、都是那个框，才停
+            ready = False
+            sleep(.5)
+            continue
+        if state == OUT:
+            out = kicked.agree(outs)                    # 和外面一样，先闪过被顶的，跟着才断线的，照被顶停
+            raise _sent_out(out.kind == kicked.DROPPED and kicked.glimpsed(puzzled) or out, frame)
+        current()
+        if time.monotonic() >= deadline:
+            break
+        if state == "家园":
+            raise LaunchPaused("游戏加载好了，人在家园里。请离开家园，回到大世界后再点开始。")
+        if box is not None or state not in ("就绪", "等待", "未知"):
+            raise LaunchPaused(state if state not in ("点击", "就绪", "等待", "未知")
+                               else "加载中出现新画面，请手动确认后再开始")
+        if state == "就绪" and ready:
+            return
+        ready = state == "就绪"
+        sleep(min(1.5, max(0., deadline - time.monotonic())))
+    raise LaunchPaused("等待游戏进入大世界超时，请在小地图可见后再点开始")
+
+
+_TITLE_UNCLEAR = "需要人工确认标题画面"
+_TITLE_UNCLEAR_LIMIT = 3
+_LOGIN = "需要手动登录"
+_LOGIN_WAIT_S = 600                              # 停在登录页就等用户登好，最多这么久
+PASSING = (_TITLE_UNCLEAR, "需要人工确认弹窗", _LOGIN, "需要手动处理游戏更新")       # 过场时常认错的几种，连着三眼都是才算
+
+
+def _review_title(agent, info, frame, inspect, name, x, y, check):
+    """标题页可在识别期间切到确认弹窗，第二帧只授权同一按钮。"""
+    current = agent.call("window_info")
+    _same_session(current, info["session"])
+    if _waiting_window(current) != _waiting_window(info):
+        raise LaunchPaused("标题窗口已变化")
+    check()
+    review = agent.frame()
+    if review is None or review.shape[:2] != frame.shape[:2]:
+        raise LaunchPaused("标题画面已变化")
+    state, target = inspect(review)
+    if state == "需要手动处理游戏更新":
+        raise UpdateRequired()
+    if state != "点击" or getattr(target, "name", "").strip(" ·•∙.。・-—") != name:
+        # 标题页淡入时文字一帧一个样（2026-12-21 实测）。复核帧没认全只是这一轮不点，下一轮重新来；
+        # 一直认不全时由等待大世界的总时限兜底（主人要求过场只等不停）。像登录、弹窗、付费画面的也不点，回去连着看三眼再说。
+        if state in ("就绪", "等待", "未知", *LOOKED, PAID_PAGE, OUT, *PASSING):
+            return False
+        raise LaunchPaused("标题入口未确认，请检查当前画面")
+    h, w = review.shape[:2]
+    bw, bh = getattr(target, "base", (w, h))
+    if not (bw > 0 and bh > 0):
+        raise LaunchPaused("启动画面尺寸无效")
+    if (abs((target.x + target.width / 2) / bw - x) * w > 4
+            or abs((target.y + target.height / 2) / bh - y) * h > 4):
+        # 窗口刚切到前台时按钮会差几个像素（2026-12-21 实测）。旧位置不点，下一轮按新位置重新认、重新复核。
+        return False
+    return True
+
+
+def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None,
+            press_home=None, home_confirm=None, sleep=time.sleep, notify=None, language=None,
+            bound_agent=None, allow_entry=True, walk_back=None, began=None, puzzled=None):
+    """一眼一眼看到进了大世界为止。inspect(画面) 说现在怎么样、点哪里；walk_back() 在它说停在哪一页时把人走回大世界，
+    返回有没有进展（按过键，或者看清已经在大世界了），走不了由它抛错。began 是自己用的：开过启动器再从头看时，记着最早是什么时候开始的。
+    puzzled：[kicked.Out]，非空就是说不清怎么到的标题页：做到一半才来的，或者看到过「退出登录」的框、没等看清就没了。这时见到标题页不点，照它停。
+    看到过框又没了的，最后不管凭什么停下，外面都要照它说（camera.enter_world）。"""
+    agent = bound_agent if bound_agent is not None else manager.child_session_client()
+    next_shot = 0
+    next_note = time.monotonic() + (10 if began is None else 90)       # 刚开起来的，加载要一分多钟，这时叫人关菜单只会让他糊涂
+    started = time.monotonic() if began is None else began
+    deadline = time.monotonic() + 180
+    next_front_note = 0
+    closed_layers = set()
+    handled = set()
+    daily_hwnd = None
+    title_hwnd = None
+    world_seen = False
+    home_requested = False
+    home_finished = False
+    waiting = None
+    unclear = 0
+    signing = False                             # 等用户登录，还没登好
+    doubts, shop, walks = 0, None, 0            # 连着几眼像付费画面，和头一眼的图；走回来过几次
+    outs, still, shut, shuts = [], None, None, 0        # 「退出登录」的框：连着几眼看到的，那张图；(什么时候点的 ×, 关的是哪一种)，关过几个
+    puzzled = [] if puzzled is None else puzzled
+    since, seen_at, missed = ("", 0.), 0., 0    # 只能等的那几种：(是哪一种, 从什么时候起)；最近真看到它是什么时候；连着几眼不像它了
+    until, granted = {}, set()                  # 等用户动手的：每一种等到什么时候；给过时间的是哪几段 (哪一种, 从什么时候起)
+    late = said = ""                            # 等过了头说什么：最近在等的那一种，和只管眼前这一眼的
+    spoken = ""                                 # 最近说的一句。请用户做的事还没做完、中间说过别的，要再说一遍
+
+    def tell(text):
+        nonlocal spoken
+        spoken = text
+        if notify is not None:
+            notify(text)
+
+    def grant(spell, seconds):
+        """又等起一段：说好等多久，就从现在起给足。来回变的，每一种只给三回，总得有头。"""
+        if spell not in granted:
+            granted.add(spell)
+            if sum(kind == spell[0] for kind, _ in granted) <= 3:
+                until[spell[0]] = time.monotonic() + seconds
+
+    def over():
+        """过没过时限。快到点才冒出来、还没认准的剧情，先认准了再说；「退出登录」的框也看满三眼。过了点才冒出来的不算，不然两种画面换来换去就没有头了。"""
+        return len(outs) not in (1, 2) and time.monotonic() >= max(deadline, since[1] + SURE_S + 3 if since[0] and since[1] < deadline else 0.)
+    while not over():
+        check()
+        info = agent.call("window_info")
+        _window_state(info, session)
+        if waiting is not None and _waiting_window(info, foreground=False) != waiting:
+            raise LaunchPaused("等待期间游戏窗口已变化")
+        if title_hwnd and (not info["exists"] or info.get("hwnd") != title_hwnd
+                           or not info.get("foreground")):
+            title_hwnd = None
+        if closed_layers and (not info["exists"] or info.get("hwnd") != daily_hwnd or not info.get("foreground")):
+            raise LaunchPaused("奖励处理期间游戏窗口发生变化，请手动确认")
         if not info["exists"]:
-            if not launched:
+            if gone := kicked.glimpsed(puzzled):        # 看到过那个框，跟着游戏没了：不是崩了，是有人关的
+                raise _sent_out(gone)
+            outs, shut = [], None
+            puzzled.clear()                     # 再看到标题页，是新开的游戏的
+            kicked.settled()
+            if began is None:
                 if language and language() in ("ja", "zh-TW"):
                     raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 if read_text is None:
                     raise LaunchPaused("请先用启动器打开游戏")
-                start_via_launcher(agent, game_path(manager), read_text, check, press_launcher, sleep=sleep, language=language)
-                launched = True
-                continue
+                game = game_path(manager)
+                note_version(game)               # 游戏还没开：记下资源版本，好和本机地形数据核对
+                start_via_launcher(agent, game, read_text, check, press_launcher, session=session, sleep=sleep,
+                                   language=language)
+                tell("游戏开起来了，正在加载，等待进入大世界，一般要一两分钟")
+                # 这是新开的游戏。半路闪退的，先前等的剧情、登录和点过的标题页都不算数，从头看起
+                return prepare(manager, session, check, inspect, click, read_text=read_text, press_launcher=press_launcher, press_home=press_home,
+                               home_confirm=home_confirm, sleep=sleep, notify=notify, language=language, bound_agent=bound_agent,
+                               allow_entry=allow_entry, walk_back=walk_back, began=started, puzzled=puzzled)
+            since, late = ("", 0.), ""          # 开起来又没了：等过了头，别说成还在放剧情
         else:
             frame = agent.frame()
-            if frame is not None:
-                state, box = inspect(frame)
-                if state == "就绪":
+            if frame is None and outs:          # 那个框一动不动，十来秒才有一张新图
+                frame = still
+            if frame is None:
+                world_seen = False
+                doubts += doubts > 0            # 截不到新图就是没变，还是刚才那一眼
+                if doubts >= 3:
+                    save_shot(shop)
+                    raise LaunchPaused(PAID_PAGE)
+            else:
+                # H 后的确认框必须来自同一子会话当前帧，并且通过带上下文的唯一按钮识别。
+                # 先于通用 inspect 处理，避免“确认”被普通弹窗安全门拦下或误点。
+                home_confirmation = False
+                if home_requested and home_confirm is not None:
+                    confirmed = home_confirm(frame)
+                    if confirmed is not None:
+                        state, box = "点击", confirmed
+                        home_confirmation = True
+                    else:
+                        state, box = inspect(frame)
+                else:
+                    state, box = inspect(frame)
+                if state == OUT:                # 和付费画面一样，头一眼起就不按了，连着三眼都是才算
+                    outs, still = [*outs, box], frame
+                    out = kicked.agree(outs)
+                    fading = shut is not None and out.kind in (shut[1], kicked.OTHER)       # 刚点掉的那个还在淡出，字只认得一半
+                    if not fading:              # 没等看清就被人关掉的，后面要是标题页，不许去点
+                        kicked.glimpse(puzzled, out)
+                    if len(outs) < 3 or fading and time.monotonic() - shut[0] < FADE_S:
+                        sleep(.5)
+                        continue
+                    if not fading:
+                        shut = None             # 点掉的那个已经没了，这是紧跟着弹出来的另一种
+                    if out.kind == kicked.DROPPED and (gone := kicked.glimpsed(puzzled)):       # 先闪过被顶的、没看清就被人关掉，跟着才断线的：不能关了这个就登回去
+                        out = gone
+                    # 每一眼都知道框在哪，才许关：外服的、同一屏上还有付费字样的，外面不给位置（camera.enter_world）
+                    ours = allow_entry is True and all(one.at for one in outs) and (
+                        out.kind == kicked.DROPPED and shuts < BOXES or out.kind in kicked.OURS and kicked.waiting(out))
+                    keep = None if signing else frame       # 等他登录的时候，画面上可能有手机尾号，不留图
+                    if shut is None and not ours:
+                        raise _sent_out(out, keep)
+                    if not info.get("foreground"):
+                        said = NOT_FRONT
+                        agent.try_call("front")
+                        sleep(1.5)
+                        continue
+                    check()
+                    if shut is not None or (at := kicked.cross(frame, out)) is None:
+                        raise _sent_out(out, keep, STILL_THERE)
+                    tell("游戏掉线了，先关掉提示再重新进去" if out.kind == kicked.DROPPED else "先关掉上次留下的提示，再重新进去")
+                    click(*at)
+                    kicked.settled()
+                    puzzled.clear()
+                    # 关掉以后回到标题页，从头再进一次：点过的、等过的都不算数
+                    handled.clear()
+                    closed_layers.clear()
+                    signing = home_requested = home_finished = world_seen = False
+                    title_hwnd, waiting, since, late, said = None, None, ("", 0.), "", ""
+                    shut, shuts, outs, deadline = (time.monotonic(), out.kind), shuts + 1, [], time.monotonic() + 180
+                    sleep(1.5)
+                    continue
+                if outs and shut is None and shuts < BOXES and kicked.agree(outs).kind == kicked.DROPPED:
+                    handled.discard("标题")      # 断线的框被人点掉了：和软件自己关的一样，回到标题页再进一次
+                    puzzled[:] = filter(None, [kicked.glimpsed(puzzled)])
+                    shuts, deadline = shuts + 1, max(deadline, time.monotonic() + 180)
+                if state != "未知":
+                    kicked.settled()            # 认得出是别的画面，上次那个框就是没了，再弹出来的是新的一次
+                outs, shut = [], None
+                doubts = doubts + 1 if state == PAID_PAGE else 0
+                if 0 < doubts < 3:              # 画面切换的那一眼常常只剩「商城」两个字。头一眼起就不按了，连着三眼都是才停
+                    shop = frame
+                    sleep(.5)
+                    continue
+                if state == "就绪" and not closed_layers:        # 先看结果，再看过没过时限：认字要一两秒，认完可能刚过点
+                    logger.info("已识别大世界，游戏准备总耗时 %.1f 秒", time.monotonic() - started)
                     return
+                now, inside = time.monotonic(), state in ("家园", INSIDE, LOADING)
+                if signing and inside:          # 用户登好以后可能自己点了「开始旅程」，软件看不到标题页：认得出是游戏里面的，也算登好了
+                    signing, deadline = False, now + 180
+                    if state == LOADING:
+                        tell("登好了，正在进入大世界")
+                said, late = "", late if state in ("未知", "等待") else ""
+                if state == LOADING or signing and state in LOOKED:         # 滑块、选号这些没见过的小页面，用户正在上面点
+                    state = "未知"
+                if state in WAITS:
+                    since, seen_at, missed = (state, since[1] if since[0] == state else now), now, 0
+                elif since[0] and not inside and state in ("未知", "等待", STRANGE) and missed < 2:
+                    state, missed = since[0], missed + 1                    # 过场换镜头黑一下、两句话之间没字幕：一两眼不像，还算它
+                else:
+                    since, missed = ("", 0.), 0
+                if state in WAITS and seen_at - since[1] < SURE_S:          # 从头一眼算到真看见它的那一眼，中间画面卡住的不算
+                    state = "未知"
+                if state in LOOKED:
+                    unclear, world_seen = 0, False
+                if state in ("家园", INSIDE):    # 人在游戏里面：关掉框的那个人自己登进去了，看到过的不算了
+                    puzzled[:] = [one for one in puzzled if one is kicked.UNSEEN]
+                if state in (INSIDE, STRANGE):
+                    if not info.get("foreground"):
+                        said = NOT_FRONT
+                        agent.try_call("front")
+                        sleep(1.5)
+                        continue
+                    if walks >= 5:
+                        save_shot(frame)
+                        raise LaunchPaused("来回走了几次都没能回到大世界。请到后台桌面看一眼，回到大世界后再点继续。")
+                    check()
+                    spoken = ""                 # 走的时候它自己会说话
+                    if walk_back():             # 没有进展就回来的不算：它看出是剧情、黑屏，或者游戏被挡住了，还在原来的时限里等
+                        walks += 1
+                        deadline = max(deadline, time.monotonic() + 60)
+                    continue
+                if state in WAITS:
+                    note, late = WAITS[state]
+                    if state not in until:
+                        save_shot(frame)        # 剧情、打架都还没有真图，留一张好认
+                    grant(since, WAIT_S)
+                    if spoken != note:
+                        tell(note)
+                    if now >= until[state]:
+                        raise LaunchPaused(late)
+                    deadline = max(deadline, until[state], now + 60)        # 等他的工夫不算加载的时间。过场后半段常常没有字，说好的 3 分钟照样给足
+                    sleep(1.5)
+                    continue
+                if state == "家园":
+                    if home_finished or home_requested:
+                        sleep(1.5)
+                        continue
+                    if press_home is None:
+                        raise LaunchPaused("检测到家园，请手动退出家园后再开始跑图")
+                    if not info.get("foreground"):
+                        agent.try_call("front")  # 和标题页一样，先把游戏放到前台，下一眼再按
+                        sleep(1.5)
+                        continue
+                    check()
+                    press_home()
+                    home_requested = True
+                    tell("检测到家园中枢，已按 H 请求退出家园，等待确认")
+                    sleep(1.5)
+                    continue
+                if state == "等待":
+                    if box is not None:
+                        raise LaunchPaused("等待状态与操作目标冲突")
+                    waiting = _waiting_window(info, foreground=False)
+                if over():
+                    if puzzled and getattr(box, "name", "").strip(" ·•∙.。・-—") in ENTRY_WORDS:
+                        raise _sent_out(puzzled[0])
+                    if box is not None or state not in ("等待", "未知", "就绪"):
+                        raise LaunchPaused(state if state not in ("等待", "未知", "点击", "就绪")
+                                           else "已到等待期限，请确认游戏画面")
+                    break
+                if state == "就绪":
+                    if not closed_layers or world_seen:
+                        logger.info("已识别大世界，游戏准备总耗时 %.1f 秒", time.monotonic() - started)
+                        return
+                    world_seen = True
+                    sleep(1.5)
+                    continue
+                world_seen = False
+                layer = getattr(box, "daily_layer", None)
+                if closed_layers and box is not None and not layer:
+                    raise LaunchPaused("奖励画面已变化，请确认已回到大世界")
+                if state in PASSING:
+                    # 过场画面一帧一个样：标题页淡入时文字没显示完整、加载提示里带「提示」「失败」字样、
+                    # 登录横幅一闪而过。这些状态要连续三轮都在才停下，期间不点击。付费画面不在此列。
+                    unclear += 1
+                    if unclear < _TITLE_UNCLEAR_LIMIT:
+                        sleep(1.5)
+                        continue
+                    login = state == _LOGIN and not closed_layers       # 已经在关奖励了还冒出登录字样，是认错了，照旧停
+                    if login and allow_entry is not True:               # 登好了也不会自己接着进，不用等
+                        raise LaunchPaused("游戏要手动登录。请到后台桌面里登录，再点「开始旅程」，进到大世界后再点开始")
+                    if login and not signing:                           # 换号、登录过期：我们不代填，等用户登好接着进
+                        if gone := kicked.glimpsed(puzzled):            # 刚被顶下来的，别答应「登好以后会自己接着进」
+                            raise _sent_out(gone)
+                        signing = True
+                        puzzled.clear()                                 # 他自己登好的，标题页就说得清了
+                        handled.discard("标题")                          # 点了「开始旅程」才弹出来的，登好回到标题页还要再点一次
+                        grant((_LOGIN, now), _LOGIN_WAIT_S)
+                        deadline = max(deadline, until[_LOGIN] + 180)
+                        tell(SIGN_IN)
+                    # 登到一半弹出来的滑块、小框，用户正在上面点。更新照旧停
+                    if (login or signing and state != "需要手动处理游戏更新") and now < until[_LOGIN]:
+                        sleep(3.)
+                        continue
+                else:
+                    unclear = 0
                 if state not in ("等待", "未知", "点击"):
-                    save_shot(frame)
+                    if state != "需要手动登录" and not signing:
+                        save_shot(frame)
                     raise LaunchPaused(state)
-                if state == "未知" and time.monotonic() >= next_shot:
+                if state == "未知" and time.monotonic() >= next_shot and not signing:       # 登录途中的画面不留：上面可能有手机尾号、昵称
                     save_shot(frame)
                     next_shot = time.monotonic() + 15
-                if notify is not None and time.monotonic() >= next_note:
-                    notify("还没认出大世界画面：请关掉菜单/地图/对话，回到能看到小地图的大世界（最多等 3 分钟）")
+                if time.monotonic() >= next_note and not (signing or since[0]):         # 正等着他动手，就别叫他再等等
+                    tell("还没看到大世界。正在加载就等一会儿；要是一直不动，请到后台桌面看一眼")
                     next_note = time.monotonic() + 30
+                # 不盲点第二次。画面停留在刚处理的层时只等下一帧。
+                if layer == "card" and "items" in closed_layers:
+                    raise LaunchPaused("奖励画面顺序异常，请手动确认")
+                if layer in closed_layers:
+                    sleep(1.5)
+                    continue
+                name = getattr(box, "name", "").strip(" ·•∙.。・-—")
+                kind = ("家园确认" if home_confirmation else
+                        ("公告" if name in ("×", "✕", "关闭") else "标题"))
+                once = box is not None and (name in ENTRY_WORDS or home_confirmation)
+                if once and kind in handled and not (puzzled and kind == "标题"):         # 点进去以后框弹出来、又被人关掉的，要往下走，照它停
+                    sleep(1.5)
+                    continue
                 if box is not None and not info.get("foreground"):
+                    if time.monotonic() >= deadline:
+                        break
                     # 启动器拉起游戏后，子会话前台常常还是启动器：游戏不在前台就不点，先把游戏窗口放到前台。Claude
                     agent.try_call("front")
-                    if notify is not None and time.monotonic() >= next_front_note:
-                        notify(f"游戏窗口不在前台，先切到前台再点「{getattr(box, 'name', '')}」")
+                    if time.monotonic() >= next_front_note:
+                        tell(f"游戏窗口不在前台，先切到前台再点「{getattr(box, 'name', '')}」")
                         next_front_note = time.monotonic() + 30
                 if box is not None and info.get("foreground"):
                     h, w = frame.shape[:2]
                     # decision 里写死的兜底坐标按 1920×1080 给出（base），按实际分辨率换算。Claude
                     bw, bh = getattr(box, "base", (w, h))
+                    if not (bw > 0 and bh > 0):
+                        raise LaunchPaused("启动画面尺寸无效")
+                    if (state == "点击"
+                            and getattr(box, "name", "").strip(" ·•∙.。・-—") in ENTRY_WORDS
+                            and allow_entry is not True):
+                        raise LaunchPaused("已关闭自动进入大世界，请手动点击「开始旅程」后重新开始")
                     x, y = (box.x + box.width / 2) / bw, (box.y + box.height / 2) / bh
                     check()
+                    if bound_agent is not None and once:
+                        # 家园的确认框还得用认它的办法再认一遍。照一般画面看它只是个不认识的弹窗，家园就永远出不去。
+                        def again(image, sure=home_confirmation):
+                            target = home_confirm(image) if sure else None
+                            now, there = ("点击", target) if target is not None else inspect(image)
+                            if now == OUT:
+                                kicked.glimpse(puzzled, there)
+                            return now, there
+                        if not _review_title(agent, info, frame, again, name, x, y, check):
+                            sleep(1.5)  # 等画面稳定再认，不空转（审查 2026-12-21）
+                            continue
+                    if puzzled and once and kind == "标题":
+                        raise _sent_out(puzzled[0])
                     fresh = agent.call("window_info")
-                    if (0 < x < 1 and 0 < y < 1 and fresh.get("foreground")
-                            and fresh.get("session") == session and fresh["hwnd"] == info["hwnd"]):
+                    if not _window_state(fresh, session) or _waiting_window(fresh) != _waiting_window(info):
+                        raise LaunchPaused("游戏窗口或尺寸已变化")
+                    check()
+                    if 0 < x < 1 and 0 < y < 1:
+                        if time.monotonic() >= deadline:
+                            break
                         click(x, y)
-                        if notify is not None and getattr(box, "name", "") == "开始旅程":
-                            notify("在标题画面点「开始旅程」")
+                        if once:
+                            handled.add(kind)
+                            logger.info("已确认%s操作，累计耗时 %.1f 秒", kind, time.monotonic() - started)
+                            if signing:         # 登好了，也点进去了。标题页在登录框后面露一眼的不算
+                                signing, deadline = False, time.monotonic() + 180
+                        title_hwnd = info['hwnd'] if name == "开始旅程" else None
+                        if layer:
+                            closed_layers.add(layer)
+                            daily_hwnd = info['hwnd']
+                            deadline = max(deadline, time.monotonic() + 30)     # 关掉它还要再看清两眼大世界
+                        if home_confirmation:
+                            home_requested = False
+                            home_finished = True
+                            tell("已确认退出家园，等待大世界画面")
+                        if name == "开始旅程":
+                            next_note = time.monotonic() + 60
+                            tell("在标题画面点「开始旅程」，正在进入大世界")
         sleep(1.5)
-    raise LaunchPaused("等待游戏进入大世界超时")
+    if said or late:
+        raise LaunchPaused(said or late)
+    if title_hwnd and not closed_layers:
+        return _wait_for_slow_world(agent, session, title_hwnd, deadline + 120,
+                                    check, inspect, sleep, notify, puzzled)
+    raise LaunchPaused("等待游戏进入大世界超时，请在小地图可见后再点开始")

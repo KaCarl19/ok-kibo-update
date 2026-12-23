@@ -1,0 +1,105 @@
+{
+  "source": "planned",
+  "name": "full-fls-10",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2067.6,
+      "y": 2011.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1798.6,
+      "y": 1945.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2551.5,
+      "y": 1600.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2179.2,
+      "y": 2427.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2190.9,
+      "y": 2562.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2680.6,
+      "y": 2900.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2713.2,
+      "y": 2922.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2791.8,
+      "y": 2372.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2844.3,
+      "y": 2293.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2933.4,
+      "y": 2393.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3211.3,
+      "y": 2503.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3289.9,
+      "y": 2660.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3364.0,
+      "y": 2595.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "护林员之家·简易节点",
+    "data_version": "35614636"
+  }
+}

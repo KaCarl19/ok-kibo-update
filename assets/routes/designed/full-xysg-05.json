@@ -1,0 +1,182 @@
+{
+  "source": "planned",
+  "name": "full-xysg-05",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2474.4,
+      "y": 2640.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2502.4,
+      "y": 2739.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2356.2,
+      "y": 2855.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1732.0,
+      "y": 2855.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1679.5,
+      "y": 2840.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1669.6,
+      "y": 3074.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1669.6,
+      "y": 3230.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1718.7,
+      "y": 3311.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1849.5,
+      "y": 3513.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1839.2,
+      "y": 3743.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1357.5,
+      "y": 4010.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1366.6,
+      "y": 4302.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1388.6,
+      "y": 4416.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1825.6,
+      "y": 4540.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1856.5,
+      "y": 4849.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1844.4,
+      "y": 4855.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2168.9,
+      "y": 4884.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2447.9,
+      "y": 4375.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2668.3,
+      "y": 4228.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2512.2,
+      "y": 4072.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2631.8,
+      "y": 3820.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2692.6,
+      "y": 3745.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2639.1,
+      "y": 3557.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2583.5,
+      "y": 3331.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "帝那图姆·简易节点",
+    "data_version": "35614636"
+  }
+}

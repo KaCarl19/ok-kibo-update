@@ -1,0 +1,77 @@
+{
+  "source": "planned",
+  "name": "full-fls-03",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 3683.1,
+      "y": 1533.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3368.6,
+      "y": 1245.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3461.2,
+      "y": 1329.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3354.0,
+      "y": 1436.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3250.7,
+      "y": 1417.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3147.8,
+      "y": 1635.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3132.6,
+      "y": 1638.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3080.2,
+      "y": 1769.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3132.6,
+      "y": 1690.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "融冬飞瀑·简易节点",
+    "data_version": "35614636"
+  }
+}

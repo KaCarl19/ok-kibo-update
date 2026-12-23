@@ -1,0 +1,35 @@
+{
+  "source": "planned",
+  "name": "full-fls-11",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 2110.3,
+      "y": 3892.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2187.8,
+      "y": 3586.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2529.7,
+      "y": 3368.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "缤纷巡游团·简易节点",
+    "data_version": "35614636"
+  }
+}

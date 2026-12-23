@@ -246,33 +246,6 @@ def special_template():
         return None
 
 
-def screen_box(frame, template, reading):
-    """APbetterMap 的读数只含横坐标，在已匹配的列上复核图标和相同米数。"""
-    from bsm.kibo_screen import read_digits
-    horizontal, meters = reading
-    h,w = frame.shape[:2]
-    scale = 540/h
-    small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    x = round(horizontal*w*scale)-10
-    if x < 0 or x+20 > small.shape[1]:
-        return None
-    scores = cv2.matchTemplate(small[:,x:x+20], cv2.resize(template[:,:,:3],(20,20)),
-                               cv2.TM_CCOEFF_NORMED)[:,0]
-    for _ in range(3):
-        y = int(scores.argmax())
-        if scores[y] < .5:
-            break
-        scores[max(0,y-12):y+13] = -1
-        cx,cy = horizontal*w,(y+10)/scale
-        unit = h/1080
-        l,r = round(cx-37*unit),round(cx+38*unit)
-        t,b = round(cy+16*unit),round(cy+54*unit)
-        strip = frame[t:b,l:r] if 0 <= l < r <= w and b <= h else None
-        if strip is not None and strip.size and read_digits(cv2.resize(strip,(75,38))) == meters:
-            return x/scale,y/scale,(x+20)/scale,(y+20)/scale
-    return None
-
-
 def annotated(s):
     from bsm.calibrate import crop_roi, prior_circle, roi_bounds
     from bsm.special_kibo import detect_location
@@ -327,8 +300,6 @@ def annotated(s):
                 reading, bounds = locate(frame, template, minimap_circle=circle)
                 label = f"特殊奇波 {reading[1]} 米" if reading else "特殊奇波"
                 box(((left+x-r)*sx,(top+y-r)*sy,(left+x+r)*sx,(top+y+r)*sy),label,"#ff9cea")
-                if reading and bounds is None:
-                    bounds = screen_box(frame, template, reading)
                 if bounds:
                     l,t,r,b = bounds
                     box((l*sx,t*sy,r*sx,b*sy),label,"#ff9cea")

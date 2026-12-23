@@ -4,12 +4,45 @@
 所有坐骑（能跑能飞、只能飞）都显示。按住下降键时速度降到个位数 = 已经停住（贴地或水面）；
 按住前进时速度是个位数 = 被挡住。
 
-只数叶子图标右边的数字有几位（个位数 = 基本停住），不做 OCR：快，也不会把 0 认成 3。
+speed_digits 只数叶子图标右边的数字有几位（个位数 = 基本停住）；read_speed 认出完整数字（Claude 2026-12-22）。
+读数单位是厘米/秒，是角色当前的合速度：平飞 1024 时小地图实测 10.1–10.2 米/秒；松开前进、只按升降键时
+就是竖直速度（蝴蝶这类吊挂坐骑 804、935，等于各自的飞行速度；龙这类固定 550），碰到地面 0.3 秒内归零。
 只读画面，不做任何键鼠操作。"""
 from __future__ import annotations
 
 import cv2
 import numpy as np
+
+TEXT_BGR = (159, 209, 73)   # 游戏里这个数字是不透明的纯色（无损画面 18 张、5185 个像素里 95% 正好是它）
+_GLYPH_W, _GLYPH_H = 10, 14
+_INK_MIN = .42              # 离纯色这么近才算笔画（1 = 纯色，边缘抗锯齿约 0.2–0.9）
+_FIRST_X = (4, 14)          # 数字左对齐：1080p 下第一位左缘应在取样框内第 7 列附近
+_MATCH_MIN, _MATCH_GAP = .68, .10  # 无损画面里认对的最低 0.78，第二名最高 0.59
+# 0–9 的字形（宽高比，10×14 每格亮度 0–9），由本机无损画面里的真实数字平均得来；6 由 9 转半圈，用标定画面核对过。
+_GLYPHS = {
+    "0": (0.74, "01699995101598558940387200388249400006936840000585673000038677200003867720000386683000048658400005954950000693387200388205986689400169999510"),
+    "1": (0.37, "00005599994499999999679944559944000155990000015599000001559900000155990000015599000001559900000155990000015599000001559900000145990000014588"),
+    "2": (0.64, "05899998305996447982582000269601000014980000001496000000388200000268600000269700000379600000379500000389510000289510000099999999998888888888"),
+    "3": (0.64, "68888888836888889993000013885000003884000004883000004886310000599998400012125894000000049800000003991310000399785111279648987789720368988520"),
+    "4": (0.71, "00002899500000599950000297595000069349500029704950016920495003960049501781004950495000495089999999988999999999000000495000000049500000004840"),
+    "5": (0.64, "89999999808976666660992000000099200000009920000000983477520099999998608941014983000000149800000002990000000298951000269699753589801799999610"),
+    "6": (0.70, "00007960000003992000001895000000597100000289311000069978752039998789727983113796994000049899200003888930000398697211279627986689810268998610"),
+    "7": (0.64, "99999999997777777999000000278300000039800000026840000004970000002684000000596000000268400000069510000017840000006851000001794000000585200000"),
+    "8": (0.73, "01578876201688668962288311378439710015942882001683049744695001499995100488557851397100169468400003877940000387597100159628985579830278998730"),
+    "9": (0.70, "01689986201898668972697211279689300003988830000299894000049969731138972798789993025787996000011398200000179500000059810000029930000006970000"),
+}
+
+
+def _templates():
+    names, rows, ratios = [], [], []
+    for name, (ratio, text) in _GLYPHS.items():
+        v = np.array([int(c) for c in text], np.float32)
+        v -= v.mean()
+        names.append(name); rows.append(v / np.linalg.norm(v)); ratios.append(ratio)
+    return names, np.stack(rows), np.array(ratios, np.float32)
+
+
+_NAMES, _TEMPLATES, _RATIOS = _templates()
 
 # 以画面高度为单位、相对画面水平中心的取样框（1920×1080 实测：图标约在 x=1095、数字 1120–1170、y≈795）
 BOX_X = (.085, .29)
@@ -58,6 +91,62 @@ def speed_digits(frame):
         digits.append((x, bw))
         right = x + bw
     return len(digits)
+
+
+def _digit(ink):
+    """单个数字的笔画（0–1）→ (字符, 相似度)。认不准返回 None。"""
+    h, w = ink.shape
+    v = cv2.resize(ink, (_GLYPH_W, _GLYPH_H), interpolation=cv2.INTER_AREA if h >= _GLYPH_H else cv2.INTER_LINEAR)
+    v = v.astype(np.float32).ravel()
+    v = v - v.mean()
+    norm = float(np.linalg.norm(v))
+    if norm < 1e-3:
+        return None
+    # 宽高比差得多的先扣分：把很窄的 1 拉宽后容易和别的字像
+    scores = _TEMPLATES @ (v / norm) - np.clip(np.abs(_RATIOS - w / h) - .12, 0, None) * 1.5
+    order = np.argsort(-scores)
+    best, second = float(scores[order[0]]), float(scores[order[1]])
+    if best < _MATCH_MIN or best - second < _MATCH_GAP:
+        return None
+    return _NAMES[order[0]], best
+
+
+def read_speed(frame):
+    """坐骑速度读数（厘米/秒）。没有读数、被挡住或有一位认不准都返回 None，不猜。"""
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 600 or frame.shape[2] < 3:
+        return None
+    h, w = frame.shape[:2]
+    k = h / 1080.
+    x0, x1 = round(w / 2 + 162 * k), round(w / 2 + 254 * k)
+    y0, y1 = round(780 * k), round(811 * k)
+    crop = frame[y0:y1, max(0, x0):x1, :3]
+    if crop.size == 0 or crop.shape[1] < 20:
+        return None
+    if abs(k - 1) > .02:  # 统一到 1080p 的大小再认，各种分辨率用同一套尺寸
+        crop = cv2.resize(crop, (92, 31), interpolation=cv2.INTER_AREA if k > 1 else cv2.INTER_CUBIC)
+    far = np.abs(crop.astype(np.int16) - np.array(TEXT_BGR, np.int16)).max(axis=2)
+    ink = np.clip(1 - far / 90., 0, 1).astype(np.float32)
+    n, _, stats, _ = cv2.connectedComponentsWithStats((ink >= _INK_MIN).astype(np.uint8), connectivity=8)
+    spots = sorted((int(x), int(y), int(bw), int(bh)) for x, y, bw, bh, area in stats[1:n] if bh >= 10 and area >= 10)
+    text, right = "", None
+    for x, y, bw, bh in spots:
+        if right is not None and x - right > 8:
+            break  # 数字之间挨得很近；隔得远的是背景
+        if bh > 18 or bw > 15 or abs(y + bh / 2 - 15) > 4:
+            return None  # 和背景连成一片、偏行：不猜
+        if right is None and not _FIRST_X[0] <= x <= _FIRST_X[1]:
+            return None  # 第一位不在固定位置：前面的数字被挡住了
+        found = _digit(ink[y:y + bh, x:x + bw])
+        if found is None:
+            return None
+        text += found[0]
+        right = x + bw
+    if not text or len(text) > 4:
+        return None
+    # 后面紧跟着还有像笔画的东西：有一位没认出来，整个数字不可信（宁可不读，不能把 933 读成 93）
+    if float((ink[6:24, right:right + 10] >= _INK_MIN * .6).sum()) > 6:
+        return None
+    return int(text)
 
 
 def stopped(frame):

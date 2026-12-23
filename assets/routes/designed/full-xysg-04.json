@@ -1,0 +1,91 @@
+{
+  "source": "planned",
+  "name": "full-xysg-04",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4077.0,
+      "y": 2125.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3972.8,
+      "y": 2305.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3947.8,
+      "y": 2387.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3949.9,
+      "y": 2665.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3180.3,
+      "y": 2771.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3145.9,
+      "y": 2760.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3225.4,
+      "y": 2923.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3030.4,
+      "y": 2946.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3011.5,
+      "y": 2949.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3046.7,
+      "y": 3041.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3098.8,
+      "y": 3130.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "迹影崖谷·星脉节点",
+    "data_version": "35614636"
+  }
+}

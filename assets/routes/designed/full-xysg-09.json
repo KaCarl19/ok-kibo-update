@@ -1,0 +1,49 @@
+{
+  "source": "planned",
+  "name": "full-xysg-09",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 3105.2,
+      "y": 6413.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3074.0,
+      "y": 6413.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3510.9,
+      "y": 6725.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3593.2,
+      "y": 7061.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3645.5,
+      "y": 7457.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "狼嚎平原·星脉节点",
+    "data_version": "35614636"
+  }
+}

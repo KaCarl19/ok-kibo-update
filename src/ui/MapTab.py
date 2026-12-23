@@ -8,36 +8,74 @@ from __future__ import annotations
 import logging
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Thread
 from functools import cache
 from src.kibo.susu import MAP_FILE, icon_file, load
 from src.kibo.sweep_store import region_index
-from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QToolTip
+from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QToolTip, QButtonGroup, QStackedWidget
+from PySide6.QtGui import QKeySequence, QShortcut
 from html import escape
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QMenu, QMessageBox, QSizePolicy, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QMessageBox, QSizePolicy, QWidget
 from ok.ui.qt.kit import Button, Card, ComboBox, Dialog, FlowLayout, Label, Switch, show_toast
 from ok import Icon
 from ok.ui.qt.widget.CustomTab import CustomTab
 
 from src.kibo.map_service import NOTICE_SECONDS, MapService
+from src.kibo.special_alerts import SpecialAlerts
 from src.kibo.live_web import LiveWeb
+from src.kibo.mesh_sketch import drafts, from_screen
+from src.kibo import mesh_gaps
 
 # 副屏/手机网页地图留到后续版本（主人 2026-12-10：1.0 不带）。代码保留，改成 True 即恢复入口。
 PHONE_MAP_ENABLED = False
-from src.kibo.kibo_marks import recent_mark
-from datetime import datetime
-from src.kibo.records import BEIJING, RecordBook
+from src.kibo.records import RecordBook
 from src.kibo.sweep_store import SweepStore
+from src.ui.floating import main_window
+from src.ui.line_layer import LineBar, LineLayer, LinePanel, open_door, sketch
 from src.ui.mascot import RouteStatePill
+from src.ui.egg_layer import EggGo, EggLayer, EggToggle
+from src.ui.go_layer import GoBar
+from src.ui.swept_layer import SweptBar, SweptLayer, SweptPanel, mark_lines, show_doubted, spot
 from bsm.explore import DEFAULT_SCAN_METERS
 
 # 与 planner 的 0.8 地面覆盖系数一致，给地形高度差留出余量。
 GROUND_RADIUS_METERS = DEFAULT_SCAN_METERS * .8
 
 ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT = 1 / 16, 2.0, 0.5
+NARROW = 740  # 窗口窄于这么多，右边那一页和地图只能露一个
 BACKGROUND = QColor("#0A0F22")
+
+
+def _preview_distances(point, route, fix, generation, now):
+    """仅在真实的 PC 同区定位帧上显示水平直线距离，绝不产生路线进度。"""
+    from src.kibo.patrol_mesh.apc_entry import current_fix
+    from src.kibo.patrol_mesh.apc_flight import coordinate
+    if point is None or not coordinate((point.x, point.y)) or not current_fix(fix, point.region, generation, now):
+        return ""
+
+    def distance(target):
+        east, south = target[0]-fix.xy[0], target[1]-fix.xy[1]
+        metres = math.hypot(east, south)*fix.scale
+        if metres <= 1.5:
+            return "约 2 米内"
+        bearing = math.degrees(math.atan2(east, -south)) % 360
+        direction = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")[int((bearing+22.5)//45) % 8]
+        return f"{direction} {metres:.0f} 米"
+
+    labels = []
+    if getattr(route, "key", None) in ("sample-preview", "field-preview"):
+        if (route.region != point.region or len(route.points) != 3 or route.points[0] != route.points[2]
+                or not all(coordinate(p) for p in route.points)):
+            return ""
+        labels.append("起点" + distance(route.points[0]))
+        labels.append("折返" + distance(route.points[1]))
+    name = "蛋点" if getattr(point, "category", None) == "eggNest" else "群落"
+    labels.append(name + distance((point.x, point.y)))
+    return "直线距离 · " + "　".join(labels)
 
 
 @cache
@@ -54,6 +92,41 @@ def pil_to_pixmap(image) -> QPixmap:
     return QPixmap.fromImage(qimage.copy())
 
 
+_gap_layers = {}   # 区域 -> (QPixmap, 原点, 每格像素) 或 None（这张图没有网格）
+_gap_results = {}  # 后台线程算好、还没转成 QPixmap 的结果
+_gap_jobs = set()
+
+
+def gap_layer(region):
+    """「无网格区域」图层（主人 2026-12-22）。第一次要在后台查一遍网格（新芽山谷约 40 秒，之后读缓存），
+    算好之前返回 None。QPixmap 只在界面线程里做。"""
+    if region in _gap_layers:
+        return _gap_layers[region]
+    if region in _gap_results:
+        result = _gap_results.pop(region)
+        _gap_layers[region] = (None if result is None
+                               else (pil_to_pixmap(mesh_gaps.overlay(result[0])), result[1], result[2]))
+        return _gap_layers[region]
+    if region and region not in _gap_jobs:
+        _gap_jobs.add(region)
+
+        def work():
+            try:
+                result = mesh_gaps.load(region)
+            except Exception:
+                logging.getLogger(__name__).exception("无网格区域计算失败")
+                result = None
+            _gap_results[region] = result
+            _gap_jobs.discard(region)
+
+        Thread(target=work, name="mesh-gaps", daemon=True).start()
+    return None
+
+
+def gap_pending(region):
+    return region in _gap_jobs
+
+
 @cache
 def terrain_pixmap(region):
     from src.kibo.terrain import overlay
@@ -62,14 +135,38 @@ def terrain_pixmap(region):
 
 
 class MapCanvas(QWidget):
+    return_to_flat = Signal()
+
     def __init__(self, service: MapService, auto_region=lambda: True):
         super().__init__()
+        self.relief = None
+        self.preview_route = None
+        self.previewing = False
+        self.preview_fix = None
+        self.preview_next = None
+        self.public = False
+        self.public_marks = False
+        self.public_status = ""
+        self._atlas = self._atlas_job = self._atlas_pool = None
+        self._atlas_region = None
+        self._atlas_timer = QTimer(self)
+        self._atlas_timer.timeout.connect(self._ready_atlas)
         self.service = service
         self.auto_region = auto_region
         self.region: str | None = None
         self.center = (4096.0, 4096.0)
         self.zoom = ZOOM_DEFAULT
+        self.drawing = False
+        self._stroke = []
+        self._stroke_region = None
         self.terrain_visible = False
+        self.gaps_visible = False
+        self.swept = None  # 扫过的地方，大地图页装上；单独用画布时没有
+        self.eggs = None   # 有蛋的蛋巢，也是大地图页装上
+        self.line = None   # 画的线和算出来的路线，同上
+        self.go = None     # 点了一处以后的「去这里」，同上
+        self._gap_wake = False
+        self.show_hints = True  # 没看清但像真的那几只，默认画出，点「可能还有」能藏起来
         self.follow = True
         self._drag = None
         self._cache_key = None
@@ -95,6 +192,94 @@ class MapCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
 
+    def set_relief(self, enabled):
+        if enabled:
+            from src.ui.ReliefView import ReliefView
+            self.edit_sketch(False)
+            self._hits.clear()
+            if self.relief is None:
+                self.relief = ReliefView(self)
+            self.relief.setGeometry(self.rect())
+            self.relief.show()
+            self.relief.raise_()
+        elif self.relief is not None:
+            self.relief.hide()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.relief is not None:
+            self.relief.setGeometry(self.rect())
+        if self.go is not None:
+            self.go.place()
+
+    def _cancel_atlas(self):
+        self._atlas_timer.stop()
+        if self._atlas_job is not None:
+            future, cancel = self._atlas_job
+            cancel.set()
+            future.cancel()
+        self._atlas = self._atlas_region = self._atlas_job = self._cache_key = None
+        self.public_status = ""
+
+    def set_public(self, enabled):
+        self.public = enabled
+        self.public_marks = False
+        if not enabled:
+            self._cancel_atlas()
+            if self._atlas_pool is not None:
+                self._atlas_pool.shutdown(wait=False, cancel_futures=True)
+                self._atlas_pool = None
+
+    def map_data(self):
+        if not self.public:
+            return self.service.maps.get(self.region)
+        if self.region != self._atlas_region:
+            self._cancel_atlas()
+            self._atlas_region = self.region
+            if self.region not in ("xysg", "fls"):
+                self.public_status = "离线浏览支持新芽山谷和弗利斯城邦"
+                return None
+            from src.ui.ReliefView import PublicAtlas
+            self.public_status = "正在加载公开地图…"
+            if self._atlas_pool is None:
+                self._atlas_pool = ThreadPoolExecutor(1, thread_name_prefix="kibo-public")
+            cancel = Event()
+            self._atlas_job = self._atlas_pool.submit(PublicAtlas.read, self.region, cancel.is_set), cancel
+            self._atlas_timer.start(40)
+        return self._atlas
+
+    def _ready_atlas(self):
+        if self._atlas_job is None or not self._atlas_job[0].done():
+            return
+        future, cancel = self._atlas_job
+        self._atlas_timer.stop()
+        self._atlas_job = None
+        if not self.public or cancel.is_set() or self._atlas_region != self.region:
+            self._cancel_atlas()
+            return
+        try:
+            atlas = future.result()
+            if atlas.region != self.region:
+                raise ValueError("底图区域不符")
+            self._atlas = atlas
+            self.public_status = ""
+        except Exception:
+            self.public_status = "公开地图不完整，请检查本机瓦片"
+        self.update()
+
+    def dispose(self):
+        self.set_public(False)
+        if self.relief is not None:
+            self.relief.dispose()
+
+    def update(self, *args):
+        if self.relief is not None and not self.relief.isHidden():
+            self.relief.sync()
+            self.relief.update()
+        else:
+            super().update(*args)
+
     # ---- 数据 ----
     def on_frame(self):
         fix = self.service.state()
@@ -109,13 +294,24 @@ class MapCanvas(QWidget):
         self.update()
 
     def ensure_region(self):
-        if self.auto_region() and self.region not in self.service.maps and self.service.maps:
+        if not self.public and self.auto_region() and self.region not in self.service.maps and self.service.maps:
             self.region = next(iter(self.service.maps))
             self._cache_key = None
 
     # ---- 绘制 ----
+    def _wake_for_gaps(self):
+        """无网格图层还在后台算：一秒后再画一次。同时只排一个，免得每次重画都再排一个、越叠越多（审查 2026-12-22）。"""
+        if self._gap_wake:
+            return
+        self._gap_wake = True
+
+        def wake():
+            self._gap_wake = False
+            self.update()
+        QTimer.singleShot(1000, wake)
+
     def _base(self):
-        data = self.service.maps.get(self.region)
+        data = self.map_data()
         if data is None:
             return None
         cx, cy = self.center
@@ -125,7 +321,8 @@ class MapCanvas(QWidget):
             from bsm.sweep import spawn_mask
             spawn = spawn_mask(self.region, region_index(self.data, self.region)) if self.show_spawn and self.data else None
             result = _render().viewport_image(data, self.center, self.zoom, self.width(), self.height(),
-                                              region=self.region, spawn=spawn, spawn_cache=self.spawn_cache, region_layers=(True, True, True))
+                                              region=self.region, spawn=spawn, spawn_cache=self.spawn_cache,
+                                              region_layers=(not self.public,)*3)
             self._cache = None if result is None else (pil_to_pixmap(result[0]), result[1], result[2])
             self._cache_key = key
         return self._cache
@@ -158,19 +355,18 @@ class MapCanvas(QWidget):
         if key not in self._markers:
             pix = QPixmap(size, size)
             pix.fill(Qt.transparent)
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.Antialiasing)
-            rect = point.icon_rect
-            if not self._layer(painter, point.plate_path, point.plate_rect, size):
-                painter.setBrush(QColor(30, 38, 51, 200))
-                painter.setPen(QColor("#c3cbd6"))
-                painter.drawEllipse(QRectF(.5, .5, size - 1, size - 1))
-                rect = (0, 0, .8, .8)
-            if not (self._layer(painter, point.icon_path, rect, size)
-                    or self._layer(painter, category.icon_path, rect, size)):
-                painter.setBrush(QColor("#eaa951"))
-                painter.drawEllipse(QPointF(size / 2, size / 2), 4, 4)
-            painter.end()
+            with QPainter(pix) as painter:
+                painter.setRenderHint(QPainter.Antialiasing)
+                rect = point.icon_rect
+                if not self._layer(painter, point.plate_path, point.plate_rect, size):
+                    painter.setBrush(QColor(30, 38, 51, 200))
+                    painter.setPen(QColor("#c3cbd6"))
+                    painter.drawEllipse(QRectF(.5, .5, size - 1, size - 1))
+                    rect = (0, 0, .8, .8)
+                if not (self._layer(painter, point.icon_path, rect, size)
+                        or self._layer(painter, category.icon_path, rect, size)):
+                    painter.setBrush(QColor("#eaa951"))
+                    painter.drawEllipse(QPointF(size / 2, size / 2), 4, 4)
             self._markers[key] = pix
         return self._markers[key]
 
@@ -201,15 +397,43 @@ class MapCanvas(QWidget):
     def _screen(self, x, y):
         return QPointF(*_render().screen_point(x, y, self.center, self.zoom, self.width(), self.height()))
 
+    def _draw_hints(self, painter, marks):
+        # 问号只表示大概在这一片，不参与星标的命中测试、删除、记录或自动操作。
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setFont(QFont("Microsoft YaHei UI", 11, QFont.Bold))
+            scale = _render().METERS_PER_PIXEL[self.region]
+            for mark in marks:
+                pos = self._screen(*spot(mark))
+                # 几个方向交出来的小半径不能当作已确认位置。
+                radius = max(14., max(25., mark.get("radius", 55)) * self.zoom / scale)
+                painter.setPen(QPen(QColor("#FFCA68"), 1.6, Qt.DashLine))
+                painter.setBrush(QColor(255, 177, 55, 23))
+                painter.drawEllipse(pos, radius, radius)
+                painter.setPen(QPen(QColor("#FFCA68"), 1.4))
+                painter.setBrush(QColor("#392C21"))
+                painter.drawEllipse(pos, 10., 10.)
+                painter.setPen(QColor("#FFE0A1"))
+                painter.drawText(QRectF(pos.x()-10, pos.y()-11, 20, 21), Qt.AlignCenter, "?")
+        finally:
+            painter.restore()
+
     def paintEvent(self, _):
-        painter = QPainter(self)
+        if self.relief is not None and self.relief.isVisible():
+            return
+        # 回调或异常栈可能一直持有画笔，设备只在本次 paintEvent 内有效。
+        with QPainter(self) as painter:
+            self._paint_map(painter)
+
+    def _paint_map(self, painter):
         painter.fillRect(self.rect(), BACKGROUND)
         self._hits.clear()
         self.ensure_region()
         base = self._base()
         if base is None:
             painter.setPen(QColor("#C9D3E0"))
-            painter.drawText(self.rect(), Qt.AlignCenter, self.service.loading or self.service.status or "")
+            painter.drawText(self.rect(), Qt.AlignCenter, self.public_status or self.service.loading or self.service.status or "")
             return
         pixmap, dx, dy = base
         painter.drawPixmap(dx, dy, pixmap)
@@ -220,6 +444,16 @@ class MapCanvas(QWidget):
             if layer is not None:
                 rect = QRectF(self._screen(0, 0), self._screen(layer.width()*STEP, layer.height()*STEP))
                 painter.drawPixmap(rect, layer, QRectF(layer.rect()))
+        if self.gaps_visible:
+            gaps = gap_layer(self.region)
+            if gaps is not None:
+                layer, (ox, oy), step = gaps
+                rect = QRectF(self._screen(ox, oy), self._screen(ox + layer.width()*step, oy + layer.height()*step))
+                painter.drawPixmap(rect, layer, QRectF(layer.rect()))
+            elif gap_pending(self.region):
+                self._wake_for_gaps()  # 换图后还在算：算好自动画上（审查 2026-12-22）
+        if self.swept is not None:
+            self.swept.paint(painter)
         areas = self.service.no_go(self.region)
         for area in areas:
             painter.save()
@@ -233,6 +467,16 @@ class MapCanvas(QWidget):
             painter.drawPolygon(QPolygonF([self._screen(*q) for q in area["polygon"]]))
             painter.restore()
         self._draw_points(painter)
+        if self.eggs is not None and self.swept.on:        # 关掉「看过的地方」就是想看干净的地图
+            self.eggs.paint(painter)
+        if self.line is not None:
+            self.line.paint(painter)
+        else:
+            sketch(painter, self, drafts.snapshot(self.region).points + (tuple(self._stroke) if self.region == self._stroke_region else ()))
+        if self.public:
+            if self.public_marks:
+                self._draw_today(painter)
+            return
         route = self.service.route_snapshot(self.region)
         points = [self._screen(x,y) for x,y in route["route"]]
         target = route["target_index"]
@@ -263,29 +507,84 @@ class MapCanvas(QWidget):
             marker = self._player(fix.heading)
             pos = self._screen(fix.x, fix.y)
             painter.drawPixmap(QPointF(pos.x() - marker.width() / 2, pos.y() - marker.height() / 2), marker)
-        painter.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
-        for mark in self.service.kibo_marks.marks(self.region):
-            pos = self._screen(mark["x"], mark["y"])
-            painter.setPen(QColor(195, 130, 255, 155 if mark["edge"] else 255))
-            radius = mark.get("radius", 55 if mark["edge"] else 8) / _render().METERS_PER_PIXEL[self.region] * self.zoom
-            painter.setBrush(QColor(175, 100, 240, 32))
-            painter.drawEllipse(pos, radius, radius)
-            painter.drawText(QRectF(pos.x()-14, pos.y()-14, 28, 28), Qt.AlignCenter,
-                             "☆" if mark["edge"] else "★")
-        if time.time() - self.service.special_kibo_at < NOTICE_SECONDS:
-            painter.setFont(QFont("Microsoft YaHei UI", 14, QFont.Bold))
-            box = QRectF(self.width() / 2 - 140, 16, 280, 40)
-            painter.fillRect(box, QColor(120, 60, 200, 220))
-            painter.setPen(QColor("white"))
-            painter.drawText(box, Qt.AlignCenter, "✨ 附近有特殊奇波")
-
+        self._draw_today(painter)
+        if self.go is not None:
+            self.go.paint(painter)
         if areas:
             painter.setFont(QFont("Microsoft YaHei UI", 10))
             painter.setPen(QColor("#ff9297"))
             painter.drawText(12, self.height()-12, "禁飞区（城区，强制下坐骑）")
 
+    def _draw_today(self, painter):
+        painter.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
+        if self.show_hints:
+            self._draw_hints(painter, self.service.kibo_marks.likely(self.region))
+        for mark in self.service.kibo_marks.marks(self.region):
+            pos = self._screen(*spot(mark))
+            painter.setPen(QColor(195, 130, 255, 155 if mark["edge"] else 255))
+            radius = mark.get("radius", 55 if mark["edge"] else 8) / _render().METERS_PER_PIXEL[self.region] * self.zoom
+            painter.setBrush(QColor(175, 100, 240, 32))
+            painter.drawEllipse(pos, radius, radius)
+            painter.setBrush(QColor("#653385"))  # 垫个深色圆底，压在扫过的斜线上也看得清，和立体地图一样
+            painter.setPen(QPen(QColor("#F2D9FF"), 1.4))
+            painter.drawEllipse(pos, 13., 13.)
+            painter.drawText(QRectF(pos.x()-14, pos.y()-14, 28, 28), Qt.AlignCenter,
+                             "☆" if mark["edge"] else "★")
+        if self.public_marks:
+            painter.setFont(QFont("Microsoft YaHei UI", 10))
+            painter.setPen(QColor("#ead8ff"))
+            painter.drawText(12, 24, "仅查看本机今日标记 · 公开底图")
+        if (self.service.special_kibo_at and
+                0 <= self.service.clock() - self.service.special_kibo_at < NOTICE_SECONDS
+                and not isinstance(getattr(self.service, "special_alerts", None), SpecialAlerts)):
+            painter.setFont(QFont("Microsoft YaHei UI", 11, QFont.Bold))
+            width = min(360, self.width())
+            box = QRectF((self.width() - width) / 2, 16, width, 58)
+            painter.fillRect(box, QColor(120, 60, 200, 220))
+            painter.setPen(QColor("white"))
+            painter.drawText(box, Qt.AlignCenter, "✨ 特殊奇波提示\n" + self.service.mark_notice(self.region))
+
     # ---- 交互 ----
+    def edit_sketch(self, enabled):
+        self.drawing = enabled
+        self._drag = None
+        self._stroke.clear()
+        self._stroke_region = None
+        if enabled:
+            self.follow = False
+        self.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
+        self.update()
+
+    def _boxing(self):
+        """用的是「框一片」：按住拖出一块，_stroke 里只有起点和现在这一点。"""
+        return self.line is not None and self.line.tool == "box"
+
+    def _sketch_point(self, event, final=False):
+        pos = event.position()
+        if self._boxing() and self._stroke_region == self.region:  # 拖过头出了窗口也算，按框到的边上收
+            self._stroke[1:] = [from_screen(pos.x(), pos.y(), self.center, self.zoom, self.width(), self.height())]
+            self.update()
+            return
+        if self._stroke_region != self.region:
+            self._stroke.clear()
+            self._stroke_region = None
+            self.update()
+            return
+        point = from_screen(pos.x(), pos.y(), self.center, self.zoom, self.width(), self.height())
+        if not self.rect().contains(pos.toPoint()) or not all(0 <= v < 8192 for v in point):
+            return  # 画过头出了窗口、出了地图的那一截不算，已经画好的留着
+        if not self._stroke or final or (self._screen(*self._stroke[-1]) - pos).manhattanLength() >= 9:
+            if len(self._stroke) >= 4096:
+                self._stroke.clear()
+                self._stroke_region = None
+                show_toast(self, "这笔太长，请分段绘制")
+            else:
+                self._stroke.append(point)
+            self.update()
+
     def wheelEvent(self, event):
+        if self._stroke:
+            return
         dy = event.angleDelta().y()
         if not dy:
             event.ignore()
@@ -295,21 +594,40 @@ class MapCanvas(QWidget):
         self.update()
 
     def mousePressEvent(self, event):
-        if event.button() in (Qt.LeftButton, Qt.RightButton) and self.region:
+        if self.drawing:
+            self._stroke.clear()
+            self._stroke_region = None
+            if event.button() == Qt.RightButton:
+                drafts.undo(self.region) if self.line is None else self.line.undo()
+                self.update()
+            elif (event.button() == Qt.LeftButton and self.region in ("fls","xysg")
+                  and self.map_data() is not None and not self.previewing):
+                self.follow = False
+                self._stroke_region = self.region
+                if self.line is not None:
+                    self.line.hold()
+                self._sketch_point(event)
+                if not self._stroke:
+                    show_toast(self, "请在地图里面画")
+            return
+        if not self.public and event.button() in (Qt.LeftButton, Qt.RightButton) and self.region:
             candidates = []
             for mark in self.service.kibo_marks.marks(self.region):
-                delta = self._screen(mark["x"], mark["y"]) - event.position()
+                delta = self._screen(*spot(mark)) - event.position()
                 distance = math.hypot(delta.x(), delta.y())
                 if distance <= 14:
                     candidates.append((distance, mark))
             if candidates:
                 _, mark = min(candidates, key=lambda item: item[0])
                 menu = QMenu(self)
-                seen = datetime.fromtimestamp(mark["first"], BEIJING).strftime("%m-%d %H:%M")
-                menu.addAction(f"发现于 {seen}（北京时间）").setEnabled(False)
-                menu.addAction(f"{mark.get('source', '小地图')} · 约 {mark.get('radius', 55 if mark['edge'] else 8):.0f} 米").setEnabled(False)
+                for line in mark_lines(mark):
+                    menu.addAction(line).setEnabled(False)
+                go = menu.addAction("让软件飞过去") if self.go is not None and self.go.allowed() else None
                 action = menu.addAction("删除这个特殊奇波标点")
-                if (menu.exec(event.globalPosition().toPoint()) == action and
+                chosen = menu.exec(event.globalPosition().toPoint())
+                if go is not None and chosen == go:
+                    self.go.pick_mark(mark)
+                elif (chosen == action and
                         QMessageBox.question(self, "删除标点", "删除这个标点？今天这个位置附近不会再记录") == QMessageBox.Yes):
                     self.service.kibo_marks.delete(mark["id"])
                     self.update()
@@ -318,6 +636,10 @@ class MapCanvas(QWidget):
             self._drag = (event.position(), self.center)
 
     def mouseMoveEvent(self, event):
+        if self.drawing:
+            if self._stroke and event.buttons() & Qt.LeftButton:
+                self._sketch_point(event)
+            return
         if self._drag is not None:
             start, center = self._drag
             delta = event.position() - start
@@ -326,18 +648,40 @@ class MapCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
-        if self._drag and (event.position() - self._drag[0]).manhattanLength() < 5:
-            for pos, radius, p in reversed(self._hits):
-                if (pos - event.position()).manhattanLength() <= radius * 1.3:
-                    detail = f"{p.name} · {self.categories[p.category].name} · ({p.x:.0f}, {p.y:.0f})"
-                    QToolTip.showText(event.globalPosition().toPoint(), escape(detail + (" · " + p.prereq if p.prereq else "")), self)
-                    break
-        self._drag = None
+        if self.drawing:
+            if self._stroke and event.button() == Qt.LeftButton:
+                self._sketch_point(event, True)
+                if self._boxing():
+                    self.line.frame(self._stroke)
+                elif self._stroke and not drafts.commit(self.region, self._stroke):
+                    show_toast(self, "请在地图内绘制，避开重复点，每区最多 4096 点")
+            self._stroke.clear()
+            self._stroke_region = None
+            if self.line is not None:
+                self.line.sketched()
+            self.update()
+            return
+        tapped = self._drag is not None and (event.position() - self._drag[0]).manhattanLength() < 5
+        self._drag = None  # 先放开：下面出了错，地图也不会粘在鼠标上
+        if tapped:
+            p = next((p for pos, radius, p in reversed(self._hits) if (pos - event.position()).manhattanLength() <= radius * 1.3), None)
+            if p is not None:
+                detail = f"{p.name} · {self.categories[p.category].name} · ({p.x:.0f}, {p.y:.0f})"
+                QToolTip.showText(event.globalPosition().toPoint(), escape(detail + (" · " + p.prereq if p.prereq else "")), self)
+            if self.go is not None and self.map_data() is not None:
+                if not self.auto_region():
+                    self.follow = False  # 图是他自己选的：别等定位认出人在另一张图，又把图跳回去、把点好的一处弄没
+                self.go.pick(self.region, *from_screen(event.position().x(), event.position().y(), self.center, self.zoom, self.width(), self.height()), p)
 
     def mouseDoubleClickEvent(self, _):
-        self.recenter()
+        if not self.drawing:
+            if self.go is not None:
+                self.go.drop()  # 双击是要回到自己那里，头一下点到的不算
+            self.recenter()
 
     def recenter(self):
+        if self.public:
+            return
         self.follow = True
         self._drag = None
         self.on_frame()
@@ -375,8 +719,86 @@ def _toolbar_group(*widgets):
     return group
 
 
+GAPS_LEGEND = "粉色 查不到地面有多高的地方（陡坡、悬崖、小洞），贴着地面飞到这里，高度只能照两边估"
 ROUTE_LEGEND = "图例　橙色虚线 翻山航段　↑ 提前爬升　×1–3 受阻等级　! 被困　↗ 传送脱困"
 TERRAIN_LEGEND = "地形仅供参考 · 暖色越深地势越高 · 棕线 层界 · 紫色 岩石或建筑"
+
+
+class SpecialNotice(QWidget):
+    """两页共用定位服务的一次提醒。只读详情和玩家主动发起的平面图定位。"""
+    def __init__(self):
+        super().__init__()
+        self.hide()
+        self.banner = self._pressed = self._owner = None
+        self.title = _ElidedLine("疑似特殊奇波", "body")
+        self.inspect = Button("查看", size="small", variant="tonal")
+        self.done = Button("已查看", size="small", variant="subtle")
+        self.detail = Label("", "secondary", word_wrap=True)
+        self.detail.setTextFormat(Qt.PlainText)
+        self.detail.hide()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        row = QHBoxLayout()
+        row.addWidget(self.title, 1)
+        row.addWidget(self.inspect)
+        row.addWidget(self.done)
+        box.addLayout(row)
+        box.addWidget(self.detail)
+        for button in (self.inspect, self.done):
+            button.pressed.connect(self._capture)
+            button.clicked.connect(self._act)
+
+    def _capture(self):
+        self._pressed = self.banner
+
+    def present(self, owner, banner):
+        if banner == self.banner and (banner is None or self._owner is owner):
+            return
+        if not banner or not self.banner or self.banner.review is not banner.review:
+            self.detail.hide()
+            self._pressed = None
+            self._index = 0
+        self._owner = owner if banner else None
+        self.banner = banner
+        if banner:
+            text = banner.text.removeprefix("特殊提示待查看 · ").replace("本拍确认标点", "本次标点")
+            self.title.set_message("疑似特殊奇波" + (" · 提醒已过时" if "已过时" in text else ""))
+            if banner.places and self is not owner.special_notice:
+                text += " · 可在同区平面图查看"
+            self.detail.setText(text)
+            self.inspect.setToolTip(text)
+        self.setVisible(banner is not None)
+
+    def _act(self):
+        old, self._pressed = self._pressed, None
+        page = self._owner
+        if old is None or page is None or not self.isVisible():
+            return
+        if self is page.special_notice and (page.canvas._stroke or page.canvas._drag is not None):
+            return
+        page._sync_special()
+        alerts = page.service.special_alerts
+        if not alerts or self.banner is None or old.review is not self.banner.review:
+            return
+        if self.sender() is self.done:
+            alerts.acknowledge(old)
+            page._sync_special()
+            return
+        self.detail.show()
+        canvas = page.canvas
+        if (self is not page.special_notice or not old.places or not canvas.isVisible()
+                or page._preview is not None or page.relief_button.isChecked()
+                or canvas.drawing or canvas._drag is not None or page.layers_button.isChecked()):
+            return
+        index = self._index % len(old.places)
+        target = alerts.locate(old, index)
+        if (target and target[0] == canvas.region and target[0] in page.service.maps
+                and page.region_box.currentData() in (None, target[0])):
+            canvas.follow = False
+            canvas.center = target[1]
+            canvas.update()
+            self._index = index + 1
 
 
 class MapTab(CustomTab):
@@ -390,55 +812,115 @@ class MapTab(CustomTab):
 
         bar = Card(look="inset")
         toolbar = QVBoxLayout(bar)
-        toolbar.setContentsMargins(12, 12, 12, 12)
-        toolbar.setSpacing(8)
-        view_row = QHBoxLayout()
-        view_row.setSpacing(12)
-        view_groups = FlowLayout(spacing=12)
-        view_row.addLayout(view_groups, 1)
-        self.task_pill = RouteStatePill(self)
-        view_row.addWidget(self.task_pill, 0, Qt.AlignVCenter)
-        toolbar.addLayout(view_row)
+        toolbar.setContentsMargins(12, 10, 12, 8)
+        toolbar.setSpacing(6)
+        view_groups = FlowLayout(spacing=8)
+        toolbar.addLayout(view_groups)
         self.region_box = ComboBox()
         self.region_box.setMinimumWidth(104)
-        self.follow_button = Button("回到我的位置")
-        view_groups.addWidget(_toolbar_group(Label("区域"), self.region_box, self.follow_button))
-        self.terrain_switch = Switch(False)
-        self.terrain_switch.setAccessibleName("地形图层")
-        self.terrain_switch.toggled.connect(self._toggle_terrain)
-        self.layers_button = Button("素素图层")
+        self.region_box.setAccessibleName("地图区域")
+        self.follow_button = Button("回到我的位置", icon="scan", variant="primary")
+        self.follow_button.setToolTip("结束画线并恢复跟随角色")
+        view_groups.addWidget(_toolbar_group(self.region_box, self.follow_button))
+        self.swept_switch = Switch(True)
+        self.swept_switch.setAccessibleName("看过的地方")
+        self.swept_switch.setToolTip("涂出今天自动跑图看过的范围，还没看的刷新点画红圈")
+        self.swept_switch.toggled.connect(self._toggle_swept)
+        self.clear_swept = Button("清空今天看过的", variant="danger", size="small")
+        self.clear_swept.setToolTip("地图上涂的、算进「看过几个」的，两张图都清掉，从现在起重新算。特殊奇波的标记不动")
+        self.clear_swept.clicked.connect(self._clear_coverage)
+        self.swept_group = _toolbar_group(Label("看过的地方"), self.swept_switch, self.clear_swept)
+        view_groups.addWidget(self.swept_group)
+        self.layers_button = Button("搜索与图层", icon="search")
+        self.layers_button.setToolTip("搜一个地方，或者选地图上显示什么（Ctrl+F）")
         self.layers_button.setCheckable(True)
-        view_groups.addWidget(_toolbar_group(Label("地形图层"), self.terrain_switch, self.layers_button))
+        view_groups.addWidget(self.layers_button)
+        self.relief_button = Button("立体地图", icon="layers")
+        self.relief_button.setCheckable(True)
+        self.relief_button.setToolTip("换成立体的看，再点一下换回来。画的线还在")
+        view_groups.addWidget(self.relief_button)
+        self._preview = None
+        self._track = None
+        self._daily = None
+        self._drawing_on_atlas = False
+        self.canvas = MapCanvas(self.service, lambda: self._preview is None and self.region_box.currentData() is None)
+        self.swept = self.canvas.swept = SweptLayer(self.canvas, self)
+        self.swept.wiped.connect(self._coverage_cleared)
+        self.canvas.eggs = EggLayer(self.canvas)
+        self.line = self.canvas.line = LineLayer(self.canvas, self, drafts)
+        self.go_bar = self.canvas.go = GoBar(self.canvas, lambda which: open_door(self, which))
+        self._view_region = None
+        self.relief_button.toggled.connect(self._toggle_relief)
+        self.canvas.return_to_flat.connect(lambda: self.relief_button.setChecked(False))
+        self.options_button = Button("地图选项", icon="gear", variant="subtle")
+        self.options_button.setCheckable(True)
+        self.options_button.setToolTip("地形、查不到高度的地方、要不要记看过的地方、找回删掉的标记")
+        self.options = QWidget()
+        records = FlowLayout(self.options, spacing=10)
+        self.options.hide()
+        self.options_button.toggled.connect(self.options.setVisible)
+        self.terrain_switch = Switch(False)
+        self.terrain_switch.setAccessibleName("显示地形")
+        self.terrain_switch.toggled.connect(self._toggle_terrain)
+        records.addWidget(_toolbar_group(Label("显示地形"), self.terrain_switch))
+        self.gaps_switch = Switch(False)
+        self.gaps_switch.setAccessibleName("查不到高度的地方")
+        self.gaps_switch.setToolTip(GAPS_LEGEND)
+        self.gaps_switch.toggled.connect(self._toggle_gaps)
+        records.addWidget(_toolbar_group(Label("查不到高度的地方"), self.gaps_switch))
+        self._gap_timer = QTimer(self)
+        self._gap_timer.setInterval(1000)
+        self._gap_timer.timeout.connect(self._poll_gaps)
         self.web_button = Switch()
         self.web_button.setAccessibleName("副屏/手机地图")
         self.qr_button = Button("二维码")
         self.qr_button.setEnabled(False)
         share = _toolbar_group(Label("副屏/手机地图"), self.web_button, self.qr_button)
-        view_groups.addWidget(share)
+        records.addWidget(share)
         share.setVisible(PHONE_MAP_ENABLED)
 
-        self.status_label = _ElidedLine("未启动", "secondary")
-        toolbar.addWidget(self.status_label)
-        divider = QFrame()
-        divider.setObjectName("navSeparator")
-        divider.setFixedHeight(1)
-        toolbar.addWidget(divider)
-        records = FlowLayout(spacing=12)
-        toolbar.addLayout(records)
-        self.canvas = MapCanvas(self.service, lambda: self.region_box.currentData() is None)
+        self.status_label = _ElidedLine("还没开始定位", "secondary")
+        self._region_notice = ("", 0.)
+        self.draw_route = Button("画路线", icon="pen")
+        self.draw_route.setCheckable(True)
+        self.undo_route = Button("撤销一笔", size="small")
+        self.clear_route = Button("清空草稿", size="small")
+        self.undo_route.hide()
+        self.clear_route.hide()
+        self.draw_route.toggled.connect(self.canvas.edit_sketch)
+        self.draw_route.toggled.connect(self._sketch_help)
+        self.draw_route.toggled.connect(lambda enabled: self.draw_route.setText("结束画线" if enabled else "画路线"))
+        self.draw_route.clicked.connect(lambda: self.line.use("line") if self.draw_route.isChecked() else None)  # 上次用的是框一片，这个按钮也还是画线
+        self.undo_route.clicked.connect(lambda: self._undo_line(False))
+        self.clear_route.clicked.connect(lambda: self._undo_line(True))
+        self.follow_button.clicked.connect(lambda: self.draw_route.setChecked(False))
+        view_groups.addWidget(_toolbar_group(self.draw_route, self.undo_route, self.clear_route))
+        view_groups.addWidget(self.options_button)
+        toolbar.addWidget(self.options)
         self.store = SweepStore.shared()
         sweep = Switch(self.store.tracker.enabled)
-        sweep.setAccessibleName("记录跑图覆盖")
+        sweep.setAccessibleName("跑图时记下看过的地方")
         sweep.toggled.connect(self._toggle_coverage)
-        self.summary = Button("今日特殊奇波 0 只")
+        self.summary = Button("今日特殊奇波 0 只", variant="tonal", size="small")
+        self.summary.setToolTip("点按可依次查看今天已确认的位置")
         self.summary.clicked.connect(self._next_mark)
-        records.addWidget(self.summary)
-        records.addWidget(_toolbar_group(Label("记录跑图覆盖"), sweep))
-        restore = Button("恢复今日已删标点")
+        self.doubt_button = Button(variant="subtle", size="small")
+        self.doubt_button.setToolTip("只在小地图边上闪过，后来飞近又没看到的。点开看为什么，也能找回来")
+        self.doubt_button.clicked.connect(self._show_doubted)
+        self.doubt_button.hide()
+        status = QHBoxLayout()
+        self.task_pill = RouteStatePill(self)
+        status.addWidget(self.task_pill)
+        status.addWidget(self.status_label, 1)
+        status.addWidget(self.doubt_button)
+        status.addWidget(self.summary)
+        toolbar.addLayout(status)
+        self.special_notice = SpecialNotice()
+        toolbar.addWidget(self.special_notice)
+        records.addWidget(_toolbar_group(Label("跑图时记下看过的地方"), sweep))
+        restore = Button("找回今天删掉的标记", size="small")
         restore.clicked.connect(self.service.kibo_marks.restore_deleted)
-        clear = Button("清空今日跑图覆盖", variant="danger")
-        clear.clicked.connect(self._clear_coverage)
-        records.addWidget(_toolbar_group(restore, clear))
+        records.addWidget(_toolbar_group(restore))
         self.add_widget(bar)
         self.store.tracker.foot_radius = self.store.tracker.mount_radius = GROUND_RADIUS_METERS
         self.save_timer = QTimer(self)
@@ -448,48 +930,162 @@ class MapTab(CustomTab):
         body = QWidget()
         layout = QHBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
-        map_column = QVBoxLayout()
-        map_column.setSpacing(8)
+        self.map_area = QWidget()
+        map_column = QVBoxLayout(self.map_area)
+        map_column.setContentsMargins(0, 0, 0, 0)
+        map_column.setSpacing(5)
+        self.preview_bar = QWidget()
+        preview_row = QHBoxLayout(self.preview_bar)
+        preview_row.setContentsMargins(0, 0, 0, 0)
+        self.preview_name = _ElidedLine("", "secondary")
+        preview_row.addWidget(self.preview_name, 1)
+        self.preview_live = Button("开启定位", size="small", variant="tonal")
+        self.preview_live.setToolTip("看后台桌面里的游戏画面认出你在哪，不会操控角色")
+        self.preview_live.clicked.connect(self._start_preview_location)
+        self.preview_live.hide()
+        preview_row.addWidget(self.preview_live)
+        back = Button("返回", size="small", variant="tonal")
+        back.clicked.connect(self.back_to_patrol)
+        preview_row.addWidget(back)
+        dismiss = Button("结束预览", size="small")
+        dismiss.clicked.connect(self._end_and_show_map)
+        preview_row.addWidget(dismiss)
+        self.preview_bar.hide()
+        map_column.addWidget(self.preview_bar)
+        self.track_note = _ElidedLine("", "secondary")
+        self.track_note.hide()
+        map_column.addWidget(self.track_note)
         map_column.addWidget(self.canvas, 1)
-        self.legend = _ElidedLine(ROUTE_LEGEND, "caption")
+        self.swept_bar = SweptBar(self.swept)
+        self.swept_bar.opened.connect(self._open_swept)
+        self.egg_toggle = EggToggle(self.canvas.eggs)
+        self.egg_go = EggGo(self.canvas.eggs, lambda which: open_door(self, which))
+        for button in (self.egg_toggle, self.egg_go):
+            self.swept_bar.layout().addWidget(button)
+            button.refresh()
+            self.swept.changed.connect(button.refresh)
+        map_column.addWidget(self.swept_bar)
+        self.line_bar = LineBar(self.line)
+        self.line_bar.opened.connect(lambda: self._open_page(3))
+        map_column.addWidget(self.line_bar)
+        self.legend = _ElidedLine("", "caption")
         map_column.addWidget(self.legend)
-        layout.addLayout(map_column, 1)
+        self.hint_toggle = Button("")
+        self.hint_toggle.setCheckable(True)
+        self.hint_toggle.setChecked(True)
+        self.hint_toggle.setToolTip("路过时在小地图边上看到过好多眼，离得远没看清，地图上画的是问号。\n"
+                                    "跑图最后软件会自己飞过去看：有就标成星星，没有就不再显示。点这里能把问号藏起来。")
+        self.hint_toggle.toggled.connect(self._toggle_hints)
+        self.hint_next = Button("看看在哪")
+        self.hint_next.clicked.connect(self._next_hint)
+        self.hint_row = _toolbar_group(self.hint_toggle, self.hint_next)
+        self.hint_row.hide()
+        self._hint_id = None
+        map_column.addWidget(self.hint_row)
+        layout.addWidget(self.map_area, 1)
         self.layers = Card(look="inset")
-        self.layers.setFixedWidth(246)
         panel = QVBoxLayout(self.layers)
-        panel.addWidget(Label("素素地图 · lsxy.susudesu.com"))
+        panel.setContentsMargins(12, 12, 12, 10)
+        panel.setSpacing(8)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(4)
+        self.panel_tabs = QButtonGroup(self)
+        self.panel_pages = QStackedWidget()
+        for index, name in enumerate(("找点位", "图层", "看过多少", "画线")):
+            button = Button(name, size="small")
+            button.setCheckable(True)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self.panel_tabs.addButton(button, index)
+            tabs.addWidget(button, 1)
+        self.panel_tabs.button(0).setChecked(True)
+        self.panel_tabs.idClicked.connect(self.panel_pages.setCurrentIndex)
+        close_panel = Button(icon="x", size="small", variant="subtle")
+        close_panel.setAccessibleName("关闭搜索与图层")
+        close_panel.setToolTip("返回地图（Esc）")
+        close_panel.clicked.connect(lambda: self.layers_button.setChecked(False))
+        tabs.addWidget(close_panel)
+        panel.addLayout(tabs)
+        panel.addWidget(self.panel_pages, 1)
+        point_page, layer_page = QWidget(), QWidget()
+        self.panel_pages.addWidget(point_page)
+        self.panel_pages.addWidget(layer_page)
+        self.swept_panel = SweptPanel(self.swept)
+        self.swept_panel.picked.connect(self._show_patch)
+        self.panel_pages.addWidget(self.swept_panel)
+        self.line_panel = LinePanel(self.line)
+        self.line_panel.drawing.connect(self._draw_with)
+        self.line_panel.undone.connect(self._undo_line)
+        self.line_panel.picked.connect(self._see_spot)
+        self.line_panel.chosen.connect(self._see_line)
+        self.panel_pages.addWidget(self.line_panel)
+        self.panel_pages.currentChanged.connect(self._sync_view)
+        points, layer_list = QVBoxLayout(point_page), QVBoxLayout(layer_page)
+        for column in (points, layer_list):
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(8)
         self.filters = QListWidget()
+        self.filters.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         for key, cat in self.canvas.categories.items():
             item = QListWidgetItem(cat.name, self.filters)
+            item.setSizeHint(QSize(0, max(30, self.filters.fontMetrics().height()+10)))
             item.setData(Qt.UserRole, key)
             item.setCheckState(Qt.Checked if cat.default_on else Qt.Unchecked)
         self.filters.itemChanged.connect(self._category_changed)
-        panel.addWidget(self.filters)
-        spawn = Button("显示奇波刷新区")
+        layer_list.addWidget(self.filters, 1)
+        spawn = Button("显示奇波刷新的地方")
         spawn.setCheckable(True)
         spawn.toggled.connect(self._spawn_changed)
-        panel.addWidget(spawn)
+        layer_list.addWidget(spawn)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("搜索本区域名称或类别")
-        panel.addWidget(self.search)
-        self.unscanned = Button("仅看今日未扫点")
+        self.search.setPlaceholderText("搜这张图上的地方，或者一类")
+        self.search.setAccessibleName("搜这张图上的地方，或者一类")
+        self.search.setClearButtonEnabled(True)
+        points.addWidget(self.search)
+        self.unscanned = Button("只看今天还没看过的", size="small")
         self.unscanned.setCheckable(True)
-        panel.addWidget(self.unscanned)
+        self.refresh_search = Button(icon="refresh", size="small", variant="subtle")
+        self.refresh_search.setToolTip("按你现在站的地方重新算远近")
+        self.refresh_search.setAccessibleName("重新算远近")
+        self.refresh_search.clicked.connect(self._refresh_results)
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(self.unscanned)
+        filter_row.addStretch()
+        filter_row.addWidget(self.refresh_search)
+        points.addLayout(filter_row)
+        self.result_count = Label("", "caption")
+        points.addWidget(self.result_count)
         self.results = QListWidget()
-        panel.addWidget(self.results)
+        self.results.setAccessibleName("点位搜索结果")
+        self.results.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.results.setTextElideMode(Qt.ElideMiddle)
+        self.results.setUniformItemSizes(True)
+        points.addWidget(self.results, 1)
+        self.empty_results = Label("", "secondary", word_wrap=True)
+        self.empty_results.setAlignment(Qt.AlignCenter)
+        points.addWidget(self.empty_results, 1)
+        self._matching = []
         self.search.textChanged.connect(self._refresh_results)
+        self.search.returnPressed.connect(self._jump_first)
         self.unscanned.toggled.connect(self._refresh_results)
         self.more_results = Button("显示更多")
         self.more_results.clicked.connect(self._more_results)
-        panel.addWidget(self.more_results)
+        points.addWidget(self.more_results)
         self.results.itemClicked.connect(self._jump)
+        self.results.itemActivated.connect(self._jump)
+        panel.addWidget(Label("素素地图 · lsxy.susudesu.com", "caption"))
         layout.addWidget(self.layers)
         self.layers.hide()
-        self.layers_button.toggled.connect(self.layers.setVisible)
-        self.layers_button.toggled.connect(self._refresh_results)
+        self.layers_button.toggled.connect(self._toggle_panel)
+        self.find_key = QShortcut(QKeySequence.StandardKey.Find, self, self._open_search)
+        self.find_key.setContext(Qt.WidgetWithChildrenShortcut)
+        self.close_key = QShortcut(QKeySequence("Escape"), self.layers, close_panel.click)
+        self.close_key.setContext(Qt.WidgetWithChildrenShortcut)
         self.add_widget(body, 1)
-        self.vBoxLayout.setSpacing(12)
+        self.vBoxLayout.setSpacing(8)
         self.vBoxLayout.setAlignment(Qt.Alignment())
+        self._sync_view()
+        self.line.changed.connect(self._sync_view)
+        self.line.flown.connect(lambda: self.draw_route.setChecked(False))
 
         from_region = self.region_box.currentIndexChanged
         from_region.connect(self._region_changed)
@@ -499,7 +1095,9 @@ class MapTab(CustomTab):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.start_requested.connect(self._ensure_running)
-        MapService.ui_start = self.start_requested.emit
+        self._start_map = self.start_requested.emit
+        MapService.ui_start = self._start_map
+        self._map_disposed = False
         from pathlib import Path
         import json
         self.web_settings = Path("user_data/live_web_settings.json")
@@ -520,6 +1118,522 @@ class MapTab(CustomTab):
         if restore and PHONE_MAP_ENABLED:
             self.web_button.setChecked(True)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "panel_pages"):
+            self._fit_panel()
+
+    def dispose(self):
+        if self._map_disposed:
+            return
+        self._map_disposed = True
+        self.timer.stop()
+        self.swept.timer.stop()
+        self.line.dispose()
+        if self._on_event in self.service.listeners:
+            self.service.listeners.remove(self._on_event)
+        if MapService.ui_start is self._start_map:
+            MapService.ui_start = None
+        self.special_notice.present(self, None)
+        for page in getattr(main_window(self), "_pages", {}).values():
+            notice = getattr(page, "special_notice", None)
+            if isinstance(notice, SpecialNotice) and notice._owner is self:
+                notice.present(self, None)
+        self.canvas.dispose()
+
+    def _fit_panel(self):
+        narrow = self.viewport().width() < NARROW
+        self.layers.setMaximumWidth(16777215 if narrow else 300)
+        self.layers.setMinimumWidth(0 if narrow else 300)
+        self.map_area.setVisible(not (narrow and self.layers_button.isChecked()))
+
+    def _open_search(self):
+        self.layers_button.setChecked(True)
+        self.panel_tabs.button(0).setChecked(True)
+        self.panel_pages.setCurrentIndex(0)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _toggle_panel(self, enabled):
+        self.layers.setVisible(enabled)
+        self._fit_panel()
+        self._sync_view()
+        if enabled:
+            self.canvas.ensure_region()
+            self._sync_view()
+            self._refresh_results()
+            if self.panel_pages.currentIndex() == 0:
+                self.search.setFocus()
+
+    def _show_map(self):
+        if self.map_area.isHidden():
+            self.layers_button.setChecked(False)
+
+    def _toggle_swept(self, enabled):
+        self.swept.on = enabled
+        self._sync_view()
+        self.canvas.update()
+
+    def _open_page(self, index):
+        self.panel_tabs.button(index).setChecked(True)
+        self.panel_pages.blockSignals(True)  # 翻页和打开一起算一次：中间那一下工具条会先变成两行再变回来，地图跟着跳
+        self.panel_pages.setCurrentIndex(index)
+        self.panel_pages.blockSignals(False)
+        self.layers_button.setChecked(True)
+        self._sync_view()
+
+    def _open_swept(self):
+        self._open_page(2)
+
+    def _look_at(self, left, top, right, bottom):
+        """平面地图跳到这一块，四边留点余地。"""
+        canvas = self.canvas
+        canvas.selected_point, canvas.follow, canvas.center = None, False, ((left + right) / 2, (top + bottom) / 2)
+        canvas.zoom = max(ZOOM_MIN, min(1., (canvas.width() - 160) / max(1., right - left),
+                                        (canvas.height() - 160) / max(1., bottom - top)))
+        canvas.update()
+        self._show_map()
+
+    def _show_patch(self, patch):
+        """「还没扫到的地方」里点了一处：平面地图跳过去，圈出来。"""
+        canvas, book = self.canvas, self.swept.book
+        self.finish_preview()  # 预览的可能是另一张图，结束以后图会换回去，清单上的位置就不能用了
+        if book is None or book.region != canvas.region:
+            return
+        self.relief_button.setChecked(False)
+        self.draw_route.setChecked(False)
+        self._look_at(*patch.box)
+        self.swept.pick(patch)
+
+    # ---- 画线、框一片 ----
+    def _draw_with(self, tool):
+        """「画线」那一页点了一种画法。正用着的再点一下就是不画了。"""
+        stop = self.canvas.drawing and self.line.tool == tool
+        self.finish_preview()
+        self.relief_button.setChecked(False)
+        if not self.draw_route.isEnabled():
+            return
+        self.line.use(tool)
+        self.draw_route.setChecked(not stop)
+        if not stop and self.viewport().width() < NARROW:  # 窄窗口里这一页盖着地图，先让出来
+            self._show_map()
+
+    def _see_spot(self, spot):
+        """清单里点了一处：跳过去，圈出来。还在画的话接着画。"""
+        self.finish_preview()
+        if self.line.shown is None or spot not in self.line.shown.spots or self.line.shown.region != self.canvas.region:
+            return
+        self.relief_button.setChecked(False)
+        xs, ys = zip(*spot.points)
+        self._look_at(min(xs), min(ys), max(xs), max(ys))
+        self.line.pick(spot)
+
+    def _see_line(self, line):
+        """看存下来的一条。"""
+        self.finish_preview()
+        if line.route.region != self.canvas.region:
+            return
+        self.relief_button.setChecked(False)
+        self.draw_route.setChecked(False)
+        self.line.show(line)
+        frame = (line.box[:2], line.box[2:]) if line.box else ()
+        xs, ys = zip(*line.drawn, *frame, *(p for block in line.route.blocks for p in (block.station.spot, *block.points)))
+        self._look_at(min(xs), min(ys), max(xs), max(ys))
+
+    def _show_doubted(self):
+        show_doubted(self, self.service.kibo_marks, lambda: (self._refresh_marks(), self.canvas.update()))
+
+    def begin_sketch(self, region):
+        """来自每日寻踪的显式画线请求。切换画布不重绑游戏定位。"""
+        if (region not in ("xysg", "fls") or self._map_disposed
+                or not callable(getattr(main_window(self), "switch_to", None))):
+            return False
+        if self.region_box.count() == 0:
+            self._fill_regions()
+        if self.region_box.findData(region) < 1:
+            return False
+        self.finish_preview(returning=True)
+        self.draw_route.setChecked(False)
+        self.relief_button.setChecked(False)
+        self.layers_button.setChecked(False)
+        if self.service.worker is None:
+            self._set_public(True)
+            # 主窗只是临时借用公开底图，独立离线窗口的 _public_sketch 才禁止连接。
+            self._drawing_on_atlas = True
+            self._select_public_region(region)
+        else:
+            if region not in self.service.maps:
+                return False
+            if self.canvas.public:
+                self._set_public(False)
+            self.region_box.blockSignals(True)
+            self.region_box.setCurrentIndex(self.region_box.findData(region))
+            self.region_box.blockSignals(False)
+            if self.canvas.region != region:
+                self.canvas.region = region
+                self.canvas.center, self.canvas.zoom = (4096., 4096.), ZOOM_DEFAULT
+                self.canvas._cache_key = None
+        self.canvas.selected_point = None
+        self.canvas.follow = False
+        self._sync_view()
+        main_window(self).switch_to(self)
+        if not self.draw_route.isEnabled():
+            return False
+        self.line.use("line")
+        self.draw_route.setChecked(True)
+        return True
+
+    def preview_plan(self, origin, route=None, point=None):
+        """仅在当前窗口预览，不向定位服务发送区域选择或草稿。"""
+        from src.kibo.patrol import REGIONS
+        from src.kibo.patrol_mesh.apc_flight import coordinate
+        region = getattr(point, "region", None) or getattr(route, "region", None)
+        if not callable(getattr(main_window(self), "switch_to", None)) or not isinstance(region, str) or region not in REGIONS:
+            return False
+        if point is not None and (getattr(point, "region", None) != region or
+                                  not coordinate((getattr(point, "x", None), getattr(point, "y", None))) or
+                                  not isinstance(getattr(point, "name", None), str)):
+            return False
+        if route is not None and (getattr(route, "region", None) != region or
+                                  not isinstance(getattr(route, "points", None), (list, tuple)) or
+                                  not 2 <= len(route.points) <= 4096 or
+                                  not all(coordinate(pair) for pair in route.points) or
+                                  any(math.dist(start, end) <= 1e-5 for start, end in zip(route.points, route.points[1:])) or
+                                  not isinstance(getattr(route, "name", None), str)):
+            return False
+        if self.region_box.count() == 0:
+            self._fill_regions()
+        index = self.region_box.findData(region)
+        if index < 0:
+            return False
+        canvas = self.canvas
+        self.finish_preview()
+        self.draw_route.setChecked(False)
+        self._preview = (origin, canvas.region, canvas.center, canvas.zoom, canvas.selected_point,
+                         canvas.follow, self.region_box.currentIndex(), self.relief_button.isChecked(),
+                         self.layers_button.isChecked(), getattr(canvas.relief, "yaw", 0.),
+                         getattr(canvas.relief, "pitch", 44.))
+        self.layers_button.setChecked(False)
+        self.region_box.blockSignals(True)
+        self.region_box.setCurrentIndex(index)
+        self.region_box.blockSignals(False)
+        self.region_box.setEnabled(False)
+        canvas.preview_route = route
+        make_guide = getattr(origin, "daily_guide", None)
+        self._daily = make_guide(route, point) if callable(make_guide) else None
+        canvas.previewing = True
+        canvas.follow = False
+        canvas.region = region
+        canvas.selected_point = point
+        self._set_public(self._offline_example())
+        kind = getattr(route, "preview_kind", None)
+        foot = point and kind in ("field-preview", "sample-preview")
+        focused = foot or (point and kind in ("target-preview", "network-preview", "air-preview", "egg-preview",
+                                               "gather-preview"))
+        if foot:
+            from src.kibo.patrol_mesh.apc_entry import PreviewTrack
+            try:
+                self._track = PreviewTrack(route, point)
+            except (AttributeError, TypeError, ValueError):
+                self._track = None
+        if focused:
+            # 群落中心和观察位不同，连同原始折线一起取景。
+            east, south = zip(*route.points, (float(point.x), float(point.y)))
+            canvas.center = ((max(east)+min(east))/2, (max(south)+min(south))/2)
+            canvas.zoom = max(ZOOM_MIN, min(ZOOM_MAX, max(1, canvas.width()-96) / max(1., max(east)-min(east)),
+                                            max(1, canvas.height()-120) / max(1., max(south)-min(south))))
+        elif point:
+            canvas.center = (float(point.x), float(point.y))
+            canvas.zoom = .8
+        else:
+            east, south = zip(*route.points)
+            canvas.center = ((max(east)+min(east))/2, (max(south)+min(south))/2)
+            canvas.zoom = max(ZOOM_MIN, min(1.6, max(240, canvas.width() - 100)/max(1., max(east)-min(east)),
+                                              max(140, canvas.height() - 120)/max(1., max(south)-min(south))))
+        title = point.name if point else route.name
+        if foot:
+            title += " · 公开起点试算" if route.key == "sample-preview" else " · 核对时的步行首段"
+        elif kind == "target-preview":
+            title += f" · 观察路段 {route.metres:.0f} 米"
+        elif self._daily and self._daily.stations:
+            title = f"{route.name} · {len(route.stops)} 站 · {route.metres:.0f} 米"
+        elif kind == "network-preview":
+            title += " · 所属整线（含其他群落）"
+        elif kind == "air-preview":
+            title += f" · 空中往返试算 {route.metres:.0f} 米"
+        elif kind == "egg-preview":
+            title += f" · {route.name} {route.metres:.0f} 米"
+        elif kind == "gather-preview":
+            title = f"{point.name if point else route.station.name} · 采集顺序 · {route.metres:.0f} 米"
+        elif kind == "drawn-preview":
+            title = f"自画路线 · {len(route.points)} 点 · {route.metres:.1f} 米"
+        self.preview_name.set_message(f"{title} · 连续指路" if self._daily and self._daily.stations
+                                      else f"{REGIONS[region]} · {title} · 仅预览")
+        self.preview_bar.show()
+        self.relief_button.setChecked(True)
+        if canvas.relief is not None:
+            canvas.relief.yaw = 0.
+            canvas.relief.pitch = 68. if focused else (55. if point else 62.)
+        self._sync_view()
+        self._preview_location()
+        main_window(self).switch_to(self)
+        canvas.update()
+        return True
+
+    def _offline_example(self):
+        if self._preview is None or self.service.worker is not None:
+            return False
+        route = self.canvas.preview_route
+        return (getattr(route, "preview_kind", None) in ("sample-preview", "target-preview",
+                                                        "network-preview", "air-preview", "drawn-preview",
+                                                        "egg-preview", "gather-preview")
+                or route is None and getattr(self.canvas.selected_point, "category", None) in ("kiboHabitat", "eggNest"))
+
+    def _set_public(self, enabled):
+        self.canvas.set_public(enabled)
+        if not enabled:
+            self._drawing_on_atlas = False
+        self.follow_button.setVisible(not (enabled and self._preview is not None))
+        self.follow_button.setText("开启定位" if enabled else "回到我的位置")
+        self.follow_button.setToolTip("看后台桌面里的游戏画面认出你在哪，不会操控角色" if enabled else "结束画线并恢复跟随角色")
+        if enabled:
+            self.status_label.set_message("公开示例" if self._preview else "离线地图")
+        elif self.service.worker is None:
+            self.status_label.set_message("还没开始定位")
+        self._sync_swept(self.relief_button.isChecked())
+
+    def _start_preview_location(self):
+        from src.kibo.map_service import uses_child_session
+        if not self.canvas.public or self._map_disposed:
+            return
+        if not uses_child_session():
+            self.legend.set_message("后台桌面还没开，认不出你在哪。地图照样能看")
+            return
+        self._ensure_running(native_only=True)
+        self._preview_location()
+
+    def _end_and_show_map(self):
+        self.finish_preview()
+
+    def _preview_location(self):
+        point = self.canvas.selected_point
+        daily = self._daily
+        if self._preview is None:
+            return
+        if not daily and getattr(point, "category", None) not in ("kiboHabitat", "eggNest"):
+            if getattr(self.canvas.preview_route, "preview_kind", None) == "drawn-preview":
+                self.legend.set_message("青线为自画路线 · 仅预览，未确认可通行或实扫")
+            return
+        from src.kibo.patrol_mesh.apc_entry import snapshot
+        route, track, service = self.canvas.preview_route, self._track, self.service
+        offline = self._offline_example()
+        self.preview_live.setVisible(offline)
+        if track and not track.matches(route, point):
+            self._track = track = None
+        active = ""
+        text = ""
+        alert = False
+        region = daily.route.region if daily else point.region
+        if not offline and service is MapService.running() and self.canvas.region == region:
+            try:
+                with service._lock:
+                    fix = snapshot(service)
+                    signals = getattr(service, "special_alerts", None)
+                    banner = signals.view() if isinstance(signals, SpecialAlerts) else None
+                    alert = bool(service.state().notice or (banner and banner.review is not None))
+                    if (not alert and service.worker is not None and not service.restart_requested
+                            and service._pending_locator_reset is None and not (banner and banner.stopped)):
+                        now = time.time()
+                        text = _preview_distances(point, route, fix, service.generation, now)
+                        if daily and self.isVisible() and route == daily.route:
+                            from src.kibo.patrol_mesh.apc_entry import current_fix
+                            if daily.last is not None or current_fix(fix, region, service.generation, now):
+                                active = daily.update(fix, service.generation, now, time.monotonic())
+                                if not daily.closed:
+                                    text = text or "自画路线 · 平面位置对照"
+                        if text and track and self.isVisible():
+                            active = track.observe(fix, service.generation, now, time.monotonic())
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                text = ""
+        if track and not active:
+            track.clear()
+        if daily and not active and (daily.last is not None or alert):
+            daily.stop("有特殊奇波提示" if alert else "定位中断")
+        before, old_target = self.canvas.preview_fix, self.canvas.preview_next
+        self.canvas.preview_fix = fix if text and (not daily or daily.last is not None) else None
+        self.canvas.preview_next = route.points[daily.index] if daily and daily.last is not None else None
+        if (old_target != self.canvas.preview_next or (before is not None and self.canvas.preview_fix is None)) and self.canvas.relief:
+            self.canvas.relief.update()
+        if alert:
+            message = "有特殊奇波提示 · 暂停位置跟随，返回寻踪查看"
+        elif offline:
+            message = "公开地形 · 未开启定位，不会操控角色"
+            self.status_label.set_message("公开示例")
+        else:
+            message = text or "等待本区定位 · 距离仅供参考，不能判断通路或高度"
+        if not alert:
+            hint = {"target-preview": "青线为到观察站的路段，绿圈为群落",
+                    "network-preview": "青线经过多个群落",
+                    "egg-preview": "青线为试算路段，绿圈为蛋点，未确认有蛋",
+                    "air-preview": "青线为地表投影，折返点用于观察"}.get(getattr(route, "preview_kind", None))
+            if hint:
+                message = hint + " · " + message
+            if daily and daily.last is not None:
+                message = "橙圈为下一点，青线为地表投影 · 只提示方向，不控制角色"
+        self.legend.set_message(message)
+        self.track_note.setVisible((track is not None or daily is not None) and not alert)
+        if daily:
+            self.track_note.set_message(daily.closed or active or "开启同区定位后显示下一点 · 不控制游戏或记录扫描")
+        if track:
+            if active:
+                note = "平面定位 · " + active
+            elif text:
+                note = "等待非骑乘状态和连续定位 · 当前只显示距离"
+            else:
+                note = "起点 → 折返点 → 起点 · 只读位置提示，未实走或扫描"
+            self.track_note.set_message(note)
+
+    def finish_preview(self, *, restore_mode=True, returning=False):
+        if self._preview is None:
+            return
+        canvas = self.canvas
+        shown_region, shown_center = canvas.region, canvas.center
+        (origin, canvas.region, canvas.center, canvas.zoom, canvas.selected_point, canvas.follow, index,
+         relief, layers, yaw, pitch) = self._preview
+        self._preview = self._track = self._daily = None
+        if returning and canvas.public:
+            self._set_public(False)
+        elif canvas.public:
+            if canvas.region is None:
+                canvas.region = shown_region
+                start = canvas.preview_route.points[0] if canvas.preview_route else shown_center
+                canvas.center, canvas.zoom = (float(start[0]), float(start[1])), 1.
+                index = self.region_box.findData(canvas.region)
+            canvas.follow = False
+            self._set_public(True)
+        self.preview_live.hide()
+        self.track_note.hide()
+        self.preview_bar.hide()
+        canvas.preview_route = canvas.preview_fix = canvas.preview_next = None
+        canvas.previewing = False
+        self.region_box.blockSignals(True)
+        self.region_box.setCurrentIndex(index)
+        self.region_box.blockSignals(False)
+        self.region_box.setEnabled(True)
+        if canvas.relief is not None:
+            canvas.relief.yaw, canvas.relief.pitch = yaw, pitch
+        if restore_mode:
+            self.relief_button.setChecked(relief)
+        self.layers_button.setChecked(layers)
+        self._sync_view()
+        canvas.update()
+
+    def back_to_patrol(self):
+        if self._preview is not None:
+            origin = self._preview[0]
+            self.finish_preview(returning=True)
+            main_window(self).switch_to(origin)
+
+    def _toggle_relief(self, enabled):
+        if not enabled:
+            self.finish_preview(restore_mode=False)
+        self._show_map()
+        if enabled:
+            self.draw_route.setChecked(False)
+        self.terrain_switch.setEnabled(not enabled)
+        self.canvas.terrain_visible = not enabled and self.terrain_switch.isChecked()
+        self.gaps_switch.setEnabled(not enabled)
+        self.canvas.gaps_visible = not enabled and self.gaps_switch.isChecked()
+        self.canvas.set_relief(enabled)
+        self._sync_special()
+        self.relief_button.setText("平面地图" if enabled else "立体地图")
+        self._sync_view()
+
+    def _sync_view(self):
+        relief = self.relief_button.isChecked()
+        if self._view_region != self.canvas.region:
+            self._view_region = self.canvas.region
+            QTimer.singleShot(0, self.line, self.line.refresh)  # 上一张图的路线马上收掉
+            if self.swept.timer.isActive():  # 换了图，涂色和数字马上跟着换。另排一拍：它要是出错，不能连累这里后面的取定位
+                QTimer.singleShot(0, self.swept, self.swept.refresh)
+        self._sync_swept(relief)
+        self.go_bar.keep()
+        supported = self.canvas.region in ("fls", "xysg")
+        can_draw = not self.canvas.public or self._drawing_on_atlas or getattr(self, "_public_sketch", False)
+        if not supported or relief or self._preview is not None or not can_draw:
+            self.draw_route.setChecked(False)
+        self.draw_route.setEnabled(supported and not relief and can_draw and self._preview is None)
+        self.line_bar.setVisible(self.draw_route.isEnabled() and self.line.going)
+        beside = self.layers_button.isChecked() and self.panel_pages.currentIndex() == 3  # 右边那页上有同样的两个，工具条上就不重复，免得挤成两行
+        for button in (self.undo_route, self.clear_route):
+            button.setVisible(self.draw_route.isChecked() and not beside)
+        self._show_tab(3, can_draw)
+        if relief:
+            tip = "切回平面地图后可画路线"
+            help_text = "左拖平移 · 右拖旋转或俯仰 · 滚轮缩放 · 双击回正"
+        elif not supported:
+            tip = "画路线支持新芽山谷和弗利斯城邦"
+            help_text = "拖动平移 · 滚轮缩放 · 双击回到自己 · 这页只看画面，不会操作游戏"
+        else:
+            tip = "左键点选或拖动画线，松手就算出能飞的路线，右键撤销。退出画线后可平移地图。画的线会留着，下次打开还在。"
+            if self.draw_route.isChecked():
+                help_text = ("按住左键拖出一块，松手就排 · 右键撤销 · 滚轮缩放 · 想挪地图先点「结束画线」" if self.line.tool == "box" else
+                             "左键画线，松手就算 · 右键撤销一笔 · 滚轮缩放 · 想挪地图先点「结束画线」")
+            elif self.gaps_switch.isChecked():
+                help_text = GAPS_LEGEND + ("（第一次要算几十秒，算好自动显示）"
+                                           if gap_pending(self.canvas.region) else "")
+            elif self.terrain_switch.isChecked():
+                help_text = TERRAIN_LEGEND
+            elif getattr(self, "_progress", ""):
+                help_text = ROUTE_LEGEND
+            elif self.line.legend():
+                help_text = self.line.legend()
+            else:
+                help_text = ("拖动平移 · 滚轮缩放 · 这页只看画面，不会操作游戏" if self.canvas.public else
+                             "拖动平移 · 滚轮缩放 · 双击回到自己 · 点一处，能让软件飞过去")
+        if self.canvas.public and not can_draw:
+            tip = "开启定位并切回平面地图后可画路线"
+            if not relief:
+                help_text = "离线地图 · 拖动平移，滚轮缩放，选择区域或搜索点位"
+        self.draw_route.setToolTip(tip)
+        self.legend.set_message(help_text)
+        if self._preview is not None:
+            self._preview_location()
+
+    def _sync_swept(self, relief):
+        """扫过的地方只画在平面地图上；离线看图时没有这一项。"""
+        live = not self.canvas.public
+        self.swept_group.setVisible(live)
+        self.swept_switch.setEnabled(not relief)
+        self.swept_bar.setVisible(live and not relief and self.swept_switch.isChecked())
+        self._show_tab(2, live)
+
+    def _show_tab(self, index, shown):
+        """右边某一页现在有没有。正开着的那页没了，就回到第一页。"""
+        self.panel_tabs.button(index).setVisible(shown)
+        if not shown and self.panel_pages.currentIndex() == index:
+            self.panel_tabs.button(0).setChecked(True)
+            self.panel_pages.setCurrentIndex(0)
+
+    def _sketch_help(self, enabled):
+        if enabled:
+            self._show_map()
+            if self.viewport().width() >= NARROW:  # 窄窗口里这一页会盖住地图，画完点图下面那一条再开
+                self._open_page(3)
+            self.line.wake()
+        else:
+            self.line.refresh()
+        self._sync_view()
+
+    def _undo_line(self, clear):
+        line = self.line
+        if clear and line.tool == "line" and line.points() and not line.is_kept() and QMessageBox.question(
+                self, "清空草稿", "把这张图上画的线全部删掉？删掉后找不回来。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        line.undo(clear)
+        self.canvas.edit_sketch(self.draw_route.isChecked())
+
     def _category_changed(self, item):
         keys = {k for k in self.canvas.data.keys if k[0] == item.data(Qt.UserRole)}
         if item.checkState() == Qt.Checked:
@@ -533,39 +1647,97 @@ class MapTab(CustomTab):
         self.canvas.update()
 
     def _refresh_results(self, *_):
+        if not self.layers_button.isChecked():
+            return
         self.results.clear()
         data, region = self.canvas.data, self.canvas.region
+        self._matching = []
+        self._distances = {}
+        self._list_version = (region, self.store.tracker.version if self.unscanned.isChecked() else None)
         self.more_results.hide()
-        if not data or not region or not self.layers_button.isChecked():
+        self.results.hide()
+        self.result_count.hide()
+        self.empty_results.show()
+        if not data:
+            self.empty_results.setText("点位数据加载失败，请检查地图资源。" if self.canvas.data_error
+                                       else "缺少点位数据，仍可浏览地图。")
+            return
+        if not region:
+            self.empty_results.setText("正在等待地图加载，也可以手动选择区域。")
             return
         unseen = None
         if self.unscanned.isChecked():
             stats = self.store.tracker.stats(region, region_index(data, region).points)
             unseen = {p.id for p in stats["uncovered"]}
-        self._matching = iter(p for p in data.search(self.search.text())
-                              if p.region == region and (unseen is None or p.sid in unseen))
+        query = self.search.text().strip()
+        self._matching = [p for p in data.search(query)
+                          if p.region == region and (unseen is None or p.sid in unseen)]
+        if not self._matching:
+            self.empty_results.setText("没有还没看过的。把「只看今天还没看过的」关掉再找。" if unseen is not None
+                                       else "这张图上没找到，换个名字再试。")
+            return
+        # 只在搜索或显式刷新时取定位快照，避免移动中列表自动换位。
+        fix = None if self.canvas.public else self.service.state()
+        scale = getattr(fix, "m_per_px", None)
+        if (fix and fix.fix is True and fix.region == region and not getattr(fix, "provisional", False)
+                and all(type(v) in (int, float) and math.isfinite(v) for v in (fix.x, fix.y, scale))
+                and scale > 0):
+            self._distances = {p.sid: math.hypot(p.x-fix.x, p.y-fix.y)*scale for p in self._matching}
+        if query or self._distances:
+            term = query.casefold()
+            self._matching.sort(key=lambda p: (p.name.casefold() != term, self._distances.get(p.sid, 0)))
+        self.empty_results.hide()
+        self.results.show()
+        self.result_count.show()
         self._more_results()
+        self.results.setCurrentRow(0)
 
     def _more_results(self):
-        from itertools import islice
-        rows = list(islice(self._matching, 100))
-        self.more_results.setVisible(len(rows) == 100)
-        for p in rows:
-            item = QListWidgetItem(f"{p.name} · {p.x:.0f}, {p.y:.0f}", self.results)
+        start = self.results.count()
+        for p in self._matching[start:start+100]:
+            coords = f"{p.x:.0f}, {p.y:.0f}"
+            metres = self._distances.get(p.sid)
+            detail = coords if metres is None else f"约 {metres:.0f} 米"
+            item = QListWidgetItem(f"{p.name} · {detail}", self.results)
+            item.setToolTip(escape(f"{p.name} · {coords}"))
+            item.setSizeHint(QSize(0, max(32, self.results.fontMetrics().height()+12)))
             item.setData(Qt.UserRole, p)
+        total = len(self._matching)
+        self.more_results.setVisible(self.results.count() < total)
+        from bsm.mapdata import REGIONS
+        area = REGIONS.get(self.canvas.region, "本区")
+        detail = "搜索时直线距离" if self._distances else "点击或回车定位"
+        self.result_count.setText(f"{area} {total} 处 · {detail}")
+
+    def _jump_first(self):
+        item = self.results.currentItem()
+        if item is not None:
+            self._jump(item)
 
     def _jump(self, item):
         p = item.data(Qt.UserRole)
+        if not p or p.region != self.canvas.region:
+            self._refresh_results()
+            return
+        self.draw_route.setChecked(False)
         for i in range(self.filters.count()):
             category = self.filters.item(i)
             if category.data(Qt.UserRole) == p.category:
                 category.setCheckState(Qt.Checked)
                 break
+        if self._preview is not None:
+            self.finish_preview()
+            if p.region != self.canvas.region:
+                if not self.canvas.public:
+                    return
+                self._select_public_region(p.region)
         self.canvas.follow = False
         self.canvas.selected_point = p
         self.canvas.center = (p.x, p.y)
         self.canvas.zoom = max(1., self.canvas.zoom)
         self.canvas.update()
+        self._show_map()
+        self.go_bar.pick(p.region, p.x, p.y, p)
 
     def _show_qr(self):
         if not self.web_urls:
@@ -643,23 +1815,90 @@ class MapTab(CustomTab):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._ensure_running()
+        if not self._offline_example() and (not self.canvas.public or self.service.worker is not None):
+            self._ensure_running()
+        if self._preview is not None:
+            self._preview_location()
 
-    def _ensure_running(self):
+    def hideEvent(self, event):
+        if self._track:
+            self._track.clear()
+        if self._daily and self._daily.last is not None:
+            self._daily.stop("已离开地图")
+        self.canvas.preview_fix = self.canvas.preview_next = None
+        self.track_note.hide()
+        if self._preview is not None:
+            self.legend.set_message("")
+        super().hideEvent(event)
+
+    def _ensure_running(self, *, native_only=False):
         """开定位并开始取事件；没打开过大地图页时由跑图任务通过 start_requested 调用。"""
+        if self._map_disposed:
+            return
         if self.service.worker is None:
             try:
-                self.service.start()
+                if native_only:
+                    self.service.start(native_only=True)
+                    if self.service.worker is None:
+                        return
+                else:
+                    self.service.start()
             except Exception as error:
                 self.logger.error(f"大地图启动失败: {error}")
                 self.status_label.set_message(f"启动失败：{error}")
                 return
+        if self.canvas.public and self.service.worker is not None:
+            self._set_public(False)
+            self._sync_view()
+            self.canvas.update()
         if self.region_box.count() == 0:
             self._fill_regions()
+        SpecialAlerts.attach(self.service)
         # 切走后仍继续取事件：跑图任务和特殊奇波记录都靠它。
         if not self.timer.isActive():
             self._sync_coverage()
             self.timer.start(100)
+        self.swept.wake()
+
+    def daily_marking(self, *, start=False):
+        """只复用本页的定位和提醒，不切换地图、限定搜索区或发出游戏操作。"""
+        from src.kibo.map_service import uses_child_session
+        from src.kibo.patrol import REGIONS
+        from src.kibo.patrol_mesh.apc_entry import current_fix, snapshot
+
+        service = self.service
+        if self._map_disposed or getattr(self, "_public_sketch", False):
+            return False, "仅预览，未连接游戏"
+        if start:
+            if not uses_child_session():
+                return False, "请先连接原生 PC 子会话"
+            if service.worker is not None and service._child_session is not True:
+                return False, "大地图正在使用其它采集来源"
+            self._ensure_running(native_only=True)
+        with service._lock:
+            worker = service.worker
+            if worker is None:
+                return False, "请先连接原生 PC 子会话" if start else "未开启定位"
+            if service._child_session is not True or not uses_child_session():
+                return False, "请先连接原生 PC 子会话"
+            if (worker.stop.is_set() or worker.failed.is_set() or worker.special_kibo_failed
+                    or not worker.special_kibo_enabled or not self.timer.isActive()):
+                return False, "识别不可用，请在大地图检查定位"
+            if not service._check_day():
+                return False, "系统时间异常，请核对北京时间"
+            alerts = service.special_alerts
+            banner = alerts.view() if isinstance(alerts, SpecialAlerts) else None
+            if not banner or banner.stopped:
+                return True, "等待识别服务就绪"
+            confirmed = sum(m.get("region") in REGIONS for m in service.kibo_marks.marks())
+            hint = f"双图已标记 {confirmed} 处"
+            if banner.review is not None or service.state().notice:
+                return True, f"附近有特殊提示 · {hint}"
+            fix = snapshot(service)
+            if (service.restart_requested or service._pending_locator_reset is not None
+                    or fix.region not in REGIONS or not current_fix(fix, fix.region, service.generation, time.time())):
+                return True, f"等待双图定位 · {hint}"
+            return True, f"{REGIONS[fix.region]}识别中 · {hint}"
 
     def _fill_regions(self):
         from bsm.mapdata import REGIONS
@@ -680,33 +1919,135 @@ class MapTab(CustomTab):
                 worker.sweep_active.clear()
 
     def _follow_player(self):
+        if self.canvas.public:
+            self._start_preview_location()
+            if self.canvas.public or self._preview is not None:
+                return
+            self.region_box.blockSignals(True)
+            self.region_box.setCurrentIndex(0)
+            self.region_box.blockSignals(False)
+        self._end_and_show_map()
+        self._show_map()
+        self.canvas.selected_point = None
         self.canvas.region = self.region_box.currentData()
         self.canvas.recenter()
 
+    def _toggle_hints(self, checked):
+        self.canvas.show_hints = checked
+        if not checked:
+            self._hint_id = None
+        self._refresh_marks()
+        self.canvas.update()
+
+    def _simple(self):
+        mode = getattr(main_window(self), "_kibo_mode", None)
+        return mode is not None and not mode.advanced
+
+    def _likely(self, region=None):
+        """没看清、但像真的那几只。简易界面不提：软件在一趟的最后自己会飞过去看。"""
+        return [] if self._simple() else self.service.kibo_marks.likely(region)
+
+    def _refresh_marks(self):
+        hints = self._likely()
+        self.canvas.show_hints = not self._simple() and self.hint_toggle.isChecked()
+        self.summary.setText(f"今日特殊奇波 {len(self.service.kibo_marks.marks())} 只")
+        doubted = len(self.service.kibo_marks.doubted())
+        self.doubt_button.setText(f"可能看错的 {doubted} 只")
+        self.doubt_button.setVisible(doubted > 0)
+        self.hint_row.setVisible(bool(hints))
+        self.hint_toggle.setText(f"可能还有 {len(hints)} 只")
+        if all(m["id"] != self._hint_id for m in hints):
+            self._hint_id = None
+
+    def _next_hint(self, *, region=None):
+        """一只一只看过去，新看到的在前。地图不再跟着角色走。"""
+        hints = self._likely(region)
+        if not hints:
+            self._refresh_marks()
+            return
+        hints.sort(key=lambda m: m.get("first", 0), reverse=True)
+        prev = next((i for i, m in enumerate(hints) if m["id"] == self._hint_id), -1)
+        i = (prev + 1) % len(hints)
+        mark = hints[i]
+        self._focus_mark(mark, "那只没看清的奇波")
+        self.hint_toggle.setChecked(True)
+        self._hint_id = mark["id"]
+
     def _next_mark(self):
-        marks = self.service.kibo_marks.marks()
+        self.focus_today()
+
+    def _focus_mark(self, mark, what="的特殊奇波"):
+        """what 见 GoBar.pick_mark。"""
+        self.finish_preview()
+        self._show_map()
+        self.draw_route.setChecked(False)
+        if self.canvas.public:
+            self.canvas.public_marks = True
+            self._select_public_region(mark["region"])
+        else:
+            i = self.region_box.findData(mark["region"])
+            if i > 0:
+                self.region_box.blockSignals(True)
+                self.region_box.setCurrentIndex(i)
+                self.region_box.blockSignals(False)
+        self.canvas.selected_point = None
+        self.canvas.follow = False
+        self.canvas.region = mark["region"]
+        self.canvas.center = spot(mark)
+        self.canvas.update()
+        self.go_bar.pick_mark(mark, what)
+
+    def focus_today(self, region=None):
+        marks = self.service.kibo_marks.marks(region) if region else self.service.kibo_marks.marks()
         if marks:
             index = getattr(self, "_mark_index", 0) % len(marks)
-            mark = marks[index]
+            self._focus_mark(marks[index])
             self._mark_index = index + 1
-            self.canvas.follow = False
-            self.canvas.region = mark["region"]
-            self.canvas.center = mark["x"], mark["y"]
-            self.canvas.update()
+        elif self._likely(region):
+            self._next_hint(region=region)
+        else:
+            self.legend.set_message("今天尚无已确认的特殊奇波标记")
 
     def _clear_coverage(self):
-        if QMessageBox.question(self, "清空覆盖", "清空所有区域今日跑图覆盖？",
+        """地图上涂的「看过的地方」和自动规划用的那份一起清。前一份要存盘，在后台做，做完 _coverage_cleared 说一声。"""
+        if QMessageBox.question(self, "清空今天看过的", "今天看过的地方全部清掉，从现在起重新算？\n"
+                                "两张图都清。特殊奇波的标记和跑图记录不动。",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
             from bsm.mapdata import REGIONS
             for region in REGIONS:
                 self.store.tracker.clear(region)
             self.store.dirty = True
             self._flush()
+            self.clear_swept.setEnabled(False)
+            self.clear_swept.setText("正在清空…")
+            self.swept.wipe()
+
+    def _coverage_cleared(self, done):
+        self.clear_swept.setText("清空今天看过的")
+        self.clear_swept.setEnabled(True)
+        show_toast(self, "清空了，今天看过的地方从现在起重新算" if done else "没清干净：存档写不进去，等一会儿再点一次")
 
     def _toggle_terrain(self, enabled):
-        self.canvas.terrain_visible = enabled
-        self.legend.set_message(f"{ROUTE_LEGEND}　|　{TERRAIN_LEGEND}" if enabled else ROUTE_LEGEND)
+        self.canvas.terrain_visible = enabled and not self.relief_button.isChecked()
+        self._sync_view()
         self.canvas.update()
+
+    def _toggle_gaps(self, enabled):
+        self.canvas.gaps_visible = enabled and not self.relief_button.isChecked()
+        if enabled:
+            gap_layer(self.canvas.region)  # 没有缓存时开始在后台算
+            self._gap_timer.start()
+        else:
+            self._gap_timer.stop()
+        self._sync_view()
+        self.canvas.update()
+
+    def _poll_gaps(self):
+        """后台算好之前每秒看一次，算好就重画并收起「正在算」的提示。"""
+        self.canvas.update()
+        if not gap_pending(self.canvas.region):
+            self._gap_timer.stop()
+            self._sync_view()
 
     def _toggle_coverage(self, enabled):
         self.store.tracker.set_enabled(enabled)
@@ -721,7 +2062,35 @@ class MapTab(CustomTab):
             logging.exception("保存扫图存档失败")
             self.save_timer.start(2000)
 
+    def _select_public_region(self, region):
+        if not self.canvas.public:
+            return
+        index = self.region_box.findData(region)
+        if index < 1:
+            index = self.region_box.findData(self.canvas.region)
+        if index < 1:
+            return
+        self.region_box.blockSignals(True)
+        self.region_box.setCurrentIndex(index)
+        self.region_box.blockSignals(False)
+        if self.canvas.region != self.region_box.currentData():
+            self.canvas.region = self.region_box.currentData()
+            self.canvas.center, self.canvas.zoom = (4096., 4096.), ZOOM_DEFAULT
+        self.canvas.follow = False
+        self.canvas._cache_key = None
+        self.canvas.update()
+        self._sync_view()
+        self._refresh_results()
+
     def _region_changed(self, _):
+        self._region_notice = ("", 0.)
+        if self._preview is not None:
+            return
+        self.draw_route.setChecked(False)
+        self.canvas.selected_point = None
+        if self.canvas.public:
+            self._select_public_region(self.region_box.currentData())
+            return
         self.store.tracker.break_segment()
         region = self.region_box.currentData()
         self.service.set_region(region)
@@ -731,17 +2100,39 @@ class MapTab(CustomTab):
             self.canvas.region = region
             self.canvas._cache_key = None
             self.canvas.update()
+        self._sync_view()
+        self._refresh_results()
+
+    def _sync_special(self):
+        if self._map_disposed:
+            return
+        alerts = getattr(self.service, "special_alerts", None)
+        guide = getattr(main_window(self), "_kibo_guide", None)
+        banner = alerts.view() if isinstance(alerts, SpecialAlerts) and not (guide and guide.isVisible()) else None
+        if banner and banner.review is None:
+            banner = None
+        # 立体图沿用原短提示，拖图或落笔期间不改变画布几何。未查看的提醒保留。
+        if not self.canvas._stroke and self.canvas._drag is None:
+            self.special_notice.present(self, None if self.relief_button.isChecked() or self._preview else banner)
+        for page in getattr(main_window(self), "_pages", {}).values():
+            notice = getattr(page, "special_notice", None)
+            if page is not self and isinstance(notice, SpecialNotice):
+                notice.present(self, banner)
 
     def _tick(self):
+        if self._map_disposed:
+            return
         tracker = self.store.tracker
         version = tracker.version
         tracker.ensure_fresh_day()
+        SpecialAlerts.attach(self.service)
         self.service.poll()
-        version_marks = self.service.marks_version
+        self._sync_special()
+        self.go_bar.look()
+        version_marks = self.service.marks_version, self._simple()
         if getattr(self, "_marks_version", None) != version_marks:
             self._marks_version = version_marks
-            # 只靠小地图边缘推算的「疑似」经主人实地核对 7/7 都不对，不再在按钮上提，免得误会成漏显示。
-            self.summary.setText(f"今日特殊奇波 {len(self.service.kibo_marks.marks())} 只")
+            self._refresh_marks()
             self.canvas.update()
         if self.web.server.http is not None:
             self.web.publish()
@@ -757,18 +2148,30 @@ class MapTab(CustomTab):
         if self.store.dirty and not self.save_timer.isActive():
             self.save_timer.start(2000)
         progress = self.service.route_snapshot(self.canvas.region)["progress"]
-        if progress != getattr(self, "_progress", None):
+        if progress != getattr(self, "_progress", None) or self.canvas.region != self._view_region:
             self._progress = progress
             self.canvas.update()
+            self._sync_view()
+        if self._preview is not None:
+            self._preview_location()
         status = self.service.loading or self.service.status or ""
+        notice, until = self._region_notice
+        if time.monotonic() < until:
+            status = f"{notice} · {status}"
         self.status_label.set_message(f"{status} · {progress}" if progress else status)
 
     def _on_event(self, event, payload):
         if event == "auto_region":
             # 服务已放开与落点冲突的区域限制；同步选择框，避免再发送一次区域切换。
-            self.region_box.blockSignals(True)
-            self.region_box.setCurrentIndex(0)
-            self.region_box.blockSignals(False)
+            if isinstance(self._preview, tuple):
+                self._preview = (*self._preview[:6], 0, *self._preview[7:])
+            else:
+                self.region_box.blockSignals(True)
+                self.region_box.setCurrentIndex(0)
+                self.region_box.blockSignals(False)
+        elif event == "region_notice":
+            self._region_notice = (payload, time.monotonic() + 5)
+            self.store.tracker.break_segment()
         elif event == "sweep_fix":
             _, fix, mounted, mono = payload
             grid = self.store.tracker.grid(fix.region)
@@ -778,14 +2181,17 @@ class MapTab(CustomTab):
         elif event == "sweep_break":
             self.store.tracker.break_segment()
         elif event == "frame":
+            if (self._track is not None or self._daily is not None) and self.isVisible():
+                self._preview_location()
             self.canvas.on_frame()
         elif event == "maps":
             self.canvas._cache_key = None
             self.canvas.update()
+        elif event == "special_kibo_record":
+            mark = payload
+            self.book.add(mark["region"], mark["x"], mark["y"], None, "map_minimap",
+                          note=mark.get("source", "小地图图标推算"), accuracy_m=mark.get("radius"),
+                          mark_id=mark.get("id"), snap=mark.get("snap"))
+            return True  # 写入完成，或同一编号已在记录簿
         elif event == "special_kibo":
-            state = self.service.state()
-            mark = recent_mark(state, self.service.kibo_marks)
-            if mark:
-                self.book.add(state.region, mark["x"], mark["y"], None, "map_minimap",
-                              note=mark.get("source", "小地图图标推算"), accuracy_m=mark.get("radius"))
             self.canvas.update()

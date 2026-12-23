@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 import app
-from bsm.mount import (MOUNT_TEXT_BANDS, MountState, mount_crop, mount_from_text, mount_text_bands,
+from bsm.mount import (MOUNT_TEXT_BANDS, MountState, mount_crop, mount_from_bands, mount_from_text, mount_text_bands,
                        mount_text_region, mount_text_scale)
 
 
@@ -25,6 +25,31 @@ class TextRuleTests(unittest.TestCase):
     def test_unreadable_is_none(self):
         for text in ("", None, "星结奇波 动作表情 Shift", "编队 F3 F5"):
             self.assertIsNone(mount_from_text(text), text)
+
+
+class LeftoverTests(unittest.TestCase):
+    """12-23 实机：下了坐骑以后，顶上还留着骑着时的「提升高度」「降低高度」两行，下面是「骑乘 T」。"""
+    UP = "提升高度 Space 降低高度 Ctrl"
+
+    def read(self, *texts):
+        seen = []
+        return mount_from_bands(seen.append(text) or text for text in texts), len(seen)
+
+    def test_two_leftover_lines_do_not_mean_riding(self):
+        for below in ("降低高度 Ctrl 骑乘 T 开启骑乘轮盘 长按 T", "Ctrl 骑乘T 开启骑乘轮盘长按", "骑乘 T"):
+            self.assertEqual((MountState(False), 2), self.read(self.UP, below, "星结奇波"), below)
+        self.assertEqual((MountState(False), 1), self.read(self.UP + " 骑乘 T", "用不着看"))
+
+    def test_really_riding_stays_riding(self):
+        for below in ("降低高度 Ctrl 退出骑乘 T 开启骑乘轮盘 长按 T", "Ctrl 退 出骑乘 T"):
+            self.assertEqual((MountState(True), 2), self.read(self.UP, below, "星结奇波"), below)
+        for below in ("Ctrl 迟山骑乘 T 开启骑乘轮盘 长按 T", "开启骑乘轮盘 长按 T", ""):          # 认错了、没认全的，不能当成站着
+            self.assertEqual(MountState(True), self.read(self.UP, below, "", "")[0], below)
+
+    def test_the_usual_ones_still_stop_at_the_first_line(self):
+        self.assertEqual((MountState(False), 1), self.read("骑乘 T 开启骑乘轮盘 长按 T", "用不着看"))
+        self.assertEqual((MountState(True), 1), self.read("退出骑乘 T", "用不着看"))
+        self.assertEqual((None, 2), self.read("星结奇波", ""))
 
 
 class ResolutionTests(unittest.TestCase):

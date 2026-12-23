@@ -1,0 +1,84 @@
+{
+  "source": "planned",
+  "name": "full-xysg-02",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 4238.8,
+      "y": 5174.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4255.3,
+      "y": 5146.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4571.9,
+      "y": 4977.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4707.3,
+      "y": 4954.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4894.3,
+      "y": 5845.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4884.0,
+      "y": 5851.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5133.7,
+      "y": 5976.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5474.9,
+      "y": 5946.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5538.9,
+      "y": 5957.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5102.4,
+      "y": 6444.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "沐风小径·简易节点",
+    "data_version": "35614636"
+  }
+}

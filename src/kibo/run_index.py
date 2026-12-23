@@ -1,0 +1,373 @@
+"""每趟一行：什么时候跑的、跑到哪、发现几只、怎么结束的，存在 user_data/runs/index.jsonl。「上一趟」「每趟结果」「大约还要多久」都从这里来。
+
+界面在一趟结束时 append() 一行；软件打开时在后台线程里 fill() 一次，把没记上的旧趟从日志补出来。只读日志，不读画面，不碰游戏。
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, timedelta
+import json
+import logging
+from pathlib import Path
+import re
+from statistics import median
+from threading import Lock
+import time
+
+from src.kibo import account
+from src.kibo.game_launcher import ASKS
+from src.kibo.place_text import MAPS
+from src.kibo.plain_words import classify
+from src.kibo.records import BEIJING, game_day
+
+ROOT = Path("user_data") / "runs"
+BOTH = "两图都跑"
+BUNDLED = {"xysg": (24, 29), "fls": (31, 37)}      # 没跑过时先估飞一遍几分钟：照录制的高度、贴着地面。补漏另算
+TAIL, TAIL_MIN = 16, 1.                # 先估的补漏分钟数；飞完以后还忙了这么久，才算补过漏
+HABIT_UNTIL = .25                      # 这趟跑了不到这么多，快慢还说明不了什么
+LIVE_S = 180.                          # 日志这么久没动静，才当作那一趟断了
+TIME = "%Y-%m-%d %H:%M:%S"
+FOLDER = re.compile(r"\d{8}_\d{6}")
+CODES = {name: code for code, name in MAPS.items()}
+ASIDE = ("eggs", "goto", "hunt")       # Run.route 里不是跑图的那几种：去捡蛋、去一个地方、反复打奇波。它们没动过那张图飞到第几段了
+logger = logging.getLogger(__name__)
+
+
+def day_of(now: datetime) -> str:
+    """游戏日：北京时间凌晨 4 点换。"""
+    return game_day(now.astimezone(BEIJING).strftime(TIME))
+
+
+@dataclass(frozen=True)
+class Run:
+    id: str                            # 画面和日志在 user_data/runs/<id>/
+    day: str = ""                      # 游戏日
+    start: str = ""                    # 北京时间，end 也是
+    end: str = ""
+    choice: str = ""                   # 选的是哪张图：新芽山谷、弗利斯城邦、两图都跑。不是整图的、补不出来的空着
+    regions: tuple = ()                # 跑过哪几张图，按先后
+    first: int = 1                     # 从第几段开始，文件里叫 from
+    seg: int | None = None             # 最后在那张图的第几段
+    total: int | None = None
+    ended: str = ""                    # done 跑完、stopped 人停的、help 要帮忙、error 断了
+    why: str = ""                      # 帮忙的编号；stopped 时 found 是发现了就停、taken 是别的程序接手
+    found: int | None = None
+    missed: int | None = None          # 漏了几个点
+    blocked: int | None = None
+    reopened: int | None = None
+    height: tuple = ()                 # 离地几米：(四分之一的时候比它低, 一半的时候比它低)
+    frames: bool = False               # 画面还在不在
+    minutes: dict = field(default_factory=dict)      # 从头到尾飞完的图各飞了几分钟，不算最后的补漏
+    tail: float | None = None          # 飞完最后一段以后又用了几分钟，主要是回头补漏
+    whole: bool = True                 # 飞的是随包的整图路线。画的线、录的路线是假：它的第几段和整图的对不上，不能接着跑
+    route: str = ""                    # ASIDE 里的一种，跑图的空着
+    kills: int | None = None           # 反复打奇波的那种打掉了几只
+    who: str = ""                      # 哪个游戏号跑的，见 account.py。软件还不认得号的时候跑的空着
+
+    @property
+    def ended_day(self) -> str:
+        """停下来的时候是哪个游戏日。3 点 50 开始、4 点 10 被月卡画面挡住的那趟，当天还能接着跑。"""
+        return game_day(self.end) if self.end else self.day
+
+    def row(self) -> dict:
+        return {"from" if key == "first" else key: value for key, value in asdict(self).items()}
+
+    @classmethod
+    def of(cls, row) -> "Run":
+        """一行文字变回一趟。不认识的字段不管，类型不对就是坏行。"""
+        if not isinstance(row, dict):
+            raise ValueError("不是一趟")
+        names = {"from" if f.name == "first" else f.name: f.name for f in fields(cls)}
+        data = {names[key]: value for key, value in row.items() if key in names}
+        whole = lambda value: type(value) is int
+        kinds = {**dict.fromkeys(("id", "day", "start", "end", "choice", "ended", "why", "route", "who"), lambda v: isinstance(v, str)),
+                 **dict.fromkeys(("seg", "total", "found", "missed", "blocked", "reopened", "kills"), lambda v: v is None or whole(v)),
+                 "tail": lambda v: v is None or isinstance(v, (int, float)),
+                 "first": whole, "frames": lambda v: isinstance(v, bool), "whole": lambda v: isinstance(v, bool),
+                 "regions": lambda v: isinstance(v, list) and all(isinstance(r, str) for r in v),
+                 "height": lambda v: isinstance(v, list) and all(isinstance(h, (int, float)) for h in v),
+                 "minutes": lambda v: isinstance(v, dict) and all(isinstance(m, (int, float)) for m in v.values())}
+        if not data.get("id") or not all(kinds[key](value) for key, value in data.items()):
+            raise ValueError("字段不对")
+        for key in ("start", "end"):
+            if data.get(key):
+                datetime.strptime(data[key], TIME)
+        return cls(**{key: tuple(value) if isinstance(value, list) else value for key, value in data.items()})
+
+
+class RunIndex:
+    def __init__(self, root: Path | str = ROOT):
+        self.root = Path(root)
+        self.path = self.root / "index.jsonl"
+        self._lock = Lock()            # 界面线程读和记，后台线程补旧趟
+        self.version = 0               # 记一次加一，界面靠它知道要不要重新算
+        self._runs, self._newest, bad = {}, (), 0
+        self._account = account.at(self.root.parent)
+        try:
+            lines = self.path.read_bytes().splitlines()
+        except OSError:
+            lines = []
+        for line in filter(None, lines):
+            try:
+                run = Run.of(json.loads(line))
+            except ValueError:
+                bad += 1
+            else:
+                self._runs[run.id] = run
+        if bad:
+            logger.warning("每趟的索引有 %d 行读不出来，跳过了", bad)
+        self._sort()
+        self.ran_before = bool(self._runs or self._folders(""))      # 以前跑过图没有。旧趟还没补完也答得上来
+
+    def _sort(self) -> None:
+        """界面每半秒问一次「上一趟」，排好放着。"""
+        self._newest = tuple(sorted(self._runs.values(), key=lambda run: (run.start, run.id), reverse=True))
+        self._at = self._account.version
+        self._mine = tuple(run for run in self._newest if self._account.owns(run.who, run.start))
+
+    def recent(self, count: int) -> tuple:
+        """最近几趟，新的在前。只说现在这个游戏号的。"""
+        if self._at != self._account.version:                  # 换了号
+            with self._lock:
+                self._sort()
+                self.version += 1
+        return self._mine[:count]
+
+    def last(self) -> Run | None:
+        return next(iter(self.recent(1)), None)
+
+    def last_map(self) -> Run | None:
+        """最近一趟跑图的。中间去捡过蛋、去过一个地方、反复打过奇波的跳过，它们没动过那张图飞到哪了。"""
+        return next((run for run in self.recent(50) if run.route not in ASIDE), None)
+
+    def append(self, *runs: Run) -> None:
+        """记下来。同一趟再记一次就换成新的。写不进磁盘也先留在内存里，这次开着的时候照样看得到。"""
+        runs = [run if run.who else replace(run, who=account.of_run(self.root / run.id)) for run in runs]
+        with self._lock:
+            self._runs.update((run.id, run) for run in runs)
+            self._sort()
+            self.version += 1
+            self.ran_before = True
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                with self.path.open("ab+") as file:
+                    if file.tell():
+                        file.seek(-1, 2)
+                        if file.read(1) != b"\n":              # 上次断电留下半行，另起一行，不接在它后面
+                            file.write(b"\n")
+                    file.write("".join(json.dumps(run.row(), ensure_ascii=False) + "\n" for run in runs).encode("utf-8"))
+            except OSError:
+                logger.warning("每趟的索引没写进去", exc_info=True)
+
+    def fill(self, rest: float = 0.) -> int:
+        """把索引里没有的旧趟从日志补出来，返回补了几趟。只看比最新一条还新的文件夹。
+        两百趟约一两秒，放在后台线程里叫，rest 是每看完一趟歇几秒，免得软件刚打开时界面发卡。"""
+        with self._lock:
+            newest = max(self._runs, default="")
+        found = []
+        for folder in self._folders(newest):
+            time.sleep(rest)
+            run = read_run(folder)
+            if run is None:
+                continue
+            if run.ended == "error" and time.time() - (folder / "log.jsonl").stat().st_mtime < LIVE_S:
+                continue                                       # 可能还在飞
+            found.append(run)
+        if found:
+            self.append(*found)
+        return len(found)
+
+    def _folders(self, after: str) -> list:
+        try:
+            return sorted(p for p in self.root.iterdir() if FOLDER.fullmatch(p.name) and p.name > after and (p / "log.jsonl").is_file())
+        except OSError:
+            return []
+
+    def folder_since(self, start: datetime) -> str:
+        """这个时刻以后开始的那一趟，记录存在哪个文件夹。还没建就是空的。"""
+        found = self._folders((start - timedelta(seconds=1)).astimezone(BEIJING).strftime("%Y%m%d_%H%M%S"))
+        return found[-1].name if found else ""
+
+    # ---- 还要多久 ----
+    def _flown(self, region, fill) -> tuple:
+        """飞一遍这张图要几分钟，是不是量出来的：同一种飞法最近三趟的中间那个。"""
+        spent = [run.minutes[region] for run in self._newest
+                 if region in run.minutes and ((run.tail or 0) >= TAIL_MIN) == bool(fill)][:3]
+        guess = BUNDLED.get(region)
+        return (median(spent), True) if spent else (guess and guess[1 if fill else 0], False)
+
+    def _tail(self, fill) -> tuple:
+        """飞完以后补漏要几分钟。fill 是设置里最长给几分钟，0 是不补。"""
+        spent = [run.tail for run in self._newest if run.minutes and (run.tail or 0) >= TAIL_MIN][:3]
+        return (min(median(spent) if spent else TAIL, fill), bool(spent) or not fill)
+
+    def typical(self, regions, *, fill: float = 0) -> tuple:
+        """从头跑完这几张图大约几分钟，是不是量出来的。说不出来是 (None, False)。"""
+        flown = [self._flown(region, fill) for region in regions]
+        if not flown or any(minutes is None for minutes, _ in flown):
+            return None, False
+        tail, sure = self._tail(fill)
+        return round(sum(minutes for minutes, _ in flown) + tail), sure and all(sure for _, sure in flown)
+
+    def left(self, region, done: float, used: float, *, begun: float = 0., later=(), fill: float = 0, filling: float | None = None) -> tuple:
+        """还要几分钟，是不是量出来的。done 这张图飞了多少（0 到 1），used 这趟在这张图上用了几分钟，
+        begun 从多少开始飞的（接着上次跑时不是 0），later 后面还要跑的图，filling 已经补漏了几分钟（还没开始补是 None）。"""
+        tail, sure = self._tail(fill)
+        if filling is not None:
+            return max(0., tail - filling), sure
+        flown = [self._flown(name, fill) for name in (region, *later)]
+        if any(minutes is None for minutes, _ in flown):
+            return None, False
+        minutes = flown[0][0] * (1 - done)
+        if done - begun >= HABIT_UNTIL:
+            minutes = (minutes + used * (1 - done) / (done - begun)) / 2
+        return minutes + sum(more for more, _ in flown[1:]) + tail, sure and all(sure for _, sure in flown)
+
+
+# ---- 怎么结束的 ----
+FINISHED, PARTLY, REOPENED = "整图全部跑完", "整图已跑到末段", "游戏已重开"
+EGG_SUMMARY = EGGS_DONE, _ = "捡蛋结束：", "没捡完（"            # 去捡蛋的那种趟，总结是另一种写法，见 run_summary.headline
+SUMMARY = ("跑完了", "没跑完", *EGG_SUMMARY)
+
+
+def ending(lines, *, reached=None, last_reached=True) -> tuple:
+    """停下来以前说过的话（从新到旧）→ (怎么结束的, 帮忙的编号)。
+
+    不能只看总结：坐骑饿了停下来，总结写的是「跑完了，但有路段没到终点」。
+    也不能只看有没有跑到末段：后台桌面断了的那趟，每一段都跳过，照样「跑到末段」。reached 是几段到了终点，last_reached 是最后一段到没到。"""
+    partly = False
+    if any(text.startswith(EGGS_DONE) for text in lines):
+        return "done", ""                                      # 有几个没捡成也算捡完了一遍。没捡成的原因都是蛋的，不是要人帮忙
+    for text in lines:
+        if text.startswith(SUMMARY) or text in ASKS:               # 开头等他看完剧情、登录说过的，后来都过去了
+            continue
+        if FINISHED in text or PARTLY in text and last_reached:
+            return "done", ""
+        if REOPENED in text:
+            break                                              # 掉线那一次已经接回来了，更早的话不算数
+        partly = partly or PARTLY in text
+        case = classify(text)
+        if case != "other":
+            return "help", case
+    head = next((text for text in lines if text.startswith(SUMMARY)), "")
+    if head.startswith("跑完了：") or partly and reached:
+        return "done", ""
+    return ("stopped", "") if "中途停止了" in head else ("help", "other")
+
+
+WENT = re.compile(r"(?:跑完了|没跑完（.+?）)：(?:到了|没到)")          # 「去一个地方」最后那句（goto.ending）
+HEAD = re.compile(r"(?:跑完了|没跑完)[^：]*：.+?，用时 \d+ 分钟，(\d+)/(\d+) 段到了终点，(?:发现特殊奇波 (\d+) 只|这趟没发现特殊奇波)"
+                  r"(?:，有 (\d+) 个点没飞到)?")
+
+
+def head_numbers(text: str):
+    """总结那句里的数：(几段到了终点, 飞了几段, 发现几只, 漏了几个点)。不是总结返回 None。"""
+    match = HEAD.match(text)
+    return match and tuple(int(value or 0) for value in match.groups())
+
+
+# ---- 从旧日志补 ----
+STARTED = re.compile(r"(\S+) 第 (\d+)/(\d+) 段：(\S+)，\d+ 个点")
+CLOSED = re.compile(r"(\S+) 第 (\d+)/\d+ 段结束")
+LAID, EGGS_NEXT = re.compile(r"(\S+) 第 \d+/\d+ 个蛋"), "，接着去捡蛋"       # 去捡第几个蛋；整图跑完了，后面是顺便捡的
+SKIPPED = re.compile(r"跳过(\S+) 第 (\d+)/\d+ 段(?:（[^）]*）)?：(.+)")
+MARKED = re.compile(r"([^：；]+?) 第 (\d+)/\d+ 段（(未?)到段尾）")
+FINAL = ("暂停跑图", "已自动松开按键并停止", "松键未确认", "不再重试", "自动重开游戏没成功", "用完游戏重开次数")
+STOPPED = ("跑图停止：", "游戏准备暂停：")
+HEIGHTS = tuple(re.compile(rb'"%s": (-?\d+(?:\.\d+)?)' % name) for name in (b"floor_agl_m", b"visual_height"))
+
+
+def _reason(text: str) -> str:
+    """日志里天天有「被地形困住：传送脱困」这类话，只有这几种写法才是真停下来的原因。"""
+    for prefix in STOPPED:
+        if text.startswith(prefix):
+            return text.removeprefix(prefix)
+    skipped = SKIPPED.fullmatch(text)
+    return skipped[3] if skipped else text if text.startswith((FINISHED, PARTLY, REOPENED)) or any(word in text for word in FINAL) else ""
+
+
+def _events(data: bytes):
+    """(第几秒, 那句话)，和最后一行是第几秒。只认真解析有话的行，三兆的日志约二十毫秒。"""
+    events, end = [], 0.
+    lines = data.splitlines()
+    for line in lines:
+        if b'"event"' in line:
+            try:
+                row = json.loads(line)
+                events.append((float(row["t"]), str(row["event"])))
+            except (ValueError, KeyError, TypeError):
+                continue
+    for line in reversed(lines):
+        try:
+            end = float(json.loads(line)["t"])
+            break
+        except (ValueError, KeyError, TypeError):
+            continue
+    return events, end
+
+
+def read_run(folder: Path) -> Run | None:
+    """从一趟的 log.jsonl 补出那一行。没真正跑起来的返回 None，补不出的字段空着。"""
+    folder = Path(folder)
+    try:
+        data = (folder / "log.jsonl").read_bytes()
+        start = datetime.strptime(folder.name, "%Y%m%d_%H%M%S")
+    except (OSError, ValueError):
+        return None
+    events, end = _events(data)
+    begun, sizes, names, skipped, closed, marked, whole_map = {}, {}, [], set(), {}, {}, True
+    head = numbers = picked = None
+    for t, text in events:
+        if match := STARTED.fullmatch(text):
+            name, k, total = match[1], int(match[2]), int(match[3])
+            if name not in names:
+                names.append(name)
+            begun.setdefault((name, k), t)
+            sizes[name], last, whole_map = total, (name, k), whole_map and match[4].startswith("full-")
+        elif match := CLOSED.match(text):
+            closed[match[1], int(match[2])] = t
+        elif match := SKIPPED.fullmatch(text):
+            skipped.add((match[1], int(match[2])))
+        elif text.startswith("分段记录："):
+            marked |= {(name, int(k)): not missed for name, k, missed in MARKED.findall(text.removeprefix("分段记录："))}
+        elif text.startswith(SUMMARY) and head is None:
+            head, numbers = text, head_numbers(text)
+        elif text.startswith("## ") and head and not begun and text[3:] in CODES and text[3:] not in names:
+            names.append(text[3:])                             # 自己画的路线没有段号，图名只在总结里
+        elif text.endswith(EGGS_NEXT):
+            picked = t
+        elif not begun and (match := LAID.match(text)) and match[1] in CODES and match[1] not in names:
+            names.append(match[1])                             # 只去捡蛋的，总结里没有单独一行图名
+    if not begun and not head:
+        return None
+    ok = lambda key: marked.get(key, key in closed and key not in skipped)
+    regions = tuple(CODES[name] for name in names if name in CODES)
+    first = min((k for name, k in begun if name == names[0]), default=1)
+    lines = [reason for _t, text in reversed(events) if (reason := _reason(text))] + ([head] if head else [])
+    ended, why = ending(lines, reached=numbers and numbers[0], last_reached=not begun or ok(last))
+    if (ended, why) == ("help", "other"):
+        ended, why = "error", ""                               # 日志里没写为什么，不瞎猜
+    if picked is not None and begun and ok(last):
+        ended, why = "done", ""                                # 整图跑完以后，捡蛋怎么停的都不算没跑完
+    # 开头没写是哪个号的，是 1.0.8 那时候跑的：整图分的段和现在的不是一套，写出段号就会接错地方，漏掉前面几段
+    seg = last[1] if begun and b'"account"' in data else None
+    while ended != "done" and seg and {(last[0], seg), (last[0], seg - 1)} <= skipped:
+        seg -= 1                                               # 一断开，后面几段没起飞就全跳过了，要从头一个没飞成的接着
+    minutes = {}
+    for name in names if begun else ():
+        keys = [(name, k) for k in range(1, sizes[name] + 1)]
+        if name in CODES and all(key in begun and key in closed and ok(key) for key in keys):
+            minutes[CODES[name]] = round((closed[keys[-1]] - begun[keys[0]]) / 60, 1)
+    said = [text for _t, text in events]
+    height = next((sorted(map(float, rows)) for rows in (pattern.findall(data) for pattern in HEIGHTS) if len(rows) >= 20), ())
+    stamp = start.strftime(TIME)
+    return Run(id=folder.name, day=game_day(stamp), start=stamp, end=(start + timedelta(seconds=round(end))).strftime(TIME),
+               choice=(BOTH if len(regions) > 1 else names[0] if ended == "done" else "") if begun and whole_map else "",
+               regions=regions, first=first, seg=seg, total=sizes[last[0]] if begun else None, ended=ended, why=why,
+               found=numbers[2] if numbers else sum(text.startswith("发现特殊奇波 @") for text in said), missed=numbers[3] if numbers else None,
+               blocked=sum(text.startswith("被地形困住：传送脱困") for text in said),
+               reopened=sum("自动重开游戏，之后从" in text for text in said),
+               height=(round(height[len(height) // 4]), round(median(height))) if height else (),
+               frames=next((folder / "frames").glob("*.jpg"), None) is not None, minutes=minutes, whole=bool(begun) and whole_map,
+               tail=round(((end if picked is None else picked) - max(closed.values())) / 60, 1) if ended == "done" and closed else None,
+               route="eggs" if head and head.startswith(EGG_SUMMARY) else "goto" if head and WENT.match(head) else "")

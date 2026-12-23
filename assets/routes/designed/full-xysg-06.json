@@ -1,0 +1,49 @@
+{
+  "source": "planned",
+  "name": "full-xysg-06",
+  "region": "xysg",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 3784.3,
+      "y": 6184.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3964.2,
+      "y": 6233.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4348.8,
+      "y": 6419.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4102.0,
+      "y": 5779.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3604.5,
+      "y": 5476.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "残迹深涧·简易节点",
+    "data_version": "35614636"
+  }
+}

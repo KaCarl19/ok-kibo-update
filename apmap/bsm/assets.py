@@ -15,7 +15,7 @@ from xml.etree import ElementTree
 
 from PIL import Image
 
-from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS
+from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS, tile_file
 from .poi import FILES, GAME_ICON_DIR, GAME_ICON_MAX_SIZE, decode_text, point_entries, valid_point
 from .regions import FILENAME as REGION_FILENAME, decode_regions
 
@@ -65,7 +65,7 @@ def _valid(path, data):
             return ElementTree.fromstring(data).tag == "{http://www.w3.org/2000/svg}svg"
         with Image.open(BytesIO(data)) as image:
             if path.suffix == ".webp":
-                size = next((size for name, size, _ in NATIVE.values() if path.name == name), 0)
+                size = next((size for name, size, _ in NATIVE.values() if path.name == name), 256)
                 correct = image.format == "WEBP" and image.size == (size, size)
             elif path.parent.name == GAME_ICON_DIR and path.parent.parent.name == "icons":
                 correct = image.format == "PNG" and max(image.size) <= GAME_ICON_MAX_SIZE
@@ -82,6 +82,8 @@ def _valid(path, data):
 
 
 def _present(path):
+    if path.suffix == ".png":   # .404 标记不能换后缀，否则会查到瓦片头上
+        path = tile_file(path)
     try:
         return _valid(path, path.read_bytes())
     except OSError:

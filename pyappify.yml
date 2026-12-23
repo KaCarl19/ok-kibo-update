@@ -3,7 +3,7 @@ uac: true
 icon: "icons/icon.png"
 profiles:
   - name: "China"
-    git_url: "https://github.com/KaCarl19/ok-kibo-update.git"  # 作者无法用 cnb.cool（需中国实名）；国内主要靠 Mirror酱 更新包
+    git_url: "https://github.com/KaCarl19/ok-kibo-update.git"  # 装安装版的从这里更新。作者无法用 cnb.cool（需中国实名）
     admin: true
     main_script: "main.py"
     requires_python: "3.12"
@@ -11,11 +11,13 @@ profiles:
     pip_args: "--no-deps"
     use_pythonw: true
     show_add_defender: true
-    update: # update packages (package_update in build.yml): MirrorChyan first, needs the user's CDK to download
-      sources:
-        # Mirror酱 暂缓接入（2026-12-10 官方答复项目尚早），拿到 rid 后再加回 mirrorchyan 源
+    update: # 更新包，只有便携版从这里更新
+      sources: # 次序不能换：查新版只问头一个答得上来的。Mirror酱 上没传到新版时，它排前面大家就都看不到新版；下载要用户自己的 CDK，没有的人排前面也用不上
         - type: github
           repo: "KaCarl19/ok-kibo"
+        - type: mirrorchyan
+          rid: ok-kibo
+          os: win
     # PYTHONPATH: "your/default/path" # Optional, will be "" if missing
 
   - name: "Global"

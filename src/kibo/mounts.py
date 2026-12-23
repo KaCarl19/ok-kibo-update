@@ -1,6 +1,7 @@
 """骑乘轮盘的离线布局、画面判断与每格飞行参数。这里不发送输入。"""
 import json
 import hashlib
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 
 ROOT = Path("user_data/mounts")
 DIRECTIONS = ("上", "右上", "右", "右下", "下", "左下", "左", "左上")
+CENTRES = .5393, .48        # 轮盘中心在画面多高。2026-12 中旬游戏改版，整个往下挪了 64 像素（1080p），页签没动；两种都认
 USE = "使用坐骑格"
 BATCH = "逐只坐骑标定(调试)"
 SLOTS = "标定坐骑格(逗号分隔方向，空=全部橙色格)"
@@ -75,7 +77,7 @@ def load_wheel(root):
         angle = math.radians(45 * DIRECTIONS.index(name))
         # 仅允许截图中八个头像范围；错位数据不能把点击引向编辑、标签或加号。
         if not (abs(x - (.5 + .125*math.sin(angle))) < .021
-                and abs(y - (.48 - .211*math.cos(angle))) < .03):
+                and min(abs(y - (centre - .211*math.cos(angle))) for centre in CENTRES) < .03):
             raise ValueError(f"坐骑格「{name}」不在轮盘对应方向")
         slots[name] = Slot(name, x, y, "橙" in row["badges"], "绿" in row["badges"])
     name = Path(str(data.get("image", "wheel.png"))).name  # 只接受同目录文件名
@@ -129,14 +131,17 @@ def live_slots(frame):
     h, w = frame.shape[:2]
     points = ((0,-.21),(.157,-.17),(.22,0),(.157,.15),(0,.21),
               (-.157,.15),(-.22,0),(-.157,-.17))
-    slots, icons = {}, {}
-    for name, (dx, dy) in zip(DIRECTIONS, points):
-        slot = Slot(name, .5 + dx*h/w, .48 + dy, True)
-        icon = live_icon(frame, slot)
-        if icon is not None:
-            slots[name] = Slot(slot.direction, slot.x, slot.y, True, ground_badge(frame, slot))
-            icons[name] = icon
-    return slots, icons
+
+    def around(centre):
+        slots, icons = {}, {}
+        for name, (dx, dy) in zip(DIRECTIONS, points):
+            slot = Slot(name, .5 + dx*h/w, centre + dy, True)
+            icon = live_icon(frame, slot)
+            if icon is not None:
+                slots[name] = Slot(slot.direction, slot.x, slot.y, True, ground_badge(frame, slot))
+                icons[name] = icon
+        return slots, icons
+    return max(map(around, CENTRES), key=lambda found: len(found[1]))
 
 
 def wheel_open(frame):
@@ -246,21 +251,35 @@ def highlighted(frame):
         return None
     h, w = frame.shape[:2]
     radius = np.linspace(.111, .136, 8)[:, None] * h
-    scores = []
-    for i in range(8):
-        angle = np.deg2rad(i * 45 + np.arange(-10, 11, 2))
-        x = np.rint(w*.5 + radius*np.sin(angle)).astype(int)
-        y = np.rint(h*.48 - radius*np.cos(angle)).astype(int)
-        scores.append(float(np.median(frame[y, x, :3].mean(axis=2))))
-    best, second = sorted(scores, reverse=True)[:2]
-    return DIRECTIONS[scores.index(best)] if best >= 115 and best-second >= 25 else None
+
+    def around(centre):
+        scores = []
+        for i in range(8):
+            angle = np.deg2rad(i * 45 + np.arange(-10, 11, 2))
+            x = np.rint(w*.5 + radius*np.sin(angle)).astype(int)
+            y = np.rint(h*centre - radius*np.cos(angle)).astype(int)
+            scores.append(float(np.median(frame[y, x, :3].mean(axis=2))))
+        best, second = sorted(scores, reverse=True)[:2]
+        return best - second, best, DIRECTIONS[scores.index(best)]
+    gap, best, name = max(map(around, CENTRES))
+    return name if best >= 115 and gap >= 25 else None
 
 
-def flight_hud(text):
+def flight_hud(text, *, allow_short=False):
+    """只根据同帧按键提示分类。路线已确认骑乘时才接受简短的起飞或升降提示。"""
     text = "".join(text.split()).lower()
-    if "双击" in text and "起飞" in text and not any(s in text for s in ("不能起飞", "无法起飞")):
-        return "地面"
-    if "提升高度" in text or "降低高度" in text:
+    height = "提升高度" in text or "降低高度" in text
+    vertical = "上升" in text or "下降" in text
+    if "起飞" in text:
+        # OCR 可能将禁飞提示和骑乘按键拼在一起，或在过渡时同时读到空中与地面提示。
+        if height or vertical or any(s in text for s in (
+                "不能", "无法", "不可", "禁止", "不允许", "不支持", "未能", "失败",
+                "できません", "できない")):
+            return None
+        if "双击" in text or allow_short and text == "起飞":
+            return "地面"
+        return None
+    if height or allow_short and vertical:
         return "空中"
     if "退出骑乘" in text and any(s in text for s in ("跳跃", "奔跑", "疾跑")):
         return "陆行"
@@ -276,10 +295,16 @@ def read_params(root):
     file = root / "params.json"
     if not file.exists():
         return {}
-    data = json.loads(file.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict) or not all(isinstance(row, dict) for row in data.values()):
-        raise ValueError("坐骑参数文件格式错误")
-    return data
+    try:
+        data = json.loads(file.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and all(isinstance(row, dict) for row in data.values()):
+            return data
+    except ValueError:
+        pass
+    kept = file.with_name(f"params.broken-{uuid4().hex[:8]}.json")
+    logging.getLogger(__name__).warning("坐骑量过的数读不出来，收到 %s，重新量", kept.name)
+    file.replace(kept)
+    return {}
 
 
 def effective(config, row):

@@ -1,0 +1,9 @@
+[
+  {"region": "xysg", "x": 4236, "y": 5178, "reason": "大树"},
+  {"region": "fls", "x": 3930, "y": 2088, "reason": "大树"},
+  {"region": "fls", "x": 3254, "y": 6538, "reason": "石砌城墙"},
+  {"region": "xysg", "x": 6424, "y": 3818, "reason": "段首石拱"},
+  {"region": "xysg", "x": 5098, "y": 6176, "reason": "贴地岩壁"},
+  {"region": "xysg", "x": 3278, "y": 2244, "reason": "唤雷遗迹北崖"},
+  {"region": "xysg", "x": 3299, "y": 2484, "reason": "唤雷遗迹北崖"}
+]

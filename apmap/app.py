@@ -3,6 +3,7 @@ import argparse
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from contextlib import ExitStack
+from dataclasses import replace
 import logging
 import math
 from pathlib import Path
@@ -10,7 +11,7 @@ from queue import Empty, SimpleQueue
 import sys
 from tempfile import TemporaryFile
 from threading import Event, Lock, Thread, current_thread
-from time import perf_counter, sleep
+from time import perf_counter, sleep, time as wall_time
 from typing import NamedTuple
 
 import cv2
@@ -29,9 +30,9 @@ from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTE
                          pickup_text_band, read_exp)
 from bsm.overlay import intersects_roi
 from bsm.mount import (MountMonitor, MountState, detect_flight_keycaps, detect_mobile_mount_state, detect_mount_state, mount_crop,
-                       mount_from_text, mount_text_bands, mount_text_region)
+                       mount_from_bands, mount_text_bands, mount_text_region)
 from bsm.poi import FILES, POIIndex
-from bsm.locator import FOG_STATE, Matcher, SCALES, WIDE_SCALES, Tracker
+from bsm.locator import FOG_STATE, Matcher, SCALES, SEARCH_INTERVAL, WIDE_SCALES, Tracker, strong
 from bsm.mapdata import ROOT, MapData, build_maps, read_image
 
 
@@ -41,6 +42,7 @@ SEARCH_TIMEOUT_MULTIPLIER = 5
 SEARCH_TIMEOUT_GRACE = 15
 WORKER_RETRY_JOIN = .1
 POLL_EVENT_LIMIT = 64
+MANUAL_REGION_TIMEOUT = 4.
 
 
 class LiveEvents:
@@ -65,6 +67,11 @@ class LiveEvents:
                 raise Empty
             return self.pending.popitem(last=False)[1]
 
+    def pending_fallbacks(self):
+        # 重启只继承已到达的选区决定。队列可能超过一次 poll 的 64 条上限。
+        with self.lock:
+            return [payload for event, payload in self.pending.values() if event == "region_fallback"]
+
 
 def map_error_message(error):
     return f"地图文件读取失败：{error}。请完整解压到可写的普通文件夹后重试"
@@ -78,6 +85,55 @@ class TrackingSelection(NamedTuple):
     generation: int
     region: str | None
     route_only: bool = False
+
+
+class ManualRegionProbe:
+    """内置地图页的跨区试搜。外区票不进入手选区的跟踪、配对或弱定位。"""
+    def __init__(self):
+        self.owner = self.since = self.last = self.evidence = None
+        self.active = False
+        self.next_search = self.next_wide = 0.
+
+    @staticmethod
+    def home_pending(tracker):
+        return bool(tracker.candidate or tracker.temporal or tracker.local_candidate or tracker.provisional)
+
+    def sample(self, tracker, now, enabled):
+        usable = (enabled and tracker.visible and tracker.matchable and not tracker.fogged
+                  and not (tracker.anchor and not tracker.provisional))
+        if not usable or tracker is not self.owner or not 0 < now - self.last <= 1.2:
+            self.owner = tracker
+            self.since = None
+            self.active = False
+            self.evidence = None
+        self.last = now
+        if usable:
+            if self.since is None:
+                self.since = now
+            if not self.active and now - self.since >= MANUAL_REGION_TIMEOUT:
+                self.active = True
+                self.next_search = self.next_wide = now
+
+    def verify(self, vote, frame, now, captured, elapsed):
+        tracker = self.owner
+        if (not self.active or self.home_pending(tracker) or captured < self.since or not strong(vote)
+                or vote.region == tracker.region):
+            self.evidence = None
+            return None
+        # 每票用新 Tracker 执行原有当前帧复核。前两票的坐标不对外发布。
+        fresh = Tracker(tracker.matcher)
+        fresh.prepared_frame, fresh.prepared_clean = tracker.prepared_frame, tracker.prepared_clean
+        hit = fresh.verify_search(vote, frame, now, captured, None)
+        if not hit or hit.region != vote.region:
+            self.evidence = None
+            return None
+        if self.evidence is None:
+            self.evidence = Tracker(tracker.matcher)
+        self.evidence.last_search_s = elapsed
+        if self.evidence.temporal_agreement(vote, captured, True):
+            fresh.visible, fresh.matchable = True, True
+            return fresh
+        return None
 
 
 class SearchExecutor:
@@ -113,10 +169,146 @@ class SearchExecutor:
             self.thread.join()
 
 
+class LockDiagnostics:
+    """只在状态或全局结论变化时报告。冷却期内合并到最新状态。"""
+
+    interval = 5.
+    outcomes = {
+        "timeout": "超时", "error": "异常", "epoch-reset": "画面变化丢弃",
+        "stale-dropped": "过期丢弃", "verify-failed": "当前帧复核失败",
+        "weak": "弱票或分差不足", "region-pending": "跨区待确认",
+        "region-rejected": "跨区未通过", "region-confirmed": "跨区确认",
+        "paired": "配对确认", "temporal": "时序确认", "accepted": "强峰确认",
+    }
+    details = {
+        "primary": "首峰", "detail-rejected": "细节否决", "runner-up": "递补峰",
+        "inner-pair": "内圈同位待配对", "rim-conflict": "内外圈相关矛盾",
+        "no-peaks": "无峰", "scale-refined": "尺度精化", "cancelled": "已取消",
+    }
+
+    def __init__(self):
+        self.state = self.owner = self.result = None
+        self.first_loss = self.verification = None
+        self.probe = self.verify_reason = None
+        self.changed = False
+        self.next_log = -math.inf
+
+    @staticmethod
+    def number(value):
+        return f"{value:.3f}" if isinstance(value, (float, int, np.number)) else "无"
+
+    def sample(self, now, state, tracker, result=None, *, pending=False, missing_route=False,
+               capture=None, calibrating=False):
+        previous, self.state = self.state, state
+        reset = self.owner is not tracker
+        self.owner = tracker
+        if reset or state == "已定位" or not tracker.matchable:
+            self.result = self.verification = None
+        if reset or state == "已定位":
+            self.first_loss = None
+            self.probe = self.verify_reason = None
+        if state == "已定位":
+            self.changed = False
+            return
+        probe = getattr(tracker, "continuity_probe", None)
+        if isinstance(probe, tuple) and len(probe) == 4:
+            self.probe = probe
+            self.changed = True
+        if self.first_loss is None and tracker.loss_reason:
+            # 短断后马上再掉锁，限频结束时可能已进入全局搜索，保留触发时的证据。
+            self.first_loss = tracker.loss_reason, tracker.local_peak, tracker.check_peak
+        if previous != state and (previous is not None or state != "搜索中"
+                                  or missing_route or not tracker.matchable):
+            self.changed = True
+        # 不能沿用上次锁定前的全局票。新工作线程即使从未锁定也能报首个失败结论。
+        if result is not None:
+            key = (result["outcome"], result["detail"])
+            if self.result is None or key != (self.result["outcome"], self.result["detail"]):
+                self.changed = True
+            self.result = result
+            self.verification = tracker.check_peak if result["outcome"] == "verify-failed" else None
+            self.verify_reason = getattr(tracker, "verify_reason", None)
+        if not self.changed or now < self.next_log:
+            return
+        self.changed = False
+        self.next_log = now + self.interval
+        reason, peak, check = self.first_loss or (
+            "跟踪器重置" if reset else "无可用锚点", tracker.local_peak, tracker.check_peak)
+        if tracker.loss_reason and reason != tracker.loss_reason:
+            reason += f"（当前{tracker.loss_reason}）"
+        if missing_route:
+            reason = "路线地图未加载"
+        veto = "未执行" if peak is None else "是" if peak.rejected else "否"
+
+        def review(hit):
+            if hit is None:
+                return "无"
+            return (f"{self.number(hit.score)}/{self.number(hit.correlation)}"
+                    + ("首峰否决" if hit.rejected else "首峰通过"))
+
+        search = "等待结果" if pending else "未执行"
+        if self.result:
+            r = self.result
+            conclusion = self.outcomes.get(r["outcome"], "未确认")
+            if r["outcome"] == "weak" and r["score"] is None:
+                conclusion = "无候选"
+            search = (f"{conclusion}/"
+                      f"{self.details.get(r['detail'], '无复核结果')} "
+                      f"区域={r['region'] or '自动'} 分数={self.number(r['score'])} "
+                      f"分差={self.number(r['margin'])} 耗时={r['elapsed_ms']:.0f}毫秒")
+            if r["outcome"] == "verify-failed":
+                search += f" 当前帧复核峰/相关={review(self.verification)}"
+                search += f" 失败条件={self.verify_reason or '未知'}"
+        if self.probe is not None:
+            search += " 续接候选分数/分差/细节相关=" + "/".join(self.number(v) for v in self.probe[:3])
+            search += f"（{self.probe[3]}）"
+            self.probe = None
+        circle = getattr(capture, "circle", None)
+        source = getattr(capture, "circle_source", None)
+        source = {"cache": "缓存", "manual": "手动", "prior": "先验圆", "band": "圆环",
+                  "hough": "霍夫", "default": "默认框"}.get(source, "未知")
+        radius = self.number(circle[2] if isinstance(circle, (list, tuple)) and len(circle) == 3 else None)
+        status = "有圆" if radius != "无" else "无圆"
+        if calibrating:
+            status += "（本拍校准）"
+        # ok-script 的文件处理器挂在 ok 上，根日志不会反向传给它。
+        logging.getLogger("ok.apmap").info(
+            "定位诊断 状态=%s 初始原因=%s 可见=%s 雾占比=%s 可用占比=%s "
+            "局部峰=%s 细节相关=%s 跟踪否决=%s 复核峰/相关=%s 全局=%s 校准圆=%s 半径=%s 来源=%s",
+            state, reason, "是" if tracker.visible else "否", self.number(tracker.fog_ratio),
+            self.number(tracker.usable_ratio), self.number(peak.score if peak else None),
+            self.number(peak.correlation if peak else None), veto, review(check), search, status, radius, source)
+
+
+class _KiboSamples:
+    """内置地图只用相邻的独立画面投票。恢复定位可重新处理本拍。"""
+
+    def __init__(self):
+        self.region = None
+        self.previous = None
+
+    def changed_region(self, region):
+        if region is None:
+            return False
+        old, self.region = self.region, region
+        if old is not None and old != region:
+            self.previous = None
+            return True
+        return False
+
+    def fresh(self, frame, located):
+        current = located, frame.shape, frame.tobytes()
+        if current == self.previous:
+            return False
+        self.previous = current
+        return True
+
+
 class LiveWorker:
     def __init__(self, hz, region, *, capture_factory=None, include_pois=True):
         self.include_pois = include_pois
         self.capture_factory = capture_factory
+        self.route_detail = None
         self.events = LiveEvents()
         self.selection = SimpleQueue()
         self.stop = Event()
@@ -405,11 +597,17 @@ class LiveWorker:
                 shutdown.callback(executor.shutdown, wait=False, cancel_futures=True)
             self._track(capture, matcher, executor, replace_executor)
 
+    def request_landing_prior(self, generation, region, x, y):
+        # 换代与先验同一条消息，避免先验被前一个航段取走。
+        self.selection.put((generation, region, True, (x, y, perf_counter())))
+
     def _track(self, capture, matcher, executor, replace_executor):
         generation, region, route_only = self.tracking_selection
+        probe = ManualRegionProbe()
         tracker = None
         epoch = 0
         outcomes = deque(maxlen=20)
+        diagnostics = LockDiagnostics()
         next_wide = 0
         scope = None
         last_frame = None
@@ -429,40 +627,60 @@ class LiveWorker:
         sweep = SweepSampler(capture, self.events)
         sweep.reset_request = self.mount_reset
         kibo_monitor = special_kibo.SpecialKiboMonitor()
+        kibo_samples = _KiboSamples()
+        alert_search_until = -1.
+        alert_shortcuts = 0
+        # 只有内置地图持久化标点，独立地图仍使用原有提醒流程。
+        tracks = special_kibo.IconTracks() if not self.include_pois else None
         kibo_template = None
         kibo_scaled = {}
         next_screen_probe = 0
+        reacquire_until = -1.
         next_kibo_sample = 0
         kibo_enabled = None
         capture_health = capture_api.CaptureHealth()
         while not self.stop.is_set():
+            last_result = outcomes[-1] if outcomes else None
             refreshed = self.reload_requested()
             if refreshed:
                 self.tracking_maps = refreshed
                 matcher = Matcher(refreshed, cancelled=self.stop.is_set)
                 tracker = None
                 epoch += 1
-            start = perf_counter()
+            landing = None
             try:
                 while True:
-                    self.tracking_selection = TrackingSelection(*self.selection.get_nowait())
+                    request = self.selection.get_nowait()
+                    self.tracking_selection = TrackingSelection(*request[:3])
+                    landing = request[3] if len(request) == 4 else None
                     generation, region, route_only = self.tracking_selection
-                    kibo_monitor.last_ray = None
+                    kibo_monitor.reset()
+                    kibo_samples = _KiboSamples()
+                    alert_search_until = -1.
+                    alert_shortcuts = 0
+                    reacquire_until = -1.
+                    if tracks:
+                        tracks.reset()
                     tracker = None
                     epoch += 1
             except Empty:
                 pass
+            start = perf_counter()
             effective = available_region(region, matcher.levels)
             if region is not None and effective is None and missing_selection != generation:
                 self.events.put(("region_unavailable", (generation, region)))
                 missing_selection = generation
             missing_route = route_only and effective is None
+            manual = not self.include_pois and not route_only and effective is not None
             if route_only:
                 effective = region
             if tracker is None:
                 tracker = Tracker(matcher, effective)
+                if landing and route_only and not missing_route and not self.include_pois:
+                    if tracker.set_landing_prior(*landing):
+                        logging.getLogger("ok.apmap").info("先验重定位已启用，限本次落地 8 秒")
             if pending and not pending[0].done():
-                future, request_epoch, sample_time, result_scope = pending
+                future, request_epoch, sample_time, result_scope, probing = pending
                 age = start - sample_time
                 typical = sorted(search_durations)[len(search_durations) // 2] if search_durations else 0
                 if age > max(SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MULTIPLIER * typical):
@@ -472,7 +690,10 @@ class LiveWorker:
                     executor = replace_executor()
                     pending = None
                     if request_epoch == epoch and tracker.matchable:
-                        tracker.finish_search(None, sample_time, result_scope, completed=start)
+                        if probing:
+                            probe.evidence = None
+                        else:
+                            tracker.finish_search(None, sample_time, result_scope, completed=start)
             while not self.resume_sampling.empty():
                 feature = self.resume_sampling.get_nowait()
                 self.sampling_paused.discard(feature)
@@ -525,6 +746,7 @@ class LiveWorker:
                 capture.next_find = start
             try:
                 previous_circle = capture.circle
+                captured_at = wall_time()
                 frame, capture_state = capture.grab(
                     start, show_calibration,
                     defer_recovery=tracker.matchable and bool(pending or tracker.candidate))
@@ -539,12 +761,20 @@ class LiveWorker:
                 capture.is_foreground is True, snapshot[0],
                 dark_client=getattr(capture, "dark_client", False) is True)
             if capture.circle != previous_circle or capture.client_key != previous_key:
-                kibo_monitor.last_ray = None
+                reacquire_until = -1.
+                kibo_monitor.interrupt()
+                if tracks:
+                    tracks.reset()
                 tracker = Tracker(matcher, effective)
                 epoch += 1
                 last_frame = None
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
                 kibo_monitor.reset()
+                kibo_samples = _KiboSamples()
+                alert_search_until = -1.
+                alert_shortcuts = 0
+                if tracks:
+                    tracks.reset()
                 next_kibo_sample = 0
                 kibo_sample = None
             if snapshot != previous_window:
@@ -552,26 +782,136 @@ class LiveWorker:
                 self.events.put(("roi", snapshot))
             if kibo_enabled != self.special_kibo_enabled or self.special_kibo_refresh.is_set():
                 self.special_kibo_refresh.clear()
+                reacquire_until = -1.
                 kibo_enabled = self.special_kibo_enabled
                 self.special_kibo_failed = False
                 kibo_template = None
                 kibo_scaled.clear()
                 kibo_monitor.reset()
+                kibo_samples = _KiboSamples()
+                alert_search_until = -1.
+                alert_shortcuts = 0
+                if tracks:
+                    tracks.reset()
                 next_kibo_sample = 0
                 kibo_sample = None
             was_visible = tracker.visible
             was_matchable = tracker.matchable
-            fix, state, _ = tracker.step(frame, start)
+            fix, state, _ = tracker.step(frame, start, pending_global=pending is not None and pending[1] == epoch)
+            self.route_detail = ((generation, tracker.recent_detail)
+                                 if route_only and not capture_state and tracker.matchable else None)
+            if isinstance(capture, Capture) and not capture_state and state != "已定位":
+                capture.check_crop(frame, start, tracker.matchable)
+            probe.sample(tracker, start, manual and not capture_state and not calibrating)
             if not tracker.visible:
+                reacquire_until = -1.
                 kibo_monitor.interrupt()
-            if (kibo_enabled and not self.special_kibo_failed and tracker.visible
-                    and getattr(frame, "ndim", 0) == 3 and start >= next_kibo_sample):
+                if tracks:
+                    tracks.reset()
+            if (tracker.visible != was_visible or tracker.matchable != was_matchable
+                    or (pending and fix and not tracker.provisional)):
+                epoch += 1
+            if pending and pending[0].done():
+                future, request_epoch, sample_time, result_scope, probing = pending
+                try:
+                    vote, elapsed, *detail = future.result()
+                    seconds = elapsed / 1000
+                    search_durations.append(seconds)
+                    logging.debug("全图搜索 %.1f 毫秒", elapsed)
+                    if request_epoch != epoch or not tracker.matchable:
+                        outcome = "epoch-reset"
+                    elif probing:
+                        # 探测单独验票、计时。包括空票、弱票和本区第一名都不提交给本区 Tracker。
+                        if start - sample_time > min(10, max(5, 2 * SEARCH_INTERVAL + 2 * seconds)):
+                            probe.evidence = None
+                            outcome = "stale-dropped"
+                        else:
+                            confirmed = probe.verify(vote, frame, start, sample_time, seconds)
+                            outcome = "region-pending" if probe.evidence else "region-rejected"
+                            if confirmed:
+                                self.events.put(("region_fallback", (generation, region)))
+                                self.tracking_selection = TrackingSelection(generation, None)
+                                region = self.region = None
+                                tracker = confirmed
+                                kibo_monitor.reset()
+                                kibo_samples = _KiboSamples()
+                                alert_search_until = -1.
+                                alert_shortcuts = 0
+                                reacquire_until = -1.
+                                if tracks:
+                                    tracks.reset()
+                                fix, state, outcome = tracker.confirmed_fix, "已定位", "region-confirmed"
+                                epoch += 1
+                    else:
+                        tracker.last_search_s = seconds
+                        if start - sample_time > tracker.freshness:
+                            tracker.finish_search(None, sample_time, result_scope, completed=start)
+                            outcome = "stale-dropped"
+                        else:
+                            verified = tracker.verify_search(vote, frame, start, sample_time, result_scope)
+                            outcome = tracker.search_outcome
+                            if verified:
+                                fix = verified
+                                state = "已定位"
+                    outcomes.append(search_outcome(vote, elapsed, result_scope, outcome,
+                                                   detail[0] if detail else None))
+                except Exception:
+                    logging.exception("全图搜索失败")
+                    outcomes.append(search_outcome(None, (start-sample_time)*1000, result_scope, "error"))
+                    if request_epoch == epoch and tracker.matchable:
+                        if probing:
+                            probe.evidence = None
+                        else:
+                            tracker.finish_search(None, sample_time, result_scope, completed=start)
+                pending = None
+            if fix and fix.provisional and tracker.anchor is None:
+                # 同拍异步票已撤销临时锚，不能把撤销前的结果发出去。
+                fix, state = None, "搜索中"
+            if route_only and fix:
+                if state == "临时定位" or tracker.landing_until is not None:
+                    # 同拍全局否决后不能把 step 返回的旧先验再发给服务。
+                    fix = None
+                    state = "临时定位" if tracker.landing_until is not None else "搜索中"
+                elif tracker.provisional:
+                    fix = replace(fix, provisional=True)
+            state = capture_state or state
+            # 先验完本拍的异步票再判定坐标。失锁时只记短期重采期限，绝不缓存图标位置。
+            located = (fix is not None and state == "已定位" and not tracker.provisional
+                       and not fix.provisional and not calibrating and tracker.landing_until is None)
+            if tracks and located and kibo_samples.changed_region(fix.region):
+                # 自动定位可能不换代就换区。新图不继承上一区的提醒票、冷却或反馈。
+                kibo_monitor.reset()
+                tracks.reset()
+                kibo_sample = None
+                next_kibo_sample = 0
+                reacquire_until = -1.
+                alert_search_until = -1.
+                alert_shortcuts = 0
+                self.events.put(("special_kibo_region", generation))
+            sample_due = (kibo_enabled and not self.special_kibo_failed and tracker.visible
+                          and getattr(frame, "ndim", 0) == 3
+                          and (start >= next_kibo_sample or (located and start <= reacquire_until)))
+            if sample_due:
                 next_kibo_sample = start + special_kibo.DETECT_INTERVAL
+            if sample_due and tracks and not kibo_samples.fresh(frame, located):
+                # 静帧不增加命中或延长提醒冷却，仍保留恢复首拍的提前采样机会。
+                if not located and reacquire_until >= 0:
+                    reacquire_until = next_kibo_sample
+                sample_due = False
+            if located or not tracker.visible or capture_state or calibrating:
+                alert_search_until = -1.
+            if sample_due:
+                reacquire_until = -1.
                 try:
                     if kibo_template is None:
                         kibo_template = special_kibo.load_template()
-                    if fix is not None and state == "已定位" and not tracker.provisional and not calibrating:
-                        hit, score, icon = special_kibo.detect_location(frame, kibo_template, scaled_templates=kibo_scaled)
+                    ready = ()
+                    edge_observation = None
+                    if located:
+                        extra = [] if tracks else None
+                        sightings = []
+                        hit, score, icon = special_kibo.detect_location(
+                            frame, kibo_template, scaled_templates=kibo_scaled, extra=extra)
                         candidate = icon if hit else kibo_screen.rim_candidate(frame, kibo_template)
                         reading = None
                         if candidate is not None and start >= next_screen_probe:
@@ -594,76 +934,104 @@ class LiveWorker:
                             if hit:
                                 x,y,edge,source,radius = result
                                 ray = (fix.x, fix.y, angle) if edge else None
-                                self.events.put(("special_kibo_seen", (fix.region,x,y,edge,score,source,radius,ray)))
+                                observation = (fix.region,x,y,edge,score,source,radius,ray)
+                                if tracks and not edge:
+                                    sightings.append(observation)
+                                else:
+                                    if tracks:
+                                        edge_observation = observation
+                                    else:
+                                        self.events.put(("special_kibo_seen", observation))
                         else:
                             kibo_monitor.last_ray = None
+                        if tracks:
+                            # 附加峰只用小地图内部坐标，不能复用主峰对应的画面测距。
+                            for other_score, other in extra:
+                                ox, oy, rim = special_kibo.icon_to_map(
+                                    fix.x, fix.y, fix.scale, other, frame.shape[0])
+                                if not rim and not kibo_screen.clamped(frame, other):
+                                    sightings.append((fix.region, ox, oy, False, other_score,
+                                                      "小地图图标推算", 8, None))
+                            ready = tracks.confirmed(sightings, frame, start, kibo_screen.METERS_PER_PIXEL[fix.region])
+                            hit = bool(ready or edge_observation)
                     else:
                         kibo_monitor.last_ray = None
                         hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
-                    alerted = kibo_monitor.update(hit, start)
+                        if tracks:
+                            tracks.reset()
+                            if hit:
+                                reacquire_until = start + special_kibo.DETECT_INTERVAL
+                    # 没有坐标时保留原来的两次命中提醒，不能借用轨迹确认或写入标点。
+                    alerted = kibo_monitor.update(hit, start, confirmed=bool(ready))
                     kibo_sample = start, bool(hit), round(float(score), 3), alerted
+                    if tracks and not located and hit and not capture_state and not calibrating:
+                        if alerted:
+                            alert_search_until = start + 4.
+                            alert_shortcuts = 0
+                        # 只缩短失败退避，不启动额外线程、不改变搜索区域及确认门槛。
+                        if (start <= alert_search_until and alert_shortcuts < 2
+                                and tracker.matchable and pending is None and not retiring_searches
+                                and not tracker.provisional and not tracker.candidate and not tracker.temporal
+                                and not missing_route and tracker.landing_until is None
+                                and not probe.evidence and tracker.global_interval > 2 * SEARCH_INTERVAL
+                                and tracker.next_global > start + SEARCH_INTERVAL):
+                            tracker.next_global = start + SEARCH_INTERVAL
+                            alert_shortcuts += 1
                     if alerted:
                         logging.info("特殊奇波提醒 分数 %.2f", score)
+                    if tracks:
+                        # 一次性传给内置地图，避免旧观测借给无坐标提醒，换区时整批丢弃。
+                        if alerted or ready or edge_observation:
+                            self.events.put(("special_kibo_batch", (generation, start, edge_observation,
+                                                                     tuple(ready), alerted)))
+                    elif alerted:
                         self.events.put(("special_kibo", start))
                 except Exception:
                     self.special_kibo_failed = True
                     logging.exception("特殊奇波提醒出错")
-            if (tracker.visible != was_visible or tracker.matchable != was_matchable
-                    or (pending and fix and not tracker.provisional)):
-                epoch += 1
-            if pending and pending[0].done():
-                future, request_epoch, sample_time, result_scope = pending
-                try:
-                    vote, elapsed = future.result()
-                    search_durations.append(elapsed / 1000)
-                    logging.debug("全图搜索 %.1f 毫秒", elapsed)
-                    if request_epoch != epoch or not tracker.matchable:
-                        outcome = "epoch-reset"
-                    else:
-                        tracker.last_search_s = elapsed / 1000
-                        if start - sample_time > tracker.freshness:
-                            tracker.finish_search(None, sample_time, result_scope, completed=start)
-                            outcome = "stale-dropped"
-                        else:
-                            verified = tracker.verify_search(vote, frame, start, sample_time, result_scope)
-                            outcome = tracker.search_outcome
-                            if verified:
-                                fix = verified
-                                state = "已定位"
-                    outcomes.append(search_outcome(vote, elapsed, result_scope, outcome))
-                except Exception:
-                    logging.exception("全图搜索失败")
-                    if request_epoch == epoch and tracker.matchable:
-                        tracker.finish_search(None, sample_time, result_scope, completed=start)
-                pending = None
-            state = capture_state or state
             if state == FOG_STATE:
                 # A visible fogged minimap is evidence that the crop is still valid.
                 capture.last_good = start
-            capture.report(state, start)
+            detail_tracking = tracker.detail_recovery is not None and state == "已定位"
+            # 细节保持和临时续接都不写校准缓存，只有后者排除覆盖。
+            capture.report("跟踪中(弱)" if detail_tracking else state, start)
             retiring_searches = [(future, deadline) for future, deadline in retiring_searches
                                  if future.running()]
             # After the grace period one replacement may overlap a stuck search.
             can_search = (not retiring_searches or
                           (len(retiring_searches) == 1 and start >= retiring_searches[0][1]))
-            if (tracker.matchable and (not fix or tracker.provisional)
-                    and pending is None and can_search and not missing_route and tracker.search_due(start)):
-                scope = tracker.search_region
-                recovery_probe = self.recovery_region in matcher.levels and scope in (None, self.recovery_region)
-                if recovery_probe and scope is None:
-                    scope = self.recovery_region
-                self.recovery_region = None
-                wide = ((tracker.provisional or start - capture.last_good >= 10)
-                        and start >= next_wide and not (tracker.candidate or tracker.temporal))
+            idle = (tracker.matchable and (not fix or tracker.provisional)
+                    and pending is None and can_search and not missing_route)
+            home_due = idle and tracker.search_due(start)
+            home_pending = probe.active and probe.home_pending(tracker)
+            if home_pending:
+                probe.evidence = None
+            probe_due = (idle and not home_due and not home_pending
+                         and probe.active and start >= probe.next_search)
+            if home_due or probe_due:
                 scales = SCALES
-                if wide or recovery_probe:
-                    next_wide = start + 9
-                    scales = WIDE_SCALES
-                elif tracker.candidate and tracker.candidate[0].scale not in SCALES:
-                    scales = (*SCALES, tracker.candidate[0].scale)
-                future = executor.submit(timed_search, matcher, frame, scope, scales,
+                if probe_due:
+                    scope = None
+                    probe.next_search = start + SEARCH_INTERVAL
+                    if start - capture.last_good >= 10 and start >= probe.next_wide and not probe.evidence:
+                        probe.next_wide = start + 9
+                        scales = WIDE_SCALES
+                else:
+                    scope = tracker.search_region
+                    recovery_probe = self.recovery_region in matcher.levels and scope in (None, self.recovery_region)
+                    if recovery_probe and scope is None:
+                        scope = self.recovery_region
+                    self.recovery_region = None
+                    wide = ((tracker.provisional or start - capture.last_good >= 10)
+                            and start >= next_wide and not (tracker.candidate or tracker.temporal))
+                    if wide or recovery_probe:
+                        next_wide = start + 9
+                        scales = WIDE_SCALES
+                    elif tracker.candidate and tracker.candidate[0].scale not in SCALES:
+                        scales = (*SCALES, tracker.candidate[0].scale)
+                future = executor.submit(search_with_reason, matcher, frame, scope, scales,
                                          tracker.prepared_clean)
-                pending = future, epoch, start, scope
+                pending = future, epoch, start, scope, probe_due
             if frame is not None and capture.is_foreground:
                 last_frame = frame
                 last_frame_at = start
@@ -685,18 +1053,28 @@ class LiveWorker:
                  "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)}
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
+            recordable = located and not (detail_tracking and tracker.provisional)
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0
             last_time = start
             if state != previous_state:
                 logging.info("%s", state)
                 previous_state = state
-            display_state = "正在校准小地图" if calibrating and capture_state != "抓屏失败" else state
-            self.events.put(("frame", (generation, fix, display_state, elapsed, fps, heading)))
+            # grab 已完成，能匹配的裁剪应显示实际搜索/定位状态。
+            display_state = ("正在校准小地图" if calibrating and not tracker.matchable
+                             and capture_state != "抓屏失败" else state)
+            result = outcomes[-1] if outcomes and outcomes[-1] is not last_result else None
+            diagnostics.sample(start, display_state, tracker, result,
+                               pending=pending is not None, missing_route=missing_route,
+                               capture=capture, calibrating=calibrating)
+            payload = (generation, fix, display_state, elapsed, fps, heading)
+            if getattr(self, "include_frame_source", False):
+                payload += (captured_at, not (recordable and foreground and frame is not None))
+            self.events.put(("frame", payload))
             if foreground and isinstance(capture, Capture):
                 foreground = capture.foreground_now()
             recording = self.sweep_active.is_set() and foreground
-            if not recording or not located or capture.client_key != previous_key:
+            if not recording or not recordable or capture.client_key != previous_key:
                 sweep.break_coverage()
             if not foreground or capture.client_key != previous_key:
                 sweep.reset(keep_mount=capture.client_key == previous_key)
@@ -704,9 +1082,9 @@ class LiveWorker:
             sweep.publish_ocr(recording or (foreground and auto_options[0]))
             if "刷奇波识别" not in self.sampling_paused:
                 self.sample_optional("刷奇波识别", sweep.sample, start, snapshot,
-                                     fix if located else None, generation, recording)
+                                     fix if recordable else None, generation, recording)
             self.sample_optional("自动标记", sweep.sample_auto, start, snapshot,
-                                 fix if located else None, generation,
+                                 fix if recordable else None, generation,
                                  auto_options if foreground else (False, auto_options[1]))
             image, visible = last_frame, tracker.visible
             health = (display_state, bool(foreground), bool(visible), bool(tracker.matchable),
@@ -726,6 +1104,10 @@ class LiveWorker:
                 frame_shape=list(image.shape) if getattr(image, "ndim", 0) == 3 else None,
                 frame_age_ms=round((start - last_frame_at) * 1000) if image is not None else None,
                 tracking={"matchable": bool(tracker.matchable), "located": located,
+                          "detail_rejections": getattr(matcher, "detail_rejections", 0),
+                          "detail_empty_searches": getattr(matcher, "detail_empty_searches", 0),
+                          "tracking_detail_rejections": getattr(matcher, "tracking_detail_rejections", 0),
+                          "detail_substitutions": getattr(matcher, "detail_substitutions", 0),
                           "search_pending": pending is not None, "fps": round(fps, 1),
                           "tick_ms": round(elapsed, 1), "target_hz": round(1 / self.period, 1)},
                 recognition={"sweep_enabled": self.sweep_active.is_set(),
@@ -871,10 +1253,9 @@ class SweepSampler:
             return None
         if not self.ocr.unavailable:
             # 文字读不出（地图、菜单、过场、遮挡）就保持上一状态；形状判断误报较多，只在 OCR 不可用时用。
-            for band in mount_text_bands(view, size[1]):
-                state = mount_from_text(self.ocr.recognize(band))
-                if state is not None:
-                    return state
+            state = mount_from_bands(map(self.ocr.recognize, mount_text_bands(view, size[1])))
+            if state is not None:
+                return state
             if not self.ocr.unavailable:
                 return None
         # 只能飞的坐骑：右侧「提升高度 Space / 降低高度 Ctrl」键帽在 .57h 左右，落在 mount_crop（.68h 起）之外，
@@ -919,10 +1300,16 @@ class SweepSampler:
             return
 
 
-def search_outcome(vote, elapsed, scope, outcome):
+def search_with_reason(matcher, *args):
+    # 在执行搜索的同一线程取出原因，避免当前帧局部验证或迟到的旧搜索覆盖。
+    vote, elapsed = timed_search(matcher, *args)
+    return vote, elapsed, getattr(matcher, "detail_reason", None)
+
+
+def search_outcome(vote, elapsed, scope, outcome, detail=None):
     return {"region": vote.region if vote else scope, "score": vote.score if vote else None,
             "margin": vote.margin if vote else None, "scale": vote.scale if vote else None,
-            "elapsed_ms": round(elapsed, 1), "outcome": outcome}
+            "elapsed_ms": round(elapsed, 1), "outcome": outcome, "detail": detail}
 
 
 def timed_search(matcher, frame, region, scales=SCALES, clean=None):

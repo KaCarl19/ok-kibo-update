@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 import time
 
 import cv2
@@ -28,10 +29,18 @@ TILE_REGIONS = ("xysg", "fls")
 NATIVE = {"xll": ("tex_minimap_200000.webp", 2048, 3072)}
 # 缓存只保留 1/2 和 1/8 缩小版；全分辨率直接读原始瓦片（界面放大、手机网页、离线工具都这样取）。
 LEVELS = (2, 8)
+# 同一格可以有两种瓦片：png 是原来的，webp 是 tools/build_base_map.py 从游戏原图切的。靠前的先用。
+# 换底图就是把两个对调；旧瓦片删掉以后，不对调也会用新的。
+TILE_SUFFIXES = (".webp", ".png")
 
 
 def tile_pixel(x, y, px=0, py=0):
     return ((x + 16) * 256 + px, (y + 16) * 256 + py)
+
+
+def tile_file(path):
+    """这一格真正该读的文件。path 照旧写 x_y.png，读瓦片的几处就都不用改。"""
+    return next((p for suffix in TILE_SUFFIXES if (p := path.with_suffix(suffix)).is_file()), path)
 
 
 def read_tile(path):
@@ -43,7 +52,7 @@ def read_tile(path):
 
 @lru_cache(maxsize=64)
 def _read_tile(path):
-    image = read_image(path)
+    image = read_image(tile_file(path))
     if image is None or image.shape != (256, 256, 3) or image.dtype != np.uint8:
         raise OSError(f"无法解码地图瓦片或尺寸不符：{path}")
     return image
@@ -59,15 +68,16 @@ def tile_paths(root, region):
 
 def _tile_entries(root, region, failures=None):
     directory = root / "tiles" / region
-    result = []
+    found = {}
     try:
         entries = os.scandir(directory)
     except FileNotFoundError:
-        return result
+        return []
     with entries:
         for entry in sorted(entries, key=lambda entry: entry.name):
             path = directory / entry.name
-            if path.suffix.lower() != ".png":
+            kind = path.suffix.lower()
+            if kind not in TILE_SUFFIXES:
                 continue
             try:
                 x, y = map(int, path.stem.split("_"))
@@ -77,17 +87,70 @@ def _tile_entries(root, region, failures=None):
                 for attempt in range(2):
                     try:
                         if entry.is_file():
-                            result.append((x, y, path, entry.stat()))
+                            found.setdefault((x, y), {})[kind] = x, y, path, entry.stat()
                         break
                     except OSError:
                         if attempt == 1 and failures is not None:
                             failures.append(path)
-    return result
+    return [next(kinds[suffix] for suffix in TILE_SUFFIXES if suffix in kinds) for kinds in found.values()]
 
 
 def cache_paths(cache, region, factor):
     stem = f"{region}_z7" + (f"_d{factor}" if factor > 1 else "")
     return cache / f"{stem}.png", cache / f"{stem}_mask.png"
+
+
+def _plain_file(png, kind):
+    """解开以后原样存着的那份。名字里带着 png 的大小和时间：png 一重做就换名字，不会读到旧的。"""
+    stat = png.stat()
+    return png.with_name(f"{png.stem}_{kind}_{stat.st_size:x}_{stat.st_mtime_ns:x}.npy")
+
+
+def _open_plain(path, shape):
+    """只对上地址，用到哪一块才算哪一块：不占提交量，内存紧时系统直接收走，不用写页面文件。"""
+    try:
+        array = np.load(path, mmap_mode="r", allow_pickle=False)
+        if array.shape != shape or array.dtype != np.uint8:
+            return None
+        with path.open("rb", buffering=0) as stream:         # 先从头读一遍（以前这时候在解 png），头一次画图就不用等硬盘
+            piece = bytearray(1 << 20)
+            while stream.readinto(piece):
+                pass
+    except (OSError, ValueError, EOFError):
+        return None
+    return np.asarray(array)
+
+
+def _save_plain(path, array):
+    """存好再打开；存不了（盘满、写不进去）就还用内存里这份。"""
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            np.save(stream, array)
+        temporary.replace(path)
+    except OSError:                      # 别的进程刚存好同一份、正开着，也会到这里：下面照样打得开
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+    opened = _open_plain(path, array.shape)
+    if opened is None:
+        logging.warning("解开的底图存不下来，这次放在内存里：%s", path)
+    return array if opened is None else opened
+
+
+def _forget_plain(png, keep):
+    """png 重做以前存的那几份。还有人开着就删不掉，下次再删。"""
+    for old in png.parent.glob(f"{png.stem}_*.npy"):
+        if old not in keep:
+            try:
+                old.unlink()
+            except OSError:
+                pass
 
 
 def ensure_native_tiles(root=ROOT / "maps", regions=None):
@@ -233,19 +296,35 @@ class MapData:
     def _load_cache(self):
         self.display = {}
         self.levels = {}
+        self.gray = {}                   # 已经转好的灰度图，定位直接用
         for factor in LEVELS:
             image, mask = cache_paths(self.cache, self.region, factor)
             size = SIZE // factor
-            bgr = read_image(image, cv2.IMREAD_UNCHANGED)
-            if bgr is None or bgr.shape != (size, size, 3) or bgr.dtype != np.uint8:
-                raise OSError(f"无法解码地图缓存：{image}")
             coverage = read_image(mask, cv2.IMREAD_UNCHANGED)
             if (coverage is None or coverage.shape != (size, size)
                     or coverage.dtype != np.uint8):
                 raise OSError(f"无法解码地图遮罩缓存：{mask}")
-            self.display[factor] = bgr
             x, y, w, h = cv2.boundingRect(coverage)
-            self.levels[factor] = (bgr[y:y+h, x:x+w], coverage[y:y+h, x:x+w], x, y)
+            inside = np.s_[y:y+h, x:x+w]
+            # 有底图的那一块多半是满的，全是 255，不用真的留着；有缺口才留，也只留那一块。
+            coverage = (np.broadcast_to(np.uint8(255), (h, w)) if h and coverage[inside].min() == 255
+                        else coverage[inside].copy())
+            bgr = gray = None
+            if factor == LEVELS[0]:      # 只有这一档大：一张图彩色 48 MB、灰度 16 MB
+                files = [_plain_file(image, kind) for kind in ("bgr", "gray")]
+                bgr, gray = _open_plain(files[0], (size, size, 3)), _open_plain(files[1], (h, w))
+            if bgr is None or factor == LEVELS[0] and gray is None:
+                bgr = read_image(image, cv2.IMREAD_UNCHANGED)
+                if bgr is None or bgr.shape != (size, size, 3) or bgr.dtype != np.uint8:
+                    raise OSError(f"无法解码地图缓存：{image}")
+                if factor == LEVELS[0] and h:
+                    _forget_plain(image, files)
+                    gray = _save_plain(files[1], cv2.cvtColor(bgr[inside], cv2.COLOR_BGR2GRAY))
+                    bgr = _save_plain(files[0], bgr)
+            if gray is not None:
+                self.gray[factor] = gray
+            self.display[factor] = bgr
+            self.levels[factor] = (bgr[inside], coverage, x, y)
 
     @property
     def image(self):

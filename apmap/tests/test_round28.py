@@ -71,12 +71,14 @@ class Round28Tests(unittest.TestCase):
         self.assertFalse(tracker.search_due(24))
         self.assertTrue(tracker.search_due(25))
 
-    def test_singleton_requires_pair(self):
+    def test_singleton_cannot_pair_without_margin(self):
         singleton = locator.Matcher.best([locator.Fix("xysg", 100, 200, 1.74, .95)])
         self.assertIsNone(singleton.margin)
         tracker = locator.Tracker(Mock())
         self.assertIsNone(tracker.offer_global(singleton, 1))
-        self.assertEqual(tracker.offer_global(singleton, 2), singleton)
+        self.assertIsNone(tracker.offer_global(singleton, 2))
+        self.assertIsNone(tracker.candidate)
+        self.assertIsNone(tracker.anchor)
 
     def test_stale_calibration_bypasses_cache_tries_default_and_hough(self):
         with (patch.object(capture, "load", return_value={"calibration": {}}),

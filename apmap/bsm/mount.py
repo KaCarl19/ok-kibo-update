@@ -1,5 +1,6 @@
 """骑乘状态识别：基于游戏右下角技能栏与按键胶囊特征。"""
 from dataclasses import dataclass
+import re
 
 import cv2
 import numpy as np
@@ -95,6 +96,27 @@ def mount_from_text(text):
     if "轮盘" in t or "乘轮" in t or "开启" in t or "启骑" in t:
         return MountState(False)
     return None
+
+
+# 单独一行「骑乘」：站在地上，按 T 就骑。骑着的时候这一行是「退出骑乘」。前面紧挨着别的汉字的不算：「迟出骑乘」是「退出骑乘」认错了
+ON_FOOT = re.compile(r"(?<![\u4e00-\u9fff])骑乘(?!轮)")
+
+
+def mount_from_bands(texts):
+    """从上往下一条一条看，看准了就停，后面的不再认。
+    只看到「提升高度 Space」「降低高度 Ctrl」不算数，还要往下看一条：12-23 实机，下了坐骑以后游戏有时还留着这两行，
+    软件一直当还骑着，打一整场都不知道自己在哪。下面那行是「骑乘」就是站着，是「退出骑乘」、认不清的照旧当骑着。"""
+    hovering = False
+    for text in texts:
+        state, t = mount_from_text(text), (text or "").replace(" ", "")
+        if "退出" in t or "出骑" in t:
+            return MountState(True)
+        if ("space" in t.casefold() or hovering) and ON_FOOT.search(t):
+            return MountState(False)
+        hovering |= state is not None and state.mounted
+        if state is not None and not hovering:
+            return state
+    return MountState(True) if hovering else None
 
 
 def detect_flight_keycaps(frame_bgr, height):

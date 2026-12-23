@@ -14,7 +14,7 @@ GAME_PREFIX = "AzurPromilia"
 GAME_EXES = [GAME_PREFIX + suffix + ".exe" for suffix in ("", "JP", "TW", "HK", "Global", "KR", "EN", "SEA")]
 JAPANESE_PAID = tuple("ショップ 課金 课金 購入 购入 チャージ ガチャ スカウト 月パス マンスリー パック 有償 有偿".split())
 PAID_WORDS = tuple("商城 充值 购买 支付 礼包 月卡 通行证 抽卡 抽取 祈愿 招募 唤星 星石 钻石 代币兑换 首充 累充 储值 续费 ¥ ￥".split()) + JAPANESE_PAID
-PRICE = re.compile(r"[¥￥元$€£]\s*\d+(?:\.\d+)?|NT\$\s*\d+|\d+(?:\.\d+)?\s*(?:円|圆|元(?![素纪单宵旦])|USD|CNY|RMB|TWD|JPY|HKD)", re.I)
+PRICE = re.compile(r"[¥￥元$€£₩￦]\s*\d+(?:\.\d+)?|(?:NT\$|KRW)\s*\d+|\d+(?:\.\d+)?\s*(?:[円圆](?![滚腹月流毛満满熟])|元(?![素气件纪单宵旦])|USD|CNY|RMB|TWD|JPY|HKD|KRW|원(?![가-힣]))", re.I)
 UNKNOWN = {"hint_unknown": "飞行和骑乘提示", "map_title": "地图标题", "teleport_panel": "传送面板",
            "world_map": "世界地图", "toast": "限制提示条", "wheel": "骑乘轮盘", "esc_menu": "主菜单",
            "paid_screen": "商城、充值及抽卡", "hud": "大世界界面",
@@ -25,6 +25,17 @@ PHRASES = {
     "キボに乗る": "骑乘", "マウント管理（長押し）": "开启骑乘轮盘 长按", "キボとスターリンク": "星结奇波",
     "エモート": "动作表情", "キボを呼び戻す": "唤回奇波", "編成": "编队", "マウント": "坐骑",
     "乗りもの": "载具", "タップしてホイールを編集": "点击编辑轮盘", "召喚出奇波": "召出奇波",
+    # 日服玩家反馈截图 2026-12-12：飞行/骑乘提示与传送按钮。Claude
+    "高度アップ": "提升高度", "高度ダウン": "降低高度", "キボから降りる": "退出骑乘",
+    "離陸": "起飞", "を2回押す": "双击", "ワープ": "传送",
+    # 号被退出来时那个框上的字（客户端 errorCode 表，用在 kicked.py）。长句子会分成两行，只收认得准的那一截
+    "ログアウト": "退出登录", "重複ログイン": "重复登录", "他のデバイスでログイン": "已在其它设备上登录",
+    "クライアントの動作に異常が検出": "客户端行为检测异常", "クライアントに異常が検出": "客户端环境异常", "アカウントは利用停止": "账号已被封禁",
+    "利用が停止されています": "已被封禁", "速度範囲の検出に異常": "速度范围检测异常", "クライアントの加速": "客户端加速", "クライアントの不正行為": "客户端作弊",
+    "サーバーはメンテナンス中": "服务器维护中", "サーバーメンテナンス中": "服务器正在维护中", "現在ログインできません": "暂时无法登录",
+    "ゲームの更新が検出されました": "检测到游戏更新", "リソースの更新が必要": "资源需要更新", "古いサーバーバージョン": "服务器版本号过时",
+    "接続が切断されました": "已断开连接", "通信がタイムアウト": "心跳超时", "前回の接続を復元できません": "无法恢复上一次连接",
+    "メンテナンスが完了しました": "维护更新完成",
 }
 
 
@@ -101,6 +112,8 @@ def _simplified_phrases():
 def canonical(text, lang=None):
     if not text or not _cc():
         return text
+    # 半角假名和浊音符可能合并成一个字符，先统一长度再按匹配位置替换。
+    text = re.sub(r"[ｦ-ﾟ]+", lambda m: unicodedata.normalize("NFKC", m[0]), text)
     # 投票认语言要严（防国服误判），但单个框只要带假名就按日文对照转换：「芽吹の谷」「エモート」本身假名少。Claude
     if not re.search(r"[ぁ-ヺｦ-ﾟ]", text) and detect(text) not in SERVERS and lang not in SERVERS:
         # 框架按软件语言先转过简体时，「召喚出奇波」已变成「召唤出奇波」，国服不会出现这种写法，照样换成国服用词。
@@ -108,6 +121,8 @@ def canonical(text, lang=None):
             text = text.replace(source, target)
         return text
     result = _convert(text)
+    result = re.sub(r"离\s*陆\s*(?:できません|できない|不可)", "无法起飞", result)
+    result = re.sub(r"(?:無法|无法|不能|不可)\s*起\s*飞", "无法起飞", result)
     if "円" in text:
         result = re.sub(r"(\d\s*)圆", r"\1円", result)
     for exact, fuzzy, target in _patterns():

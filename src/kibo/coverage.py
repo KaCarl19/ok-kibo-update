@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 
 K_FORWARD = 1.0
+FIXED_HEIGHT_M = 30
+GROUND_SIGMA_M = 2.  # 站在地上时高度误差这么多，和 swept.py 一样
 
 
 @dataclass
@@ -66,9 +68,10 @@ def target_bound(height, region, xy, point, grid, labels):
 
 
 class Coverage:
-    """飞行用 observe_bound；observe 保留历史 100 米球，用于估算和旧录像对照。"""
-    def __init__(self, targets):
-        targets = list(targets)
+    """飞行用 observe_bound；observe 保留历史 100 米球，用于估算和旧录像对照。
+    targets 是 snap.places 给的那些，带 z 的用它当脚下高度；ground_at(x, y) 是地面多高，没有地形数据不给。"""
+    def __init__(self, targets, ground_at=None):
+        targets, self.ground_at = list(targets), ground_at
         self.estimate = None if getattr(self, "_child", False) else _Child(targets)
         self.targets = {p.id: (p.x, p.y) for p in targets}
         self.scanned = set()
@@ -79,9 +82,31 @@ class Coverage:
         self.replay = False
         self.air_seconds = self.visual_seconds = 0.
         self.visual_interval = None
+        self.carry_after = -math.inf
+        self.carried = None
+        self.fixed = None
+        self.near = None  # 按真实高度飞时：最好的估计在 100 米里看够了的，不留误差
+        self.carried_height = None
+        self.bases = {p.id: p.z for p in targets if getattr(p, "z", None) is not None}   # 目标脚下多高，按真实地形飞时用；没写的取地面
+
+    @classmethod
+    def of(cls, region):
+        """这张图的账。要扫哪些地方、地面多高，和大地图上「看过的地方」（swept.py）是同一份。"""
+        from src.kibo import snap, swept
+        try:
+            cells = swept.cells_for(region)
+        except Exception:                        # 地形读不出来也照样跑图，只是少了地面多高
+            cells = None
+        return cls(snap.places(region), cells.height if cells and cells.data is not None else None)
 
     def replay_height(self, now, airborne, recent):
         self.replay = True
+        if self.carried is None:
+            self.carried = _Child(())
+            self.carried.targets = self.targets
+        # 直接估计仍限 15 秒。仅在后 15 秒加 10 米，低空也保留固定余量。
+        self.carried_height = (recent[1] + 10 if airborne and recent and recent[1] >= 0
+                               and recent[0] > self.carry_after and 15 < now - recent[0] <= 30 else None)
         if self.visual_interval is not None:
             start, expires = self.visual_interval
             self.air_seconds += max(0., now - start)
@@ -90,9 +115,33 @@ class Coverage:
         self.visual_interval = (now, expires) if airborne else None
         return recent[1] if airborne and recent and 0 <= now - recent[0] <= 15 else None
 
+    def observe_fixed(self, now, xy, scale):
+        """回放验收专用，非飞行或定位无效传空位置。独立计时，不参与补扫。"""
+        if self.fixed is None:
+            self.fixed = _Child(())
+            self.fixed.targets = self.targets
+        self.fixed.observe(now, xy, scale, FIXED_HEIGHT_M)
+
     def replay_report(self):
         share = f"{100*self.visual_seconds/self.air_seconds:.1f}%" if self.air_seconds else "暂无飞行时间"
-        return f"全图 {len(self.targets)} 个目标，估计覆盖 {len(self.estimate.scanned | self.scanned)} 个（含上界确认），有可用视觉高度的飞行时间占比 {share}。"
+        confirmed = self.scanned
+        estimated = (self.near or self.estimate).scanned - confirmed
+        carried = self.carried_only()
+        total = len(confirmed) + len(estimated)
+        fixed = len(self.fixed.scanned) if self.fixed is not None else 0
+        return (f"全图 {len(self.targets)} 个目标，估计覆盖 {total} 个（上界确认 {len(confirmed)}，"
+                f"仅估计 {len(estimated)}）。沿用读数估计 {len(carried)} 个。"
+                f"假定离地 {FIXED_HEIGHT_M} 米的航迹覆盖 {fixed} 个（不代表实际扫到）。"
+                f"有可用视觉高度的飞行时间占比 {share}。")
+
+    def carried_only(self):
+        return self.carried.scanned - self.scanned - (self.near or self.estimate).scanned if self.carried else set()
+
+    def covered(self):
+        """跑完不用再去补的：确认扫到的，加上按最好的估计看够了的。边上那几米确认不了，可为它专门再飞一趟不值得。
+        一直不知道真实高度的，后一半按离地 30 米估。"""
+        guess = self.near or self.fixed
+        return self.scanned | guess.scanned if guess is not None else set(self.scanned)
 
     def observe(self, now, xy, scale, height, estimated=None):
         if self.estimate is not None:
@@ -101,14 +150,52 @@ class Coverage:
 
     def observe_bound(self, now, xy, scale, height, estimated, region, grid, labels):
         self.estimate.observe(now, xy, scale, estimated)
+        if self.carried is not None:
+            self.carried.observe(now, xy, scale, self.carried_height if estimated is None else None)
+        if self.near is not None:
+            self.near.since.clear()              # 这一拍不知道真实高度，或者没认出位置
+        if height == 0. and xy is not None and self.ground_at is not None and (z := self.ground_at(*xy)) is not None:
+            # 站在地上：脚下多高查得到，别把崖上的当成和自己一样高
+            self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * GROUND_SIGMA_M))
+            return
         self._observe(now, xy, scale, height, 96, 5,
-                      lambda point: target_bound(height, region, xy, point, grid, labels))
+                      lambda key: target_bound(height, region, xy, self.targets[key], grid, labels))
 
-    def interrupt(self):
+    def observe_exact(self, now, xy, scale, z, sigma, estimated, ground_at):
+        """按真实地形飞：角色的绝对高度 z（误差 sigma）和每个目标脚下多高都知道，直接算三维距离。
+        误差按两倍放宽，仍在扫描范围里才算确认扫到；不放宽的另记在 near 里。"""
+        self.estimate.observe(now, xy, scale, estimated)
+        if self.carried is not None:
+            self.carried.observe(now, xy, scale, self.carried_height if estimated is None else None)
+
+        self.ground_at = self.ground_at or ground_at
+        self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * sigma))
+        if self.near is None:
+            self.near = _Child(())
+            self.near.targets = self.targets
+        self.near._observe(now, xy, scale, 0., 100, 0, lambda key: self._apart(key, z, 0.))
+
+    def _apart(self, key, z, spare):
+        """高度 z 和这个目标脚下差多少米，加上误差余量；不知道它脚下多高是 None。"""
+        if key not in self.bases:
+            self.bases[key] = self.ground_at(*self.targets[key])
+        return None if self.bases[key] is None else abs(z - self.bases[key]) + spare
+
+    def invalidate_carry(self, now):
+        self.carry_after = max(self.carry_after, now)
+        self.carried_height = None
+        if self.carried is not None:
+            self.carried.since.clear()
+
+    def interrupt(self, now=None):
+        if now is None:
+            now = self.visual_interval[0] if self.visual_interval else self.previous
+        self.invalidate_carry(now if now is not None else -math.inf)
         self.visual_interval = None
         self.since.clear()
-        if self.estimate is not None:
-            self.estimate.since.clear()
+        for book in (self.estimate, self.fixed, self.near):
+            if book is not None:
+                book.since.clear()
 
     def _observe(self, now, xy, scale, height, radius, error, bound_at=None):
         if self.previous is None or not 0 <= now-self.previous <= 1.5:
@@ -126,7 +213,7 @@ class Coverage:
             if d*d + height*height > radius*radius:
                 self.since.pop(key, None)
                 continue
-            h = bound_at(point) if bound_at else height
+            h = bound_at(key) if bound_at else height
             if h is None or d*d + h*h > radius*radius:
                 self.since.pop(key, None)
             elif now-self.since.setdefault(key, now) >= 1.5:
@@ -134,9 +221,11 @@ class Coverage:
                 self.scanned.add(key)
 
     def rows(self):
-        est = self.estimate.scanned if self.estimate is not None else set()
+        carried = self.carried_only()
+        guess = self.near or self.estimate
+        est = guess.scanned if guess is not None else set()
         return [dict(id=k, x=p[0], y=p[1], status="SCANNED" if k in self.scanned else
-                     "ESTIMATED" if k in est else "UNSCANNED")
+                     "ESTIMATED" if k in est else "CARRIED" if k in carried else "UNSCANNED")
                 for k,p in self.targets.items()]
 
 

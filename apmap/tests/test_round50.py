@@ -1,4 +1,5 @@
 """Round 50 palette and desktop interaction regressions."""
+import gc
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
@@ -49,6 +50,11 @@ class DesktopTests(unittest.TestCase):
     check_callbacks = smoke.UISmokeTests.check_callbacks
     dispatch = smoke.UISmokeTests.dispatch
     flush_geometry = smoke.UISmokeTests.flush_geometry
+
+    @classmethod
+    def tearDownClass(cls):
+        # 在 Tk 主线程回收控件引用环，避免后续 HTTP 测试线程触发 Tk 析构。
+        gc.collect()
 
     def test_pill_release_cancel_and_disabled(self):
         clicked = []
@@ -148,6 +154,8 @@ class DesktopTests(unittest.TestCase):
         self.win = ui.MapWindow(self.root, config.load(), self.worker, smoke.FakeLan,
                                 smoke.FakeHotkey(), smoke.FakeHotkey())
         self.root.report_callback_exception = lambda *error: self.errors.append(error)
+        if self.root.minsize() != (round(widgets.px(580)), round(widgets.px(620))):
+            self.skipTest("屏幕太小，软件把最小窗口缩到了屏幕以内，这时本来就摆不全（GitHub 的打包机是 1024×768）")
         self.check_tab_layout()
 
     def check_tab_layout(self):

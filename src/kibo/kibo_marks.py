@@ -1,22 +1,62 @@
-"""按北京时间游戏日保存小地图特殊奇波标点。"""
-from datetime import datetime
+"""按北京时间游戏日保存小地图特殊奇波标点。
+
+标点的 x、y 永远是认出来的原始坐标；对到了哪个刷新点、准坐标、可能是哪几种奇波在 snap 里。约定见 docs/spec/special-kibo.md。
+"""
+from collections import deque
+from datetime import date, datetime
 import json
+import logging
 from statistics import median
 from copy import deepcopy
-from math import hypot, sin, cos, radians
+from math import floor, hypot, inf, sin, cos, radians, isclose
 from pathlib import Path
 from threading import Lock, RLock
 import time
 from uuid import uuid4
 
+from apmap.bsm.fsutil import replace as replace_file
 from apmap.bsm.render import METERS_PER_PIXEL
 from apmap.bsm.sweep import sweep_day_key
 from src.kibo.records import BEIJING
 
+logger = logging.getLogger(__name__)
 MERGE_M = 40
+LEGACY_PAIR_M = 25
+# 只在小于近邻间距一半的范围内沿用刚见过的目标。不可把 40 米归档半径当作跟踪半径。
+RECENT_STEP_M = 5
+RECENT_SECONDS = 3
+CROSSED, CROSSED_M = "小地图多方位交会", 12      # 只看到过方向、但几条方向线交得这么准的，也去对刷新点
+AGAIN_S = 10             # 隔了这么久才又看到（或又飞近），算新的一次
+PASS_M, PASS_S, PASS_GAP_S = 60, 3, 1.5           # 从多近飞过、看了多久都没再看到，就说多半看错了；两拍隔太久从头数
+LIKELY = 10              # 没近处看准过的，看到过这么多眼才算像真的。只闪过一两眼的几乎都是看错（12-22 那天 8 条）
+LINES = 4                # 眼数不够，但有这么多条方向线交得准、又正好落在一个刷新点上，也算
+HELD = 4096              # 还没认准是哪个游戏号的时候，最多攒这么多眼。每秒最多八眼，够攒好几分钟
+
+
+def review_legacy(marks):
+    """旧档没有逐帧时间和同屏关系。只把弱证据降为待复核，保留原始 ID 和所有观测。"""
+    candidates = [m for m in marks if not m.get("verified_frames") and not m.get("restored")
+                  and not m.get("edge") and m.get("source") == "小地图图标推算"
+                  and m.get("precise_hits", 0) and "first" in m and "last" in m]
+    for m in candidates:
+        if (m["precise_hits"] <= 3 and not m.get("rays")
+                and m["last"] - m["first"] > 3):
+            m["review"] = "历史零散命中"
+            continue
+        # 旧逻辑会先选最近的边缘推算点，再将它提升成第二颗星。仅折叠时间有
+        # 交集、均有边缘历史且命中次数明显悬殊的旧候选，保留重新分辨的机会。
+        for other in candidates:
+            if (other is m or other["region"] != m["region"] or not other.get("rays")
+                    or not m.get("rays") or other["precise_hits"] < 4*m["precise_hits"]
+                    or min(other["last"], m["last"]) <= max(other["first"], m["first"])):
+                continue
+            if hypot(m["x"]-other["x"], m["y"]-other["y"])*METERS_PER_PIXEL[m["region"]] <= LEGACY_PAIR_M:
+                m["review"] = "历史近邻待复核"
+                break
 
 
 class KiboMarks:
+    snapper = None               # 把坐标对到刷新点的函数，和 snap.fix 一样；没有就不对
     _shared = None
     _shared_lock = Lock()
 
@@ -24,41 +64,101 @@ class KiboMarks:
     def shared(cls):
         with cls._shared_lock:
             if cls._shared is None:
-                cls._shared = cls()
+                from src.kibo import snap
+                cls._shared = cls(snapper=snap.fix)
             return cls._shared
 
-    def __init__(self, path=Path("user_data/kibo_marks.json"), clock=time.time):
+    def __init__(self, path=Path("user_data/kibo_marks.json"), clock=time.time, snapper=None):
         self.path = Path(path)
         self.clock = clock
+        self.snapper = snapper
         self.lock = RLock()
         self.version = 0
+        self._held = None            # 还没认准现在是哪个游戏号：看到的先攒在这里
+        self._read()
+
+    def _read(self):
         self.saved = {}
+        self._frame = None
+        self._claimed = set()
+        self._recent_precise = {}
         try:
             self.data = json.loads(self.path.read_text(encoding="utf8"))
             if not isinstance(self.data, dict) or not isinstance(self.data.get("marks"), list):
                 raise ValueError("标点存档格式错误")
             self.data.setdefault("deleted", [])
+            self._loaded_day = True
         except (OSError, ValueError):
-            self.data = dict(day=self._day(clock()), marks=[], deleted=[])
+            self.data = dict(day=self._day(self.clock()), marks=[], deleted=[])
+            self._loaded_day = False
         self.ensure_day()
+        review_legacy(self.data["marks"])
+        for mark in self.data["marks"]:       # 旧档没有刷新点，读进来时补上
+            self._place(mark)
+
+    # ---- 换游戏号，见 account.py ----
+    def save(self):
+        """换号之前，把还没写进磁盘的存下来。"""
+        with self.lock:
+            self._save()
+
+    def reload(self):
+        """换了游戏号，存档已经是另一个号的了，重新读。"""
+        with self.lock:
+            self._read()
+            self.version += 1
+
+    def hold(self):
+        """说不准现在是哪个号：看到的先攒着，不记进存档。"""
+        with self.lock:
+            if self._held is None:
+                self._held = deque(maxlen=HELD)
+
+    def release(self) -> list:
+        """认准了：攒着的照当时看到的时刻补记。返回其中确认了的，长期记录也要补。"""
+        with self.lock:
+            held, self._held = self._held or (), None
+            seen = [self.observe(*sight, **more) for sight, more in held]
+            return list({mark["id"]: mark for mark in seen if mark and is_confirmed(mark)}.values())
 
     @staticmethod
-    def _day(now):
-        return sweep_day_key(datetime.fromtimestamp(now, BEIJING))
+    def _day(now: float) -> str:
+        # 与寻踪按同一整秒换日，避免 04:00 前的最后一拍提前清空标记。
+        return sweep_day_key(datetime.fromtimestamp(floor(now), BEIJING))
+
+    @staticmethod
+    def _older(day, previous):
+        """只比较有效游戏日。损坏的旧日期不能阻止恢复。"""
+        if not isinstance(previous, str) or day >= previous:
+            return False
+        try:
+            return date.fromisoformat(day) < date.fromisoformat(previous)
+        except ValueError:
+            return False
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf8")
-        temp.replace(self.path)
+        try:
+            replace_file(temp, self.path)
+        except PermissionError:             # 内存里还在，下次存的时候一起写进去；抛出去会连累正在收的那一拍定位
+            logger.warning("今天的特殊奇波标记没存下来，文件被别的程序占着，下次再存")
 
     def ensure_day(self, now=None):
         with self.lock:
             day = self._day(self.clock() if now is None else now)
-            if self.data.get("day") == day:
+            previous = self.data.get("day")
+            if previous == day:
+                return False
+            # 新建且未落盘的空目录尚无有效日数据。已保存的空目录也要防止回拨。
+            if self._older(day, previous) and (self.version or getattr(self, "_loaded_day", True)):
                 return False
             self.data = dict(day=day, marks=[], deleted=[])
             self.saved.clear()
+            self._claimed.clear()
+            self._recent_precise.clear()
+            self._frame = None
             self.version += 1
             self._save()
             return True
@@ -68,18 +168,103 @@ class KiboMarks:
         with self.lock:
             self.ensure_day()
             return [deepcopy(m) for m in self.data["marks"] if (region is None or m["region"] == region)
-                    and (include_suspect or is_confirmed(m))]
+                    and not m.get("doubt") and not m.get("same_as") and (include_suspect or is_confirmed(m))]
+
+    def likely(self, region=None):
+        """没近处看准过、但像真的（is_likely）。地图上写「可能还有」，跑图最后专程飞过去看一眼。"""
+        return [m for m in self.marks(region, include_suspect=True) if is_likely(m)]
 
     def suspect_count(self, region=None):
         with self.lock:
             self.ensure_day()
             return sum(1 for m in self.data["marks"] if (region is None or m["region"] == region)
-                       and not is_confirmed(m))
+                       and not m.get("doubt") and not is_confirmed(m))
 
-    def observe(self, region, x, y, edge, now=None, *, source=None, radius=None, ray=None):
+    def doubted(self, region=None):
+        """多半看错了的：不显示、不计数，原因在 doubt 里，restore 能找回来。"""
         with self.lock:
-            now = self.clock() if now is None else now
+            self.ensure_day()
+            return [deepcopy(m) for m in self.data["marks"] if m.get("doubt") and (region is None or m["region"] == region)]
+
+    def recheck(self, passes):
+        """拿飞过的轨迹核对只在边上看到过的那些，返回新认定看错了几条。passes 见 judge。"""
+        passes = [list(flight) for flight in passes]
+        with self.lock:
+            self.ensure_day()
+            found = [(m, why) for m in self.data["marks"] if not m.get("doubt") and (why := judge(m, passes))]
+            for m, why in found:
+                m["doubt"] = why
+            if found:
+                self.version += 1
+                self._save()
+            return len(found)
+
+    def _place(self, mark):
+        """对到刷新点。同一个点上有两条的是同一只（同一只有时会同时画出两个图标），只算最早看到的那条。"""
+        if self.snapper is None:
+            return
+        crossed = mark.get("source") == CROSSED and mark.get("radius", 55) <= CROSSED_M
+        if is_confirmed(mark) and mark.get("precise_hits") or crossed:
+            got = self.snapper(mark["region"], [*mark.get("arrivals", ()), (mark["x"], mark["y"])])
+            if got.get("id") or not (mark.get("snap") or {}).get("id"):      # 已经对上的，不因为它走动几步就撤回
+                mark["snap"] = got
+        first = {}
+        for m in sorted(self.data["marks"], key=lambda m: m.get("first", 0)):
+            m.pop("same_as", None)
+            point = m["region"], (m.get("snap") or {}).get("id")
+            if point[1] and is_confirmed(m) and first.setdefault(point, m["id"]) != m["id"]:
+                m["same_as"] = first[point]
+
+    def _priority(self, mark, x, y, distance, now, edge, frame_key):
+        # 归档坐标是多帧中位数，移动时有滞后。只用本次会话的精确帧延续短轨迹。
+        previous = self._recent_precise.get(mark["id"])
+        if not edge and frame_key is not None and previous and is_confirmed(mark):
+            t, px, py = previous
+            step = hypot(px - x, py - y) * METERS_PER_PIXEL[mark["region"]]
+            # 地图像素换算恰好 5 米时可能有浮点舍入误差。
+            within_step = step <= RECENT_STEP_M or isclose(step, RECENT_STEP_M, rel_tol=0., abs_tol=1e-9)
+            if 0 <= now - t <= RECENT_SECONDS and within_step:
+                return (0, step, distance)
+        return (2 if not edge and not is_confirmed(mark) else 1, distance, 0)
+
+    def next_sighting(self, sightings, frame_key):
+        """同帧先处理有短轨迹或最近旧点的峰，每次认领后重算剩余匹配。"""
+        with self.lock:
+            now = self.clock()
             self.ensure_day(now)
+
+            def rank(i):
+                region, x, y, edge = sightings[i][:4]
+                best = (3, 0, 0)
+                for mark in self.data["marks"]:
+                    if mark["region"] != region or (self._frame == frame_key and mark["id"] in self._claimed):
+                        continue
+                    distance = hypot(mark["x"] - x, mark["y"] - y) * METERS_PER_PIXEL[region]
+                    if distance <= MERGE_M:
+                        best = min(best, self._priority(mark, x, y, distance, now, edge, frame_key))
+                # 等距时只稳定顺序，不能从分数推断身份。
+                return best, x, y
+
+            return min(range(len(sightings)), key=rank)
+
+    def observe(self, region, x, y, edge, now=None, *, source=None, radius=None, ray=None,
+                frame_key=None):
+        with self.lock:
+            # 显式 now 是观测时刻，不能用一条迟到的观测倒拨或提前切换整个文件。
+            wall = self.clock()
+            now = wall if now is None else now
+            if type(now) not in (int, float) or now < 0:
+                return None
+            if self._held is not None:
+                self._held.append(((region, x, y, edge, now), dict(source=source, radius=radius, ray=ray, frame_key=frame_key)))
+                return dict(id="", region=region, x=x, y=y, edge=edge, first=now, last=now, hits=1, precise_hits=0, review="还没认准是哪个游戏号")
+            self.ensure_day(wall)
+            try:
+                day = self._day(now)
+            except (OSError, OverflowError, ValueError):
+                return None
+            if day != self.data["day"] or self._day(wall) != day:
+                return None
             def distance(m):
                 if region != m["region"]:
                     return float("inf")
@@ -87,7 +272,19 @@ class KiboMarks:
 
             if any(distance(m) <= MERGE_M for m in self.data["deleted"]):
                 return None
-            mark = min(self.data["marks"], key=distance, default=None)
+            if self._frame != frame_key:
+                self._frame = frame_key
+                self._claimed.clear()
+                self._recent_precise = {k: v for k, v in self._recent_precise.items()
+                                        if 0 <= now - v[0] <= RECENT_SECONDS}
+            eligible_marks = [m for m in self.data["marks"] if distance(m) <= MERGE_M
+                              and (edge or m["id"] not in self._claimed)]
+            # 先延续已确认的移动目标；不能让更近的边缘候选抢走它的下一次精确观测。
+            def priority(m):
+                return self._priority(m, x, y, distance(m), now, edge, frame_key)
+
+            mark = min(eligible_marks, key=priority, default=None)
+            observed = now, x, y
             source = source or ("小地图边缘方向" if edge else "小地图图标推算")
             radius = radius or (55 if edge else 8)
             changed = True
@@ -104,7 +301,7 @@ class KiboMarks:
                     ahead = (dx * sin(angle) - dy * cos(angle)) * scale
                     side = abs(dx * cos(angle) + dy * sin(angle)) * scale
                     return side if 0 < ahead <= 150 and side <= max(15, radius) else None
-                hits = [(on_ray(m), m) for m in self.data["marks"]]
+                hits = [(on_ray(m), m) for m in self.data["marks"] if not m.get("doubt")]
                 hits = [h for h in hits if h[0] is not None]
                 if hits:
                     mark = min(hits, key=lambda h: h[0])[1]
@@ -126,12 +323,14 @@ class KiboMarks:
                         if crossing and crossing[2] < radius:
                             x, y, radius = crossing
                             source = "小地图多方位交会"
-                if radius <= previous_radius * 1.25 and (mark["edge"] or not edge):
-                    mark["best_radius"] = min(previous_radius, radius)
+                # 边缘交会的半径可能小于带高差的近处测量。首次非边缘命中必须替换推算坐标。
+                promoted = bool(mark["edge"] or mark.get("review")) and not edge
+                if promoted or (radius <= previous_radius * 1.25 and (mark["edge"] or not edge)):
+                    mark["best_radius"] = radius if promoted else min(previous_radius, radius)
                     samples = mark.get("samples", [[mark["x"], mark["y"]]])
                     qualities = mark.get("sample_radii", [previous_radius]*len(samples))
                     eligible = [(r, point) for r,point in zip(qualities, samples)
-                                if r <= mark["best_radius"]*1.25 and not (mark["edge"] and not edge)]
+                                if r <= mark["best_radius"]*1.25 and not promoted]
                     # 保留最好的九次观测，同精度优先保留新观测。
                     eligible.insert(0, (radius, [x,y]))
                     best = sorted(eligible, key=lambda sample: sample[0])[:9]
@@ -143,6 +342,25 @@ class KiboMarks:
                 mark["hits"] += 1
                 mark["last"] = now
                 changed = prior != (mark["x"], mark["y"], mark["edge"], mark.get("source"), mark.get("radius"))
+            if mark.pop("doubt", None):
+                changed = True                  # 又看到了，重新当线索
+            if not edge:
+                # 图标一开始停在刷新点正中，奇波加载出来以后才跟着它走，所以每次飞近时的第一眼最准，单独留着
+                if now - mark.get("near_at", -inf) >= AGAIN_S:
+                    if "arrivals" not in mark:
+                        mark.pop("snap", None)          # 以前只是几条方向线交出来的，看准了就重新对
+                    mark["arrivals"] = [*mark.get("arrivals", ()), [observed[1], observed[2]]][-8:]
+                mark["near_at"] = now
+            point = (mark.get("snap") or {}).get("id")
+            self._place(mark)
+            changed = changed or point != (mark.get("snap") or {}).get("id")
+            if not edge and frame_key is not None:
+                self._claimed.add(mark["id"])
+                self._recent_precise[mark["id"]] = observed
+                if not mark.get("verified_frames"):
+                    mark["verified_frames"] = True
+                    mark.pop("review", None)
+                    changed = True
             self.version += 1
             if changed or now - self.saved.get(mark["id"], float("-inf")) >= 2:
                 self._save()
@@ -154,19 +372,41 @@ class KiboMarks:
             self.ensure_day()
             for mark in self.data["marks"]:
                 if mark["id"] == mark_id:
-                    self.data["deleted"].append(mark)
-                    self.data["marks"].remove(mark)
+                    gone = [mark, *(m for m in self.data["marks"] if m.get("same_as") == mark_id)]    # 一起算一只的一起删
+                    self.data["deleted"] += gone
+                    self.data["marks"] = [m for m in self.data["marks"] if m not in gone]
                     self.saved.pop(mark_id, None)
+                    self._recent_precise.pop(mark_id, None)
                     self.version += 1
                     self._save()
                     return True
             return False
 
 
+    def restore(self, mark_id):
+        """撤销删除，或者把认定看错了的找回来，只管这一只。今天没有这一只就什么都不动，返回 False。"""
+        with self.lock:
+            self.ensure_day()
+            gone = [*self.data["deleted"], *(m for m in self.data["marks"] if m.get("doubt"))]
+            mark = next((m for m in gone if mark_id and m.get("id") == mark_id), None)
+            if mark is None:
+                return False
+            if mark in self.data["deleted"]:
+                self.data["deleted"].remove(mark)
+                self.data["marks"].append(mark)
+            if any([mark.pop("review", None), mark.pop("doubt", None)]):
+                mark["restored"] = True        # 人亲手找回来的算确认，和全部找回一样
+            self._place(mark)
+            self.version += 1
+            self._save()
+            return True
+
     def restore_deleted(self):
         with self.lock:
             self.ensure_day()
             for m in self.data["deleted"]:
+                if m.pop("review", None):
+                    m["restored"] = True
                 if "id" not in m:
                     # 旧黑名单仅存坐标，恢复时标明原始时间与精度未知。
                     now = self.clock()
@@ -174,9 +414,38 @@ class KiboMarks:
                              edge=True, source="旧版删除记录恢复（原精度未知）", restored=True,
                              radius=55, best_radius=55, samples=[[m["x"], m["y"]]])
                 self.data["marks"].append(m)
+                self._place(m)
             self.data["deleted"].clear()
             self.version += 1
             self._save()
+
+
+def peek(path, now) -> list:
+    """别的游戏号今天确认了的几只。只看，不写那边的文件；不是今天的、读不出来的当没有。"""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf8"))
+        return [m for m in data["marks"] if is_confirmed(m) and not m.get("doubt") and not m.get("same_as")] if data["day"] == KiboMarks._day(now) else []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def joined(old, new):
+    """同一个游戏号分两份记的标记合成一份。不是同一天的只要新的那天；同一天的以 old 为准，离得近的是同一只，不再加。"""
+    if old["day"] != new["day"]:
+        return max(old, new, key=lambda one: one["day"])
+    have = [*old["marks"], *old.get("deleted", ())]
+
+    def same(a, b):
+        points = [(m.get("snap") or {}).get("id") for m in (a, b)]
+        if a["region"] != b["region"]:
+            return False
+        if a.get("id") and a["id"] == b.get("id"):
+            return True
+        if all(points):
+            return points[0] == points[1]
+        return hypot(a["x"] - b["x"], a["y"] - b["y"]) * METERS_PER_PIXEL[a["region"]] <= MERGE_M
+
+    return {**old, **{key: [*old.get(key, ()), *(m for m in new.get(key, ()) if not any(same(m, n) for n in have))] for key in ("marks", "deleted")}}
 
 
 def intersect(rays, scale):
@@ -203,10 +472,53 @@ def intersect(rays, scale):
     return (x, y, max(8, 2*max(errors))) if max(errors) < 10 else None
 
 
+def judge(mark, passes):
+    """只在小地图边上看到过、后来从旁边飞过又没看到的，返回「多半看错了」和原因；说不准就返回空。
+
+    passes：飞过的几趟，每趟是按时间排好的 [(几时, 图, x, y, 小地图看不看得见), ...]，几时和标记的 last 用同一个钟。
+    真的奇波到了几十米内一定会画出图标，所以看了几秒都没有，就不是它。
+    """
+    if is_confirmed(mark) or mark.get("precise_hits") or "last" not in mark:
+        return ""
+    # 只有一个方向的，标的位置本身就可能差几十米，要飞得更近才算数
+    reach = PASS_M - max(0, mark.get("radius", 55) - CROSSED_M)
+    scale = METERS_PER_PIXEL[mark["region"]]
+    for flight in passes:
+        since = before = None
+        for t, region, x, y, clear in flight:
+            if (not clear or region != mark["region"] or t < mark["last"] + AGAIN_S
+                    or hypot(x - mark["x"], y - mark["y"]) * scale > reach):
+                since = None
+                continue
+            if since is None or t - before > PASS_GAP_S:
+                since = t
+            before = t
+            if t - since >= PASS_S:
+                return f"多半看错了：只在小地图边上看到过，后来又从它 {reach:.0f} 米以内飞过，没再看到"
+    return ""
+
+
+def flown(folder):
+    """一趟跑图记录 → judge 要的轨迹。认出了位置、小地图没被云雾盖住，才算看得见。没有日志的当没飞过。"""
+    from src.kibo import swept
+    start, log = swept.started(Path(folder).name), Path(folder) / "log.jsonl"
+    if start is None or not log.is_file():
+        return []
+    rows = ((row, swept.reading(row)) for row in swept.rows(log))
+    return [(start.timestamp() + tick[0], tick[1], *(tick[2] or (None, None)), tick[2] is not None and not row.get("cloud"))
+            for row, tick in rows if tick]
+
+
 def is_confirmed(mark):
     """主人 2026-12-10 实地核对：精确命中过的 7/7 都对，只有边缘推算（precise_hits=0）的 7/7 都不对。
     玩家手动恢复的删除记录视为确认。"""
-    return mark.get("precise_hits", 0) > 0 or bool(mark.get("restored"))
+    return bool(mark.get("restored") or (not mark.get("review") and mark.get("precise_hits", 0) > 0))
+
+
+def is_likely(mark):
+    """没确认，但几个方向交在一处：看了很多眼的，或者眼数不多、可是那一处正好是个刷新点的。"""
+    return (not is_confirmed(mark) and mark.get("source") == CROSSED and mark.get("radius", 55) <= CROSSED_M
+            and (mark.get("hits", 0) >= LIKELY or len(mark.get("rays") or ()) >= LINES and bool((mark.get("snap") or {}).get("id"))))
 
 
 def recent_mark(state, store=None):

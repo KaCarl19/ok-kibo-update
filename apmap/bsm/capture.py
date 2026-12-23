@@ -16,6 +16,8 @@ from .calibrate import (calibrate_cloud_minimap, calibrate_minimap, clipped_roi,
 from . import config
 from .config import load, save_calibration
 from .mount import mount_crop
+from .locator import (FOG_LIMIT, MIN_USABLE_FRACTION, base_mask, clean_mask, fog_mask,
+                      minimap_visible, normalized, visibility_quadrants)
 
 DPI_AWARENESS_RESULT = None
 REFERENCE_ROI = (40, 20, 350, 310)
@@ -368,6 +370,7 @@ class Capture:
         self.client_key = None
         self.circle = None
         self.check_cache = False
+        self.retry_cache = False
         self.logged_calibration = None
         self._window_snapshot = (None, None, None)
         settings = load()
@@ -456,12 +459,46 @@ class Capture:
     def foreground_now(self):
         return bool(self.hwnd and foreground() == self.hwnd)
 
+    def check_crop(self, frame, now, matchable):
+        """找不到地图位置不等于裁剪失效。保留扩尺度搜索用的 last_good。"""
+        if self.cloud or self.circle_source == "manual" or frame is None:
+            return
+        if not matchable:
+            # 首帧可能正在加载。先记下疑点，不能直接触发下一拍校准。
+            if self.circle_source == "cache" and now == self.last_good:
+                self.retry_cache = True
+            return
+        self.retry_cache = False
+        # 保护默认框的短间隔重校，不推迟失锁 10 秒的正常恢复。
+        if now - self.last_good >= 10:
+            return
+        quadrants = visibility_quadrants(frame)
+        if min(quadrants) >= .40 and sum(quadrants) / 4 >= .70:
+            # 默认框也能读到完整圆环。只保护最近的观测，不保存猜测圆。
+            self.next_calibration = max(self.next_calibration, min(now + 1., self.last_good + 10))
+            self.recovery_index = 0
+
+    def _default_matchable(self, client):
+        # 错缓存可能永远看不到圆。用当前默认框独立判断 HUD 是否已经回来。
+        roi = scaled_roi(*client)
+        if (not roi or min(roi["width"], roi["height"]) < 1
+                or self.occluded(**roi) or not self._roi_visible(roi)):
+            return False
+        frame = normalized(self._grab(roi))
+        if not minimap_visible(frame):
+            return False
+        area = np.count_nonzero(base_mask())
+        fog = fog_mask(frame)
+        return (np.count_nonzero(fog) < FOG_LIMIT * area
+                and np.count_nonzero(clean_mask(frame, fog)) >= MIN_USABLE_FRACTION * area)
+
     def report(self, state, now):
         if self.client_key is None:
             return
         if state == "已定位" or state.startswith("跟踪中"):
             self.last_good = now
         if state == "已定位":
+            self.retry_cache = False
             self.recovery_index = 0
             if self.circle is not None and not self.cloud and self.circle_source != "manual":
                 width, height = self.client_key[1:3]
@@ -513,6 +550,11 @@ class Capture:
         if recover:
             self.recovery_index += 1
             if mode == 1:
+                # 1080p 等分辨率的先验圆和默认框逐像素相同。切换标签会
+                # 无端重建 Tracker，清掉时序票并作废在途搜索。真错框仍轮换。
+                client = left, top, width, height
+                if capture_roi(*client, self.circle) == capture_roi(*client, None):
+                    return
                 self.circle = None
                 self.circle_source = "default"
                 self.check_cache = False
@@ -650,6 +692,7 @@ class Capture:
             self.client_key = (*key, None)
             self.last_good = now
             self.check_cache = False
+            self.retry_cache = False
             self.logged_calibration = None
             same_geometry = old_key is None or old_key[3:5] == key[3:5]
             cached = self.calibration.get(size) if not cloud and same_geometry else None
@@ -691,6 +734,11 @@ class Capture:
                 logging.info("小地图校准: %s manual -> 中心(%.0f,%.0f) 半径%.0f", self.client_size(), *manual)
         recover = now - self.last_good >= 10
         recovery_due = max(self.next_calibration, self.last_good + 10)
+        if (manual is None and self.circle_source == "cache" and self.retry_cache
+                and not recover and now >= self.next_calibration and self.is_foreground
+                and self._default_matchable(client)):
+            self.check_cache = True
+            self.retry_cache = False
         if manual is not None:
             calibrate = False
         elif recover:

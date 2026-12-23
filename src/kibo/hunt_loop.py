@@ -1,0 +1,1522 @@
+"""群落循环的流程：选好的群落轮着打，认出特殊奇波立刻停手，再按设置提醒或捕捉，最后把档位调回去。
+
+这里只决定下一步做什么。看画面、飞、调档、打、投卡都由端口（Port）做，本模块不碰键鼠，也没有任何付费的步骤。
+攻击只有一个出口 _hit()：同一拍刚看过画面、三个信号都看清了没有特殊奇波，才打一小段。
+状态图、端口怎么接、第一次实机怎么验，见 docs/spec/hunt.md。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+from math import ceil, dist, floor, inf
+from pathlib import Path
+from typing import NamedTuple, Protocol
+
+from .hunt_plan import Meter, clock, leg, span
+from .records import BEIJING, game_day
+
+TIERS = ("初之星溯", "启之星泉", "跃之星涌", "莹之星洄", "灵之星流", "幽之星洋", "恒之星渊")   # 从低到高，第 1 到 7 档
+KINDS = ("异色", "闪光", "星彩", "闪光异色", "闪光星彩")
+SOME = "特殊"                          # 看得出是特殊奇波，分不清是哪一种
+UNSURE = "?"                           # 这个信号没看清
+SCHEMA = 1
+ERRORS = 3                             # 端口连着出几次错就不再硬撑
+NEAR_M = 50.                           # 离一只说好不管的特殊奇波这么近，就不在那里开打
+FLEES = 3                               # 跑开几回还甩不掉才收工，一回里自己会试两次
+STALL_S = 3.                           # 两眼之间隔了这么久，是电脑或者画面卡住了：没在看，不能算「看不清」，也不算在打。平时最多两秒看一眼
+SAME_M = 15.                           # 大地图上两个标记离这么近，当同一只
+
+logger = logging.getLogger(__name__)
+ROTATE = ("travel", "rest", "watch", "fight")          # 只有这几段算「在刷」，计入用时
+BUSY = ("travel", "watch", "fight", "leave")           # 一圈忙了多久算这几段；等重生的不算
+BEFORE = ("read", "marks", "lower")                    # 还没开刷。这时候冒出特殊奇波也要先管它，别急着调档
+STILL = ("check", "ask", "paused", "clean", "done")    # 这几段里按暂停没有意义
+HIDDEN = "碰过它以后看不到它了，说不准是走了，还是变成了敌人、头上没有标记"
+DRAWN = "刚才打架时看到的它，走回来看不到了，说不准是走了，还是被带进来打、头上没有标记"
+NOWHERE = "能打的几处旁边都有还没处理完的特殊奇波，没有地方可以打了"
+OLD = "碰到今天早先标过的那只"
+BESIDE = "旁边还有一只特殊奇波，现在看不到它的标记，先跑开一次，再回来找它"
+# 每件要花时间的事：(最多等几秒, 一共试几次)。都是建议值，实机后再改
+JOBS = {"read_tier": (60., 3), "set_tier": (60., 3), "go": (240., 2), "retreat": (40., 2), "locate": (40., 2),
+        "throw": (300., 1), "revive": (90., 2), "reconnect": (900., 1), "dismiss": (15., 2), "home": (40., 2)}
+# 画面不对时：(找端口做什么, 告诉用户什么, 没弄好时说什么)
+FIXES = {"down": ("revive", "角色倒下了，先复活", "角色倒下了，没能自己复活"),
+         "lost": ("reconnect", "掉线了，先重新进游戏", "掉线以后没能回到游戏"),
+         "popup": ("dismiss", "有个窗口挡着，先看能不能关", "有个窗口我不敢替你点，请你看一眼，处理好以后再点继续"),
+         "other": ("home", "现在不在大世界，先回去", "没认出现在是什么画面，请回到大世界，再点继续")}
+
+
+def tier_number(text):
+    """大地图左上角按钮上的字 → 第几档。认错一个字也行，头尾两个字指向不同的档就不猜。"""
+    name = "".join(ch for ch in str(text or "") if "\u4e00" <= ch <= "\u9fff")
+    found = [n for n, tier in enumerate(TIERS, 1) if tier in name] or [
+        n for n, tier in enumerate(TIERS, 1) if len(name) == 4 and (tier[0] == name[0] or tier[-1] == name[-1])]
+    return found[0] if len(found) == 1 else None
+
+
+# ---- 端口：外面要提供的能力 ----
+
+@dataclass(frozen=True)
+class Look:
+    """一眼看到的东西。没看清的填「?」或 None，不许猜成没有。"""
+    frame: float                       # 这张画面是什么时候截的，和 now() 同一个钟
+    minimap: str = ""                  # 小地图圆里的特殊标记：空是看清了没有；五种名字之一；SOME；UNSURE
+    guide: str = ""                    # 屏幕边上的引导，同上
+    head: str = ""                     # 头顶标记，同上
+    edge: int | None = 0               # 小地图圆边上有几个特殊箭头（指着别处的）；None 是没看清
+    place: tuple | None = None         # 眼前这只大概在哪（世界米），看不出就 None
+    scene: str = "world"               # world 大世界、page 我们自己打开的页面或加载、down、lost、popup、user 用户在操作、other
+    fighting: bool | None = False
+    hp: float | None = 1.              # 正在打的那个人的血量，0 到 1；队伍打不下去了填 0
+    targets: int | None = 0            # 面前还站着几只认准的普通目标；None 没认准
+    counted: tuple | None = None       # (第几场, 这一场打倒了几只, 一共看到过几只)。端口自己数着的才填，不填就照 targets 少了几只算
+    why: str = ""                      # 打不下去（targets 填 None）或者要停下等人（scene 填 user）的缘故，直接给用户看
+    hurt: bool = False                 # 这一场打着过没有：要打的掉过血，或者倒过
+    high: bool = False                 # 打不下去是因为它们飞得太高，近战够不着
+    old: bool = False                  # 眼前这只今天开刷之前就标过，不是刷出来的
+
+    @property
+    def found(self):
+        """三个信号命中一个就算。能说出是哪一种的优先。"""
+        hits = [s for s in (self.head, self.guide, self.minimap) if s and s != UNSURE]
+        return next((s for s in hits if s in KINDS), SOME if hits else "")
+
+    @property
+    def clear(self):
+        """三个信号都看清了、都没有，才算没有。"""
+        return self.minimap == self.guide == self.head == "" and self.edge is not None
+
+
+@dataclass(frozen=True)
+class Result:
+    ok: bool
+    value: object = None
+    note: str = ""                     # set_tier 用 cooling（冷却，value 是还要等几秒）、locked（没解锁）；别的是给用户看的缘故
+    # throw 的 value 是 capture_hands.Outcome 的每一样，任务已经停了的多一样 over；没能动手的 ok 是假，value 填 untouched
+
+
+@dataclass(frozen=True)
+class Question:
+    key: str
+    text: str
+    options: tuple
+
+
+class Port(Protocol):
+    """每一项的输入输出和怎么算成功，写在 docs/spec/hunt.md。"""
+    def now(self) -> float: ...
+    def look(self) -> Look: ...
+    def strike(self) -> None: ...      # 打一小段（不超过 0.3 秒），只打锁定的普通目标
+    def cease(self) -> None: ...       # 立刻停手：攻击、手上正做的事、我方奇波
+    def release(self) -> None: ...     # 松开全部按键
+    def start(self, name: str, **args) -> None: ...    # 开始 JOBS 里的一件事，自动取代上一件
+    def poll(self) -> Result | None: ...               # 还在做返回 None
+    def weigh(self, high: int) -> tuple: ...           # 调到第 high 档再抓，(把握还够不够, 两边的好处坏处一句话)
+    def over(self, target: str) -> None: ...           # 用户自己把它抓到了：用卡的账上，同一处以后再出来的从头数
+    def notify(self, text: str) -> None: ...
+    def ask(self, question: Question) -> None: ...     # 用户选了以后调 HuntLoop.reply()
+    def save(self, doc: dict) -> None: ...             # 存检查点；返回时必须已经写到盘上
+
+
+@dataclass(frozen=True)
+class Rules:
+    """用户的设置。默认都往保守里取。"""
+    risk_ok: bool = False              # 勾过「我已了解键鼠模拟的封号风险」
+    explained: bool = False            # 看过第一次使用的说明
+    swept: bool | None = None          # 今天凌晨 4 点后两张图扫过没有；None 是查不到
+    leftover: int = 0                  # 今天发现了还没抓的特殊奇波
+    on_special: str = "remind"         # remind 只提醒，capture 自动捕捉
+    after: str = "stop"                # 处理完一只以后：stop 停，continue 接着刷
+    tiers: bool = True                 # 要不要动大世界档位。新号还没有这个功能的写假：不读也不调
+    low: int | None = None             # 刷的时候用第几档；None 用计划里定的，默认是能选的最低档
+    high: int | None = None            # 抓的时候用第几档；None 用原来那一档
+    raise_first: bool = False          # 先调高再抓。怪的等级跟着涨，多半更难抓（capture.md），所以默认就在打的那一档抓
+    hp_floor: float = .35
+    hours: float = 3.                  # 最多刷多久
+
+
+@dataclass(frozen=True)
+class Limits:
+    """各处等多久（秒）、几次就停。都是建议值，实机后再改。"""
+    beat: float = .2                   # 看信号、开打时多久看一眼
+    beat_go: float = 1.
+    beat_rest: float = 2.
+    fresh: float = .35                 # 画面超过这么旧，不能拿来决定开打
+    settle: float = 2.                 # 开打前要连续这么久看清没有特殊奇波：信号会比奇波晚出来一会儿
+    blur: float = 1.5                  # 中间糊一下不超过这么久，不算断；糊的那一眼照样不打
+    watch: float = 20.                 # 到了以后一直看不清，最多等多久
+    unsure: float = 5.                 # 打到一半一直看不清，多久就撤
+    grace: float = 60.                 # 刚到点还没重生，再等多久
+    fight: float = 150.                # 一群最多打多久
+    retry: float = 300.                # 跳过的群落隔多久再来
+    confirm: float = 8.                # 连续这么久看清没有它，才算不在了
+    confirm_max: float = 40.
+    linger: float = 10.                # 抓走以后标记可能还会留一会儿，过了这么久还在才算另一只
+    cooling: float = 60.               # 调档冷却没写要多久时，隔多久再试
+    coolings: int = 10
+    skips: int = 3                     # 连续几处没打成就停
+    downs: int = 2                     # 连续倒下几次就停
+    fixes: int = 3                     # 同一处同一种岔子最多处理几次
+    halves: int = 2                    # 档位只读到一半的，最多再读几次
+    rounds: int = 3                    # 一只特殊奇波最多走回去抓几回。用几张卡由卡包管（capture_plan.Purse）
+    calm: float = 40.                  # 碰过的那只看不到标记，等它消了气、标记又冒出来，最多等这么久再去问用户。真的要多久没量过
+
+
+class Share(NamedTuple):
+    """单子上一系自己的账，给界面、给说话用。"""
+    name: str                          # 「苗鸡一系」
+    spots: int                         # 轮着去的有几处是它的
+    kills: int                         # 打倒了几只
+    about: bool                        # 有一处和别的系住在一起，那里打倒的是照平均几只分的
+    found: int                         # 在它那几处出过几只特殊奇波。说不准是哪一系的不算在里面，一共几只看 HuntLoop.found
+    per_hour: float                    # 预计每小时打几只
+    mean_s: float                      # 预计平均多久出一只特殊奇波
+
+    @property
+    def ahead(self):
+        few = f"每小时约打 {self.per_hour:.{0 if self.per_hour >= 10 else 1}f} 只"
+        return few + (f"、约 {span(self.mean_s)}出一只" if self.mean_s < inf else "、照概率表出不了特殊奇波")
+
+
+@dataclass
+class _Job:
+    name: str
+    args: dict
+    started: float
+    tries: int = 1
+    coolings: int = 0
+    wait_until: float = 0.
+
+
+class Store:
+    """检查点存成一个小文件：先写旁边的临时文件再换过去，断电也不会剩半截。"""
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def load(self):
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+            return doc if isinstance(doc, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save(self, doc):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        part = self.path.with_suffix(".part")
+        with open(part, "w", encoding="utf-8", newline="\n") as out:
+            json.dump(doc, out, ensure_ascii=False, indent=1)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(part, self.path)
+
+
+# ---- 流程 ----
+
+class HuntLoop:
+    """用法：loop = HuntLoop(plan, port, rules, saved=Store(...).load())；
+    反复 wait = loop.step()，等 wait 秒再来，返回 None 就是结束了。reply、stop、pause、resume 可以从界面线程调。"""
+
+    def __init__(self, plan, port, rules=Rules(), *, saved=None, limits=Limits()):
+        self.plan, self.port, self.rules, self.limits = plan, port, rules, limits
+        doc = saved if isinstance(saved, dict) and saved.get("schema") == SCHEMA else {}
+        self.ledger = self._ledger(doc.get("ledger"), port.now())
+        self.run, self.meter, self.parts = self._resume(doc.get("run"), self.day_of(port.now()))       # parts：不止一系的，一系一份账，照平均分的会带小数
+        self.tour = plan.without(self.run["out"])            # 去掉先不去的那几处，这会儿真在转的
+        self.phase, self.question, self.message = "check", None, ""
+        self.errors, self.trouble = 0, ""                    # 端口抛过几次异常、最近一次是什么
+        self.tier = self.low = self.high = None              # 现在第几档（None 没读过）、刷的档位、抓的档位
+        self._swept = rules.swept is True
+        self._passed, self._answer, self._checked = set(self.run["passed"]), None, False
+        self._quit, self._hold, self._gone, self._held_at = 0, False, "", 0
+        self._why, self._options = "你按了停止", ()           # 为什么要停；上一次看清的、能选的几档
+        self._balk, self._stuck, self._told = "", "", set()  # 上一次没读成、没调成档位的缘故；抓到一半被打断时画面停在哪；哪几处说过今天不去
+        self._doing, self._fixing, self._fixes = None, None, Counter()
+        self._cleaning, self._keep, self._retreated, self._tried = "", False, False, False
+        self._half = 0                                       # 只读到现在是第几档、没看到能选哪几档，连着几次了
+        self._skips, self._blocked, self._arrows, self._no_marks, self._begun = 0, 0, None, False, False
+        self._hurt, self._weak, self._got = False, 0, 0      # 这一处打着过没有；连着几处打着了、没打倒；这一处打倒了几只
+        self._fled = 0                                       # 这一回跑开没甩掉，连着几次了
+        self._high = 0                                       # 从上一回打成到现在，有几处是飞得太高、够不着
+        self._early = None                                   # 没到重生的时候就打起来的，记着原来几时重生
+        self._failed = set()                                 # 要打的就在眼前、上次却没打成的几处：在等的是再试一次的时候，不是重生
+        self._start = self._after = self._was = None
+        self._bout, self._felled = None, 0                   # 端口说的第几场、数到打倒了几只
+        self._asked_at = 0.                                  # 上一次提问是什么时候
+        self._low = 0                                        # 还没开打，连着几眼血都太少
+        self._last, self._frame, self._fresh = None, 0., False
+        self._since = self._clear_since = self._clear_at = self._good_at = None     # 这一段从何时开始、看清了多久
+
+    @staticmethod
+    def _ledger(saved, now):
+        """跨次保存的账：先调高再抓行不行、哪张图的档位还没调回去、今天哪几个地方不许开打。残缺的那一条当没有。"""
+        saved = saved if isinstance(saved, dict) else {}
+        restore = saved.get("restore") if isinstance(saved.get("restore"), dict) else {}
+        off = saved.get("off") if isinstance(saved.get("off"), list) else []
+        return {"raise": saved.get("raise") if saved.get("raise") in ("kept", "vanished") else "unknown",
+                "off": [row for row in off if isinstance(row, dict) and type(row.get("region")) is str and isinstance(row.get("place"), list)
+                        and len(row["place"]) == 2 and all(type(v) in (int, float) for v in (*row["place"], row.get("until"))) and row["until"] > now],
+                "restore": {region: row for region, row in restore.items() if isinstance(row, dict)
+                            and row.get("original") in range(1, len(TIERS) + 1) and isinstance(row.get("ours"), list)}}
+
+    def _resume(self, saved, today):
+        """同一份计划、同一个游戏日、打多久也没改过，才接着做；存的东西对不上就从头来，不带着半截的数往下走。时长改短了再开还接着算以前的，一开始就到时间了。"""
+        parts = [Meter() for _ in self.plan.lines] if len(self.plan.lines) > 1 else []
+        fresh = {"plan": self.plan.signature, "day": today, "hours": float(self.rules.hours), "index": 0, "spot": self.plan.spots[0].key, "due": {}, "visited": [], "trialed": 0, "passed": [],
+                 "meter": asdict(Meter()), "parts": [], "downs": 0, "special": None, "known": None, "left": [], "caught": 0, "found": [], "rounds": 0, "cards": 0,
+                 "met": 0, "bare": [],                      # 碰到过几只早先标过的；这一趟走到跟前看清过、没有特殊奇波的几处
+                 "lap": None, "here": 0., "last": None, "pace": 1., "took": {}, "out": [*self.plan.later], "size": 0, "stood": {},         # 这一圈忙了几秒，头一程还没走完的是空的；这一处花了几秒；上一圈忙了几秒、是估计的几倍；最近两回各处花了几秒；先不去的几处；上一圈几处；上回走的时候各处还剩几只站着
+                 "usual": {},                               # 最近一回没打成的几处，照平常该花几秒：走得快是白捡的，下一回不一定
+                 "again": "", "beside": None}               # 刚处理完一只，还没再看一眼就停下了：接着来先看，按说好的停还是接着打；旁边另外那一只在哪
+        if isinstance(saved, dict) and "size" in saved and (saved.get("plan"), saved.get("day"), saved.get("hours", fresh["hours"])) == (fresh["plan"], today, fresh["hours"]):
+            try:
+                run = {**fresh, **saved}
+                meter, kept = Meter(**run["meter"]), [Meter(**row) for row in run["parts"]]
+                if len(kept) == len(parts) and all(type(run[k]) is type(v) for k, v in fresh.items() if v is not None):
+                    run["index"] = [s.key for s in self.plan.spots].index(run["spot"])      # 重开以后这一圈可能从别处排起，照名字找
+                    run["found"] = run["found"] if "found" in saved else [None] * run["caught"]          # 以前只记抓到几只，没记出过几只
+                    if run["special"]:                                                      # 以前的检查点没有这几样；试过的，当碰过它
+                        tried = run["special"].get("throws", 0) > 0
+                        run["special"] = {**self._fresh_marks(), "stirred": tried, "touched": tried, **run["special"]}
+                    return run, meter, kept
+            except (TypeError, ValueError):
+                pass
+        return fresh, Meter(), parts
+
+    # ---- 界面用 ----
+    @property
+    def spot(self):
+        return self.plan.spots[self.run["index"]]
+
+    @property
+    def at(self):
+        """(第几处, 一圈几处)。先不去的那几处不算。"""
+        keys = [s.key for s in self.tour.spots]
+        return keys.index(self.spot.key) + 1 if self.spot.key in keys else 1, len(keys)
+
+    @property
+    def forecast(self):
+        """按实测更新过的「从现在起还要多久」。"""
+        return self.tour.forecast.updated(self.meter)
+
+    def lap_text(self):
+        """一圈几处、几只、忙多久、在不在十分钟以内，带不进去的是哪几处。转完过一圈的照实测说。"""
+        last, size = self.run["last"], self.run["size"]
+        if last is None or size in (0, len(self.tour.spots)):
+            return self.tour.lap_text(last)
+        over = f"，超过了 {clock(self.plan.lap)}" * (last > self.plan.lap)
+        return f"上一圈 {size} 处，实测 {clock(last)}{over}。这一圈起{self.tour.lap_text(pace=self.run['pace'])}"
+
+    def status(self):
+        m, f, found = self.meter, self.forecast, self.found
+        return (f"第 {self.at[0]}/{self.at[1]} 处「{self.spot.name}」，已经打了 {m.kills} 只，"
+                f"用了 {span(m.seconds)}。到现在出过{f' {found} 只特殊奇波' if found else f'一只的机会大约 {m.so_far:.0%}'}；"
+                + (f"从现在起平均还要 {span(f.mean_s)}，九成把握要 {span(f.p90_s)}" if f.mean_s < inf else f.text()) + self._each())
+
+    @property
+    def found(self):
+        """一共出过几只特殊奇波，正等着处理的也算；今天开刷之前就标过的不算。比 lines() 里各系加起来多的，是说不准哪一系的。"""
+        return len(self._found())
+
+    def lines(self):
+        """按系分开的账 [Share, ...]，和单子上一样的顺序，去不了的不在里面。单子没分系的是空的。"""
+        found, out = self._found(), []
+        for i, line in enumerate(self.plan.lines):
+            meter = replace(self.parts[i], seconds=self.meter.seconds) if self.parts else self.meter
+            mine, ahead = [s for s in self.tour.spots if line.at(s)], self.tour.part(line).updated(meter)
+            out.append(Share(line.text, len(mine), round(meter.kills), any(line.at(s) < self.plan.wanted(s) for s in mine),
+                             found.count(i), ahead.kills_per_hour, ahead.mean_s))
+        return out
+
+    @property
+    def strays(self):
+        """总数里比各系加起来多的几只：旁边顺手打的别种。不说一句，总数和各系的加不起来。拿没取整的比：住在一起的，各系取整以后加起来会差一只。单子没分系的是 0。"""
+        return max(0, round(self.meter.kills - sum(part.kills for part in self.parts))) if self.parts else 0
+
+    def _each(self, begun=True):
+        """总的说完，再一系一系地说。只有一系的，总的就是它的。"""
+        if len(rows := self.lines()) < 2:
+            return ""
+        lost = begun and self._found().count(None)
+        return "。分开看：" + "；".join([*(f"{row.name}打了{'约' * (row.about and row.kills > 0)} {row.kills} 只、出了 {row.found} 只，{row.ahead}" if begun else
+                                    f"{row.name} {row.spots} 处，{row.ahead}" for row in rows), *([f"还有 {lost} 只说不准是哪一系的"] if lost else []),
+                                   *([f"另外顺手打了 {self.strays} 只别的"] if begun and self.strays else [])])
+
+    def _found(self):
+        """出过的特殊奇波各是第几系的，说不准的是 None。"""
+        return [*self.run["found"], *([self._whose(self.run["special"])] if self._waiting(False) else ())]
+
+    def _waiting(self, old):
+        """正等着处理的那只算不算进去：早先标过的（old）和刷出来的分开数。"""
+        now = self.run["special"]
+        return bool(now and bool(now.get("old")) == old and (now.get("seen") or now.get("here")) and not self._left_before(now))
+
+    def _old(self, look):
+        """眼前这只是不是今天开刷之前就标过的。说不出它在哪的先不定（None）。标记只认地方：那一处这一趟看过、明明没有，现在又有了，就是新刷出来的。"""
+        return None if look.place is None else look.old and not any(
+            spot.key in self.run["bare"] and dist(spot.where, look.place) <= NEAR_M for spot in self.plan.spots)
+
+    def _left_before(self, special):
+        """是说好先不管的那只：头几眼没认出来，又为它停下来问了一遍，也还是一只。"""
+        return special["place"] is not None and any(dist(special["place"], p) <= SAME_M for p in self.run["left"])
+
+    def _whose(self, special):
+        """看它在哪一处。不在这几处旁边的、那一处住着两系的、混着单子上没有的、离别种奇波的站位更近的，说不准是谁的：普通的都打，别种的也会重生。"""
+        gap, spot = self._beside(special)
+        there = {code for code, _ in spot.members} - set(self.plan.want.late)
+        mine = [i for i, line in enumerate(self.plan.lines) if there & set(line.codes)]
+        if gap > NEAR_M or len(mine) != 1 or any(dist(at[:2], special["place"]) < gap for at in self.plan.others):
+            return None
+        return None if there - set(self.plan.want.codes) else mine[0]
+
+    def _beside(self, special):
+        """这只特殊奇波离哪一处最近、隔几米。量到它们站的地方：落点离着十几二十米，两群挨得近就认错了。只知道在正打着的那一处的，就是那一处。"""
+        if special["place"] is None or special.get("guess"):
+            return next(((0., s) for s in self.plan.spots if s.key == special.get("spot")), (inf, self.spot))
+        return min(((min(dist(at[:2], special["place"]) for at in (*s.stands, (s.x, s.z))), s) for s in self.plan.spots), key=lambda row: row[0])
+
+    def reply(self, choice, key=None):
+        """用户点了哪一项。给了 key 就要和现在这一题对得上，免得旧窗口答到新问题上。返回收下没有。"""
+        question = self.question
+        if question is None or choice not in question.options or key not in (None, question.key):
+            return False
+        self._answer = choice
+        return True
+
+    def stop(self, why="你按了停止"):
+        """按一次：停手、把档位调回去再结束。再按一次：立刻放手。"""
+        self._why = why
+        self._quit += 1
+
+    def let_go(self, reason):
+        """手用不了了（任务停了、付费画面、风险勾取消）：不去收尾，下一步当场放手，只把档位的情况说清楚。"""
+        self._gone = self._gone or reason
+
+    @property
+    def held(self):
+        """用户按了停止、暂停，或者手用不了了。端口在做长事的时候看着它，好当场打断。"""
+        return bool(self._quit or self._hold or self._gone)
+
+    @property
+    def waiting(self):
+        """停在原地等人点继续。停下以后又按了停止的、已经结束了的不算。"""
+        return self._hold and self.phase != "done" and self._quit <= self._held_at and not self._gone
+
+    def pause(self):
+        self._hold, self._held_at = True, self._quit
+
+    def resume(self):
+        self._hold = False
+
+    @staticmethod
+    def day_of(t):
+        """游戏日，北京时间凌晨 4 点换。"""
+        return game_day(datetime.fromtimestamp(int(t), BEIJING).strftime("%Y-%m-%d %H:%M:%S"))
+
+    # ---- 主循环 ----
+    def step(self):
+        """看一眼，走一步。返回多少秒后再来；结束了返回 None。端口抛异常也不往外扔：停手，去把档位调回来。"""
+        try:
+            return self._step()
+        except Exception as error:
+            return self._broken(error)
+
+    def _broken(self, error):
+        logger.exception("群落循环出错")
+        self.errors, self.trouble = self.errors + 1, f"{type(error).__name__}: {error}"
+        for let_go in (self.port.cease, self.port.release):
+            self._quietly(let_go)
+        if self.errors > ERRORS or not self._checked:
+            return self._finish("软件出了错，停下了", keep=True)
+        self._cleaning = self._cleaning or "软件出了错，先停下"
+        self._fixing, self.question = None, None
+        self._go("clean")
+        return self.limits.beat_go
+
+    @staticmethod
+    def _quietly(act, *args):
+        """这几件事做不成也不能挡住后面的：松键、通知、存盘。返回做成了没有。"""
+        try:
+            act(*args)
+            return True
+        except Exception:
+            logger.exception("端口的 %s 没做成", getattr(act, "__name__", act))
+            return False
+
+    def _step(self):
+        if self.phase == "done":
+            return None
+        if self._gone or self._quit > 1:
+            return self._give_up(self._gone or "已经放手")
+        if self._quit and not self._cleaning:
+            self.question = self._answer = None
+            return self._clean(self._why)
+        if self.phase == "ask":
+            return self._answered()
+        if self.phase == "paused":
+            return 1. if self._hold else self._go("read" if self._checked else "check")
+        if self._hold and self.phase not in STILL:
+            stuck, self._stuck = self._stuck, ""             # 抓到一半暂停的，人还在星结界面里：他要是自己接着玩，得先知道
+            return self._pause(f"已经暂停{f'。{stuck}' if stuck else '，'}点继续就接着来")
+        look = self.port.look()
+        if self._gone:                                       # 看这一眼的时候任务停了
+            return self._give_up(self._gone)
+        now = self.port.now()
+        spent = 0. if self._last is None else min(60., max(0., now - self._last))          # 电脑睡过去的时间不算
+        if self.phase in ROTATE:
+            self.meter.seconds += spent
+        self._spend(spent)
+        if spent > STALL_S:                                  # 12-23 00:03 实机：打到一半卡住将近六秒，一回神就当成「打到一半看不清了」走掉，一只没打
+            self._since, self._good_at = (at and at + spent for at in (self._since, self._good_at))
+        self._last = now
+        self._fresh = 0. <= now - look.frame <= self.limits.fresh and look.frame > self._frame
+        self._frame = max(self._frame, look.frame)
+        special = self.run["special"]
+        if special and special.get("guess") and look.found and look.place:         # 刚停手的那一眼，多半还说不出它在哪
+            special.update(place=list(look.place), guess=False, old=self._old(look) if special["old"] is None else special["old"])
+        wait = self._interrupted(look) if self.phase != "check" else None
+        if wait is None and (self.phase in ROTATE or self.phase in BEFORE and not self.run["special"]):
+            wait = self._alarm(look)
+        return getattr(self, "_p_" + self.phase)(look, now) if wait is None else wait
+
+    def _drop(self):
+        """丢下正在做的事。切档切到一半的，点没点下去说不准，现在是第几档要重新读。"""
+        if self._doing is not None and self._doing.name == "set_tier":
+            self.tier = None
+        self._doing = None
+
+    def _go(self, phase):
+        self._drop()
+        self.phase, self._retreated = phase, False
+        if phase in ("ask", "paused"):
+            self._last = None                                # 等人的时间不算在刷
+        self._since = self._clear_since = self._clear_at = self._good_at = None
+        return self.limits.beat
+
+    def _say(self, text):
+        self.message = text
+        self._quietly(self.port.notify, text)
+
+    def _save(self):
+        """存检查点。返回存上没有：没存上，调档、投卡这种不能重来的事就不做。"""
+        self.run.update(spot=self.spot.key, passed=sorted(self._passed & {"explain", "sweep", "leftover"}), **self._books())
+        return self._quietly(self.port.save, {"schema": SCHEMA, "ledger": self.ledger, "run": self.run})
+
+    def _books(self):
+        return {"meter": asdict(self.meter), "parts": [asdict(part) for part in self.parts]}
+
+    def _do(self, name, limit=None, **args):
+        """做一件要花时间的事。还在做返回 None，做完返回 Result；失败、超时按次数重来，冷却就等一等再试。"""
+        now, job = self.port.now(), self._doing
+        if job is None or (job.name, job.args) != (name, args):
+            self._doing = _Job(name, args, now)
+            self.port.start(name, **args)
+            return None
+        if job.wait_until:
+            if now >= job.wait_until:
+                job.wait_until, job.started = 0., now
+                self.port.start(name, **args)
+            return None
+        result = self.port.poll()
+        seconds, tries = JOBS[name]
+        self._took(limit or seconds)
+        if result is None:
+            if now - job.started <= (limit or seconds):
+                return None
+            result = Result(False, note="超时")
+        if not result.ok and result.note == "cooling" and job.coolings < self.limits.coolings:
+            left = result.value if type(result.value) in (int, float) and result.value > 0 else self.limits.cooling
+            if not job.coolings:
+                self._say(f"游戏说调档还在冷却，过 {span(left)}再试")
+            job.coolings, job.wait_until = job.coolings + 1, now + left
+            return None
+        if result.ok or result.note == "locked" or job.tries >= tries:
+            self._doing = None
+            return result
+        job.tries, job.started = job.tries + 1, now
+        self.port.start(name, **args)
+        return None
+
+    def _took(self, most):
+        """端口可能一口气做完才回来，飞一趟就是好几分钟：这段时间也在刷，不受一拍最多算一分钟的限制。"""
+        now = self.port.now()
+        if self.phase in ROTATE and self._last is not None:
+            spent = min(most, max(0., now - self._last))
+            self.meter.seconds += spent
+            self._spend(spent)
+            self._last = now
+
+    def _steady(self, look, now, seconds):
+        """这一眼看清了没有特殊奇波，而且已经连续这么久都是。糊得太久就从头算。"""
+        if not (look.clear and self._fresh):
+            return False
+        if self._clear_at is None or now - self._clear_at > self.limits.blur:
+            self._clear_since = now
+        self._clear_at = now
+        return now - self._clear_since >= seconds
+
+    # ---- 提问 ----
+    def _ask(self, key, text, *options):
+        self._go("ask")
+        self._asked_at = self.port.now()
+        self.question, self._answer = Question(key, text, options), None
+        self.port.ask(self.question)
+        return 1.
+
+    def _answered(self):
+        if self._answer is None:
+            return 1.
+        key, choice = self.question.key, self._answer
+        self.question = self._answer = None
+        self._passed.add(key)
+        return getattr(self, "_on_" + key)(choice)
+
+    # ---- 岔子 ----
+    def _interrupted(self, look):
+        """画面不是该有的样子：先停手，再找端口处理。返回 None 表示一切正常。"""
+        if self._fixing is None:
+            scene = look.scene
+            if scene == "world" or scene == "page" and self._doing is not None:
+                return None
+            self.port.cease()
+            if scene == "user":
+                if self._cleaning:
+                    return self._give_up(look.why.rstrip("。") or "你在操作，我先放手")
+                return self._pause(f"{look.why.rstrip('。') or '你在操作，我先停手'}。想接着打就点继续")
+            scene = scene if scene in FIXES else "other"
+            self._fixes[scene] += 1
+            self.run["downs"] += scene == "down"
+            if scene == "lost" and self._cleaning:
+                return self._give_up("掉线了")
+            self._drop()
+            self._fixing = scene
+            self._say(FIXES[scene][1])
+        name, _, failed = FIXES[self._fixing]
+        result = self._do(name)
+        if result is None:
+            return self.limits.beat_go
+        scene, self._fixing = self._fixing, None
+        failed += self._because(result)
+        if not result.ok or self._fixes[scene] > self.limits.fixes:
+            if self._cleaning or scene == "lost":
+                return self._give_up(failed)
+            return self._clean(failed) if scene == "down" else self._pause(failed)
+        return self._fixed(scene)
+
+    def _fixed(self, scene):
+        """处理好了，回到能接着做的地方。人可能已经不在原地，所以要重新走过去。"""
+        if scene == "lost":
+            self.tier = None
+        if self._cleaning:
+            return self._go("clean")
+        self._closed()
+        if scene == "down" and self.run["downs"] >= self.limits.downs:
+            return self._clean(f"连续倒下 {self.run['downs']} 次，这一片打不过")
+        special = self.run["special"]
+        if special:
+            special["back"] = False
+        if self.tier is None:
+            return self._go("read")
+        if special:
+            return self._go(self._special_next())
+        return self._go("travel" if self.phase in (*ROTATE, "leave") else self.phase)
+
+    def _pause(self, text):
+        self.port.cease()
+        self.port.release()
+        self.pause()
+        if self.run["special"]:                              # 停着的时候，他可能自己投过
+            self._touch()
+            self.run["special"]["back"] = False
+        self._closed()
+        self._save()
+        self._say(text)
+        self._go("paused")
+        return 1.
+
+    # ---- 开始前 ----
+    def _p_check(self, look, now):
+        r = self.rules
+        if not r.risk_ok:
+            return self._finish("没有勾选「我已了解键鼠模拟的封号风险」，不开始")
+        if not r.explained and "explain" not in self._passed:
+            return self._ask("explain", "它会自己飞过去、自己打普通奇波，还会改大世界的等级；开了自动捕捉还会用掉星结卡。"
+                             "打怪和用卡都不能撤回，长时间挂着也有封号风险。随时可以按停止。", "知道了，开始", "先不了")
+        if not self._swept and "sweep" not in self._passed:
+            return self._ask("sweep", f"今天凌晨 4 点以后还没把两张图扫过一遍。4 点那一批出特殊奇波的机会{self._richer()}，"
+                             "先扫图划算得多。", "先去扫图", "不扫了，直接刷")
+        if r.leftover and "leftover" not in self._passed:
+            return self._ask_leftover(r.leftover)
+        shut = [spot for spot in self.plan.spots if self._shut(spot)]
+        if shut and not self.run["special"] and "off" not in self._passed:
+            names = "、".join(f"「{spot.name}」" for spot in shut[:3]) + "等几处" * (len(shut) > 3)
+            return self._ask("off", f"今天在{names}旁边碰过一只特殊奇波，没看清它后来怎么样了。没抓到的会变成敌人，头上没有标记，再开打就可能把它打死，所以那里先不打。"
+                             "它现在怎么样了？", "处理完了，那里照打", "还在，或者不知道")
+        if len(shut) == len(self.plan.spots) and not self.run["special"]:
+            return self._finish(NOWHERE)
+        self._checked = True
+        if look.found and look.scene == "world" and not self._ignored(look):
+            return self._spotted(look, look.place or self.spot.where)
+        return self._go("read")
+
+    def _richer(self):
+        now = sum(self.plan.due(i) for i in range(len(self.plan.spots)))
+        fresh = sum(self.plan.due(i, first=True) for i in range(len(self.plan.spots)))
+        return f"大约是平时的 {fresh / now:.0f} 倍" if now else "比平时大得多"
+
+    def _ask_leftover(self, n):
+        return self._ask("leftover", f"今天标出过 {n} 只特殊奇波。接下来要调世界等级，它们会不会因此消失没人试过。要是还有没抓的，建议先抓完。",
+                         "先去抓", "照样开始")
+
+    def _on_off(self, choice):
+        if choice.startswith("处理完了"):
+            for spot in filter(self._shut, self.plan.spots):
+                for at in (*spot.stands, (spot.x, spot.z)):
+                    self._free(at[:2], NEAR_M)
+            self._save()
+        return self._go("check")
+
+    def _on_explain(self, choice):
+        return self._go("check") if choice == "知道了，开始" else self._finish("好，这次不开始")
+
+    def _on_sweep(self, choice):
+        return self._finish("先去扫图。扫完再来打") if choice == "先去扫图" else self._go("check")
+
+    def _on_leftover(self, choice):
+        if choice == "先去抓":
+            return self._clean("先去把没抓完的特殊奇波抓了")
+        if self.tier is not None and self.port.now() - self._asked_at < 30.:
+            return self._go(self._next())                    # 刚读过，马上就答了：不用再开一次大地图
+        return self._go("read" if self._checked else "check")
+
+    # ---- 档位 ----
+    def _restore(self):
+        return self.ledger["restore"].get(self.plan.region)
+
+    @property
+    def original(self):
+        """用户原来在第几档。上次没调回去的，以那时记下的为准。"""
+        return (self._restore() or {}).get("original", self.tier)
+
+    def _chased(self, look, sure=False):
+        """开大地图以前先脱战：打到一半暂停又继续的，敌人还围着。脱不开就算了，读不成、调不成再说。sure：画面上看不出在打，可知道有谁追着。返回还在跑没有。"""
+        if (look.fighting or sure) and not self._retreated:
+            self._retreated = self._do("retreat") is not None
+            return not self._retreated
+        return False
+
+    def _p_read(self, look, now):
+        if not self.rules.tiers:
+            self.tier = self.low = self.high = 1             # 没有这个功能的号，就是最低那一档
+            return self._go(self._next())
+        if self._chased(look, 0 < self._half <= self.limits.halves):
+            return self.limits.beat
+        result = self._do("read_tier")
+        if result is None:
+            return self.limits.beat_go
+        tier, options = result.value if result.ok else (None, None)
+        if tier not in range(1, len(TIERS) + 1):
+            return self._clean("读不出现在是哪一档" + self._because(result))
+        blind = not (options or self._options)               # 旁边有奇波在打的时候，那一页点不开：能选哪几档不知道，该调到哪一档就定不下来。当没读到，跑开再读
+        self._half = self._half + 1 if blind else 0
+        if 0 < self._half <= self.limits.halves:
+            self._retreated = False
+            return self.limits.beat
+        self._know(tier, tuple(options or ()))
+        if blind:
+            self._say(f"能选哪几档一直没看到，先在「{TIERS[self.low - 1]}」打")
+        self._save()
+        return self._go(self._next())
+
+    def _know(self, tier, options=()):
+        """记下读到的档位。不是我们调的、也不是原来的，就是用户自己改过，以后按用户的来。这一眼看不出能选哪几档的，照上次看清的算。"""
+        options = self._options = options or self._options
+        restore, special = self._restore(), self.run["special"]
+        if special and special["by_user"]:
+            changed = tier != self.tier                      # 说切好了其实没变：再问一次，不自作主张去切；两次都没变就不调了
+            special["misses"] += not changed
+            stay = special["misses"] > 1
+            special.update(by_user=False, raised=changed, watched=changed or stay, stay=stay, back=False, sure=False)
+            restore["ours"].append(tier)
+            self._say(f"我看到世界等级是「{TIERS[tier - 1]}」" + ("" if changed else "，没有变，就在这一档处理" if stay else "，没有变"))
+        elif restore and tier not in (*restore["ours"], restore["original"]):
+            self.ledger["restore"].pop(self.plan.region)
+            self._say(f"你把世界等级改成了「{TIERS[tier - 1]}」，结束时就留在这一档")
+        self.tier = tier
+        if tier == self.original:
+            self.ledger["restore"].pop(self.plan.region, None)
+        least, r = self.plan.min_tier, self.rules
+        auto = min((t for t in options if t >= self.plan.want.tier), default=max(least, self.original))
+        self.low = r.low if r.low and r.low >= least and (not options or r.low in options) else auto
+        self.high = max(self.low, r.high if r.high and (not options or r.high in options) else self.original)
+
+    def _next(self):
+        """档位读到以后，接着做什么。"""
+        if self.run["special"]:
+            return self._special_next()
+        if self.run["again"]:
+            return "again"
+        if self.run["known"] is None:
+            return "marks"
+        return "travel" if self.tier == self.low else "lower"
+
+    def _p_marks(self, look, now):
+        """调档以前先在大地图上看一眼有没有别的特殊奇波：调档会不会弄没它们，没人试过。"""
+        result = self._do("locate")
+        if result is None:
+            return self.limits.beat_go
+        self.run["known"] = [list(p) for p in result.value or ()] if result.ok else []
+        self._save()
+        if self.run["known"] and self.tier != self.low and "leftover" not in self._passed:
+            return self._ask_leftover(len(self.run["known"]))
+        return self._go(self._next())
+
+    def _set_tier(self, target):
+        """调到第几档：先把原来的记下来存盘，再动手，最后以读回来的为准。还在调返回 None。"""
+        if self.tier == target:
+            return True
+        if self._doing is None or self._doing.name != "set_tier":          # 正在脱战、血条刚好没了的，也从这里开始记
+            self._was, known = self.tier, self._restore()
+            restore = self.ledger["restore"].setdefault(self.plan.region, {"original": self.tier, "ours": []})
+            if target not in restore["ours"]:
+                restore["ours"].append(target)
+            if not self._save() and not self._cleaning:      # 记不下原来是哪档，断电以后就调不回去了
+                if known is None:
+                    self.ledger["restore"].pop(self.plan.region)
+                self._say("进度存不进去，不敢动世界等级")
+                return False
+        result = self._do("set_tier", tier=target)
+        if result is None:
+            return None
+        self._balk = self._because(result)
+        self.tier = result.value if result.ok and result.value in range(1, len(TIERS) + 1) else None
+        if result.note == "locked":
+            self.tier = self._was                            # 没解锁，还在原来那档
+        if self.tier == self.original:
+            self.ledger["restore"].pop(self.plan.region, None)
+        self._save()
+        return self.tier == target
+
+    @staticmethod
+    def _because(result):
+        """没做成的缘故，接在话后面。"""
+        note = {"locked": "这一档还没解锁", "cooling": "一直在冷却", "超时": ""}.get(result.note, result.note)
+        return f"：{note.rstrip('。')}" if note and not result.ok else ""
+
+    def _p_lower(self, look, now):
+        if self._chased(look):
+            return self.limits.beat
+        done = self._set_tier(self.low)
+        if done is None:
+            return self.limits.beat_go
+        if not done:
+            return self._clean(f"世界等级没能调到「{TIERS[self.low - 1]}」{self._balk}")
+        self._say(f"世界等级已经调到「{TIERS[self.low - 1]}」")
+        return self._go("travel")
+
+    # ---- 轮着打 ----
+    def _p_travel(self, look, now):
+        if not self._begun:
+            self._begun = True
+            self._say(f"开始打。{self.forecast.text()}{self._each(begun=False)}" + ("" if self.high > self.low or not self.rules.tiers else
+                      f"。抓的时候也在「{TIERS[self.tier - 1]}」，不会另外调高；想在更高的等级抓，要在单子上选好抓的时候用哪一档，再选上先调高再抓"))
+        if self._doing is None:
+            if self.meter.seconds >= self.rules.hours * 3600.:
+                return self._clean(f"到了你设的时长，打了 {span(self.meter.seconds)}")
+            if self.day_of(now) != self.run["day"]:
+                self.run.update(day=self.day_of(now), visited=[], bare=[], trialed=0, known=None)
+                self._swept = False
+                self._save()
+                return self._ask("newday", f"过了凌晨 4 点，新的一批出来了，出特殊奇波的机会{self._richer()}，先扫图划算得多。",
+                                 "去扫图", "接着刷")
+            if self._shut(self.spot):
+                return self._skip("那里有一只碰过、没看清下落的特殊奇波，今天都不去", count=False)
+        spot = self.spot
+        before = self.plan.spots[self.run["index"] - 1]
+        usual = 60. + 2 * leg(before, spot, self.plan.pace)
+        fresh = self._doing is None
+        result = self._do("go", max(JOBS["go"][0], usual), place=tuple(spot.where), spot=spot.key)
+        if result is None:
+            return self.limits.beat if fresh else self.limits.beat_go         # 刚交代下去，端口下一拍才动身：别让它干等一秒
+        if not result.ok:
+            return self._leave("skip", "到不了" + self._because(result))
+        return self._go("rest" if self.run["due"].get(spot.key, 0.) > now else "watch")
+
+    def _on_newday(self, choice):
+        return self._clean("先去扫图") if choice == "去扫图" else self._go(self._next())
+
+    def _p_rest(self, look, now):
+        left = self.run["due"].get(self.spot.key, 0.) - now
+        if left <= 0 or look.fighting or look.targets and self.spot.key not in self._failed:         # 重生要多久没核实过：看到已经出来了、挨打了，就不等满。上次没打成的，那几只多半还站着，等够了再试
+            return self._go("watch")
+        return min(left, self.limits.beat_rest)
+
+    def _p_watch(self, look, now):
+        self._since = now if self._since is None else self._since
+        waiting = self.run["due"].get(self.spot.key, 0.) > now       # 还没到重生的时候，刚才看到的是路过的：甩开它接着等，不算没打成
+        if look.why and look.targets is None:
+            return self._beaten(look.why.rstrip("。"), look.high)
+        self._low = self._low + 1 if look.hp is not None and look.hp < self.rules.hp_floor else 0
+        if self._low > 1:                                    # 还没找到要打的，也可能正被路过的精英怪咬着。要看这么多眼，一眼读错不算
+            return self._tired(look)
+        if not self._steady(look, now, self.limits.settle) or look.targets is None or look.hp is None:
+            if now - (self._good_at or self._since) > self.limits.watch:
+                return self._leave("rest" if waiting else "skip", "看不清楚眼前的情况，不打")
+            return self.limits.beat
+        self._good_at = now
+        self.run["left"] = [p for p in self.run["left"] if dist(p, self.spot.where) > NEAR_M]     # 看清了没有，那只已经走了
+        self.run["bare"] = sorted({*self.run["bare"], self.spot.key})
+        if not look.targets:                                 # 还没重生。看得太疏会把「连续看清」断掉
+            self._failed.discard(self.spot.key)
+            late = now - self.run["due"].get(self.spot.key, -inf) > self.limits.grace          # 头一回来的、早就该出来了的：端口转满一圈说没有，就是没有。刚到点的才多等一会儿
+            if waiting or late or now - self._since > self.limits.grace:
+                return self._leave("rest" if waiting else "skip", "没有重生，或者这个时段不出现")
+            if look.counted is not None:                     # 端口自己会走去别的站位找、自己会歇，别打断它
+                return self.limits.beat
+            self.port.cease()                                # 歇着的时候别按着往前走
+            return min(self.limits.beat_rest, self.limits.blur)
+        self._early = self.run["due"][self.spot.key] if waiting else None
+        self._trial(look.targets)
+        self._start = look.targets if look.counted is None else None
+        return self._go("fight")
+
+    def _trial(self, n):
+        """这一处的这一批一共看到 n 只，按概率该出几只记进账里。走近了又看到几只，只补多出来的。旁边顺手打的别种也数在 n 里，机会和各系的账只算到这一处住得下的那几只。"""
+        more, had = n - self.run["trialed"], self.run["trialed"]
+        if more > 0:
+            due = lambda line=None: self.plan.due(self.run["index"], self.spot.key not in self.run["visited"], self._swept, line)
+            ours = min(n, self._room()) - min(had, self._room())
+            self.meter.seen += more
+            self.meter.due += due() * ours / (self.plan.wanted(self.spot) or n)
+            for part, line, share in self._split():
+                part.seen += ours * share
+                part.due += due(line) * ours / self.plan.wanted(self.spot)
+            self.run["trialed"] = n
+
+    def _room(self):
+        """这一处住得下几只。"""
+        return max(ceil(self.plan.wanted(self.spot)), len(self.spot.stands))
+
+    def _split(self):
+        """眼前这一处，各系的 (账, 哪一系, 占几成)。"""
+        return zip(self.parts, self.plan.lines, self.plan.shares(self.spot))
+
+    def _p_fight(self, look, now):
+        self._since = now if self._since is None else self._since
+        self._hurt |= look.hurt
+        if look.why and look.targets is None:
+            self._count(look)                                # 最后一只刚倒、这一场就收了的，也要算上
+            return self._beaten(look.why.rstrip("。"), look.high)
+        if not self._steady(look, now, 0.) or look.targets is None:
+            self.port.cease()                                # 正走着的也站住：前面可能就是一只特殊的
+            if now - (self._good_at or self._since) > self.limits.unsure:
+                return self._beaten("打到一半看不清了")
+            return self.limits.beat
+        self._good_at = now
+        if look.hp is not None and look.hp < self.rules.hp_floor:
+            return self._tired(look)
+        self._count(look)
+        if not look.targets:
+            return self._visited(now, look.fighting)
+        if now - self._since > self.limits.fight:
+            return self._beaten("打了太久还没打完")
+        self._hit(look)
+        return self.limits.beat
+
+    def _hit(self, look):
+        """唯一发出攻击的地方。条件在这里再查一遍，前面的判断写错了也打不出去。"""
+        if (self.phase == "fight" and self._fresh and look.clear and look.scene == "world" and not self._quit
+                and not self._hold and type(look.targets) is int and look.targets > 0 and not self._shut(self.spot)):
+            self.port.strike()
+
+    def _count(self, look):
+        """打倒了几只：端口数着的照它的数，它发现数错了会往回改；不数的，面前少了几只就是几只。"""
+        if look.counted is not None:
+            bout, felled, seen = look.counted
+            self._start = None                               # 端口会数：哪一眼没带着数，也别自己再数一遍
+            if bout != self._bout:                           # 半路画面断过，重新拿起手的，又从零数起
+                self._bout, self._felled = bout, 0
+            self._trial(seen)
+            if felled != self._felled:
+                more, self._felled = felled - self._felled, felled
+                self._killed(more)
+        elif type(look.targets) is int and type(self._start) is int and look.targets < self._start:
+            more, self._start = self._start - look.targets, look.targets
+            self._killed(more)
+
+    def _killed(self, n):
+        had, self._got = self._got, max(0, self._got + n)
+        self.meter.kills = max(0, self.meter.kills + n)
+        ours = min(self._got, self._room()) - min(had, self._room())        # 旁边顺手打的别种，不记到这一系头上
+        for part, _, share in self._split():
+            part.kills = max(0., part.kills + ours * share)
+        self._save()                                         # 每打倒一只就存：断在半路也不会少记、重记
+
+    def _visited(self, now, chased=False):
+        """这一处清完了。chased：要打的没了，还有别的在追（路过的精英怪、单子上没有的），先跑开再走，不然上不了坐骑。"""
+        self.port.cease()
+        key, stood, most = self.spot.key, self.run["stood"], floor(self.plan.wanted(self.spot))
+        if self._early is not None:                          # 等的时候打的，也可能是上回够不着、留下来的那几只：打掉它们，这一处就算清完
+            most = min(stood.get(key) or most, most)
+        if self._early is not None and self._got < most:          # 还在等重生，打的是路过的：这一处的还没出来，回去接着等
+            self.run["trialed"], self._got = 0, 0
+            return self._leave("rest", "") if chased else self._go("rest")
+        stood[key] = max(0, self.run["trialed"] - self._got)         # 照真看到的几只算，单子上写的是平均几只
+        self.meter.visits += 1
+        for part, _, share in self._split():
+            part.visits += share > 0
+        self.run["due"][key] = now + self.spot.respawn_s
+        if key not in self.run["visited"]:
+            self.run["visited"].append(key)
+        self.run["downs"], self._skips, self._blocked, self._weak, self._high = 0, 0, 0, 0, 0
+        self._failed.discard(key)
+        self._fixes.clear()
+        return self._leave("done", "") if chased else self._onward()
+
+    def _skip(self, reason, count=True, high=False):
+        self.port.cease()
+        self.run["due"][self.spot.key] = self.port.now() + self.limits.retry
+        if high:                                             # 近战够不着天上的，不是出了岔子：下一处也许飞得低。转满一整圈全是这样才停
+            self._blocked, self._high = 0, 0 if self._got else self._high + 1
+            if self._high >= max(self.limits.skips, len(self.tour.spots)):
+                self._save()
+                return self._clean("转满一整圈，它们都飞得太高，近战够不着。换个会远程的，或者换一种奇波")
+            self._say(f"「{self.spot.name}」先跳过：{reason}")
+        elif count:
+            self._blocked = 0                                # 去得了，只是这一回没打成
+            if self._got:                                    # 打倒过的，没白来：剩下的不敢打，下回再说
+                self._skips = self._weak = 0
+            else:
+                self._skips, self._weak = self._skips + (not self._hurt), self._weak + self._hurt       # 打着过、没打倒的，和没找到、去不了不是一回事：另外数，多试几处再停
+            if self._skips >= self.limits.skips or self._weak >= 2 * self.limits.skips:
+                self._save()
+                return self._clean(f"连续 {self._weak} 处都打着了、没打倒（{reason}）" if self._hurt else f"连续 {self._skips} 处都没打成（{reason}）")
+            self._say(f"「{self.spot.name}」先跳过：{reason}")
+        else:
+            if self._shut(self.spot) and self.spot.key not in self._told:
+                self._told.add(self.spot.key)
+                self._say(f"「{self.spot.name}」先不去：{reason}")
+            self._blocked += 1
+            if self._blocked >= len(self.tour.spots):
+                return self._clean(NOWHERE)
+        return self._onward(missed=count or high)            # 今天都不去的那几处，回回都是马上跳过，不是碰巧快
+
+    def _onward(self, missed=False):
+        """去下一处。missed：这一处没打成。真花了几秒照记，另外记下平常该花几秒，加不加别的几处照那个算。"""
+        key, usual = self.spot.key, self.run["usual"]
+        before = self.run["took"].get(key, ())
+        if key in usual:
+            before = [usual.pop(key), *before[1:]]
+        self.run["took"][key] = [self.run["here"], *before][:2]
+        if missed:
+            guess = dict(zip((s.key for s in self.tour.spots), self.tour.each_s)).get(key, 0.)
+            usual[key] = max(self.run["here"], guess * max(1., self.run["pace"]))
+        self.run["here"], self.run["lap"] = 0., self.run["lap"] or 0.
+        ahead = lambda start: next((i for i in range(start, len(self.plan.spots)) if self.plan.spots[i].key not in self.run["out"]), None)
+        if (index := ahead(self.run["index"] + 1)) is None:
+            self.run["rounds"] += 1
+            self._lap()
+            index = ahead(0)
+        self.run["index"], self.run["trialed"], self._hurt, self._got = index, 0, False, 0
+        self._save()
+        return self._go("travel")
+
+    def _spend(self, seconds):
+        """刚过去的这几秒记到这一处头上，去了没打成的也算。头一程不算：人原来在哪、离得多远，和转一圈多久没关系；头一回没去成、又去的那一回算。处理特殊奇波、等用户、掉了线重新进游戏的也不算。"""
+        if self.run["lap"] is None and (self.phase in ("watch", "fight") or self.phase == "travel" and self._doing and self._doing.tries > 1):
+            self.run["lap"] = 0.
+        if self.phase in BUSY and self.run["lap"] is not None and not self.run["special"] and self._fixing != "lost":
+            self.run["lap"] += seconds
+            self.run["here"] += seconds
+
+    def _lap(self):
+        """转完一圈，照实测看忙了多久。超过十分钟，先打的那几处早就重生了、白站着：下一圈起先不去最不划算的一处，一处不够就再减，每一系至少留一处。快了，就把放下的加回来一处；没打成就走了的那几处照平常该花的算，不当成快。"""
+        spots, out, took, limit = [*self.tour.spots], self.run["out"], self.run["took"], self.plan.lap
+        lap = sum((took.get(s.key) or [guess])[0] for s, guess in zip(spots, self.tour.each_s))         # 一处一处加，不看这一圈从哪里数起：断了再开，可能从别处排起，还没去过的先照估计
+        first = 0. if self.run["last"] else leg(spots[-1], spots[0], self.plan.pace)              # 头一圈少了从最后一处回到头一处的那一程，照估计补上
+        lap, usual = lap + first, self.run["usual"]
+        full = lap + sum(max(0., usual[s.key] - took[s.key][0] - first * (s is spots[0])) for s in spots if s.key in usual)      # 没打成的几处要是都打了，这一圈该忙多久
+        pace = (full if lap <= limit else lap) / max(1., self.tour.busy_s)
+        for key in out:                                      # 没去的量不到：照这一圈比上一圈快了慢了多少折算
+            took[key] = [seconds * pace / self.run["pace"] for seconds in took.get(key, ())]
+            if key in usual:
+                usual[key] *= pace / self.run["pace"]
+        self.run.update(lap=0., last=lap, size=len(spots))
+        due = {s.key: self.plan.due(i) for i, s in enumerate(self.plan.spots)}
+        gain, less, after = (lambda s, seconds: due[s.key] / max(1., seconds)), [], lap
+        recent = lambda s: (took.get(s.key) or [0.])[0]      # 断了再开，这一圈可能从别处排起：有几处还没去过
+        while after > limit and (spare := [s for s in spots if len(spots) > 1 and all(any(line.at(o) for o in spots if o is not s and not self._shut(o)) for line in self.plan.lines if line.at(s))]):
+            less.append(min(spare, key=lambda s: gain(s, recent(s))))
+            spots.remove(less[-1])
+            after -= recent(less[-1])
+        called = lambda some: "、".join(f"{s.site}「{s.name}」" for s in some)
+        if less:
+            out += [s.key for s in less]
+            pace = after / max(1., self.plan.without(out).busy_s)         # 慢在放下的那几处的，不能算成处处都慢
+            self._say(f"这一圈忙了 {clock(lap)}，超过了 {clock(limit)}，先打的那几处早就重生了。从下一圈起先不去{called(less)}：花的时间里数{'它们' if less[1:] else '它'}最不划算")
+        elif out and lap <= limit:
+            busy = self.plan.without(out).busy_s
+            more = lambda key: self.plan.without([one for one in out if one != key]).busy_s - busy
+            known = lambda key: [usual[key], *took[key][1:]] if key in usual else took[key]
+            again = {key: min([*known(key), more(key) * pace][:2]) for key in out}             # 两回里快的那回，只去过一回的另一回照估计：只撞上过一回追着不放的，不能就此再也不去
+            best = max((s for s in self.plan.spots if s.key in out), key=lambda s: gain(s, again[s.key]))
+            if full + again[best.key] <= .95 * limit:        # 一圈最多加一处，加进来的要真去过才知道快慢；留一点余地，免得一圈加、一圈丢
+                out.remove(best.key)
+                self._say(f"这一圈只忙了 {clock(lap)}，{called([best])}又排得进来了，下一圈接着去")
+        self.tour, self.run["pace"] = self.plan.without(out), max(.01, pace)
+
+    def _closed(self):
+        """这一处已经清完，正在甩掉追着的时候被打断了：接着来就从下一处开始，别在原地等它重生。"""
+        if self.phase == "leave" and self._after == ("done", "") and not self.run["special"]:
+            self._onward()
+
+    def _tired(self, look):
+        return self._leave("pause", look.why or f"血量低于 {self.rules.hp_floor:.0%}，先停下。补好血再点继续")
+
+    def _beaten(self, reason, high=False):
+        """要打的就在眼前，没打成：隔够了再来，它们还站着也不急着进去。high：飞得太高，够不着。"""
+        self._failed.add(self.spot.key)
+        return self._leave("high" if high else "skip", reason)
+
+    def _leave(self, then, reason):
+        self.port.cease()
+        self._after, self._fled = (then, reason), 0
+        return self._go("leave")
+
+    def _p_leave(self, look, now):
+        special = self.run["special"]
+        if self._doing is None and look.fighting is False and not (special and special["stirred"]):
+            return self._left()
+        result = self._do("retreat")                         # 投过卡、挨过打的，敌人可能只是在镜头外面，头上又没有标记：一眼没看到血条不算，要真的跑开一次
+        if result is None:
+            return self.limits.beat
+        if result.ok:
+            if special:
+                special["stirred"] = False
+            return self._left()
+        if self.run["special"]:
+            return self._hand_over("脱离不了战斗")
+        self._fled += 1
+        weak = look.hp is not None and look.hp < self.rules.hp_floor
+        if self._fled < FLEES and not weak:                  # 会飞的追得远，多跑两回就甩掉了（12-23 16:18 实机：第三回只用了四秒）。血太少了就别再跑，停下来叫人
+            return self._go("leave")
+        return self._clean("脱离不了战斗")
+
+    def _left(self):
+        self._fled = 0
+        special = self.run["special"]
+        if special:
+            special["back"] = False
+            return self._go(self._special_next())
+        then, reason = self._after or ("skip", "")
+        if then == "done":
+            return self._onward()
+        if then == "rest":
+            return self._go("travel")                        # 跑远了的先回来；没到重生的时候，到了那里自己会歇着
+        return self._pause(reason) if then == "pause" else self._skip(reason, count=then == "skip", high=then == "high")
+
+    # ---- 发现特殊奇波 ----
+    def _alarm(self, look):
+        """刷的时候每一眼都先过这里：三个信号命中一个，或者小地图边上多了箭头，就停手。"""
+        there = self.phase in ("rest", "watch", "fight")     # 人就在这一处旁边
+        if look.found:
+            if self._ignored(look):
+                return self._leave("ignore", "那里有一只你说先不管的特殊奇波") if there else None
+            return self._spotted(look, look.place or (self.spot.where if there else None))
+        if look.edge is None or self._no_marks:
+            return None
+        if self._arrows is None or look.edge < self._arrows:
+            self._arrows = look.edge
+        return self._spotted(look, None) if look.edge > self._arrows else None
+
+    def _ignored(self, look):
+        at = look.place or self.spot.where
+        return any(dist(at, p) <= NEAR_M for p in self.run["left"])
+
+    def _bar(self, place):
+        """那里的一只特殊奇波碰过了：它可能已经变成敌人，头上没有标记，看不到不算没有，所以不在它旁边开打。返回是不是这一回才封的：先前就封着的，不归这一只管。
+        封到下一次凌晨 4 点；快到 4 点了的至少封一个小时，够它消了气、标记又冒出来。"""
+        if self._barred(place):
+            return False
+        now = self.port.now()
+        self.ledger["off"].append({"region": self.plan.region, "place": list(place), "until": max(now + 3600., now + 86400. - (now + 14400.) % 86400.)})
+        return True
+
+    def _free(self, place, within=SAME_M):
+        self.ledger["off"] = [row for row in self.ledger["off"] if row["region"] != self.plan.region or dist(row["place"], place) > within]
+
+    def _barred(self, at, within=SAME_M):
+        now = self.port.now()
+        return any(row["region"] == self.plan.region and row["until"] > now and dist(row["place"], at) <= within for row in self.ledger["off"])
+
+    def _shut(self, spot):
+        return any(self._barred(at[:2], NEAR_M) for at in (*spot.stands, (spot.x, spot.z)))
+
+    def _touch(self):
+        """这一只碰过了：我们投过，或者交给了用户、停着让他自己来，他可能投过。以后看不到它不算没有，那里也不许开打。"""
+        s = self.run["special"]
+        if s["seen"] or s["here"]:                           # 只看到圆边上多了个箭头的，还不知道有没有这一只
+            s["touched"] = True
+            s["own"] = self._bar(s["place"] or self.spot.where) or s["own"]
+
+    def _untouch(self, s):
+        """说清楚了没动过它，它也没理我们：和没碰过一样。"""
+        if s["own"]:
+            self._free(s["place"])
+        s.update(touched=False, own=False)
+
+    @staticmethod
+    def _fresh_marks():
+        """抓的时候要记的几样：用掉几张；要不要先真的跑开一次；是不是打着架时看到的，那以后还没见过它的标记；碰过它没有；这一回之前没碰过；
+        那个地方是不是为它封的；旁边还有没有别的；抓到以后转过一圈、旁边没有别的了；上一回怎么样，等用户把画面弄好再接着；是不是今天开刷之前就标过的，还说不准是 None。"""
+        return {"old": False, "used": 0, "stirred": False, "drawn": False, "touched": False, "clean": True, "own": False, "others": False, "alone": False, "end": None}
+
+    def _spotted(self, look, place):
+        self.port.cease()                                    # 先停手，别的都往后放。这一眼少掉的可能是变了身的，不算打倒
+        if self.phase == "watch":
+            self._trial(round(self.plan.wanted(self.spot)))
+        self._arrows = None
+        drawn = bool(look.found) and look.fighting is not False      # 多半已经被带进来打了：认得出它靠的是头上那行 SPECIAL，标记要等它消了气才有。打到一半停过、关过弹窗、救过人的，回来时在重新找，也一样
+        old = self.run["special"]["old"] if self.run["special"] else self._old(look)         # 断了重来的，照停下来那时候说的
+        self._found_one(look.found or SOME, place, seen=bool(look.found), guess=look.place is None, drawn=drawn, stirred=drawn, old=old)
+        self._save()
+        self._say(f"{OLD if old else '发现'}{look.found}奇波，已经停手" if look.found else "别处多了一只特殊奇波，先停手，看看它在哪")
+        return self._go("leave")
+
+    def _found_one(self, kind, place, **more):
+        self.run.update(beside=None, special={"kind": kind, "place": list(place) if place else None, "here": False, "back": False,
+                        "seen": True,                        # 是亲眼看见的，不是圆边上多了个箭头
+                        "guess": False,                      # 还说不出它在哪，先当在这一处。看准了再改
+                        "spot": self.spot.key if place and self.phase in ("rest", "watch", "fight", "again") else "",       # 那时候正在哪一处旁边；在别处的不写
+                        "raised": False, "stay": False, "sure": False, "watched": False, "by_user": False, "misses": 0, "throws": 0, **self._fresh_marks(), **more})
+
+    def _special_next(self):
+        """这只特殊奇波处理到哪一步了。标记都存在检查点里，断了重来也从这里接着走。"""
+        s = self.run["special"]
+        if self.tier is None or s["by_user"]:                # 用户说自己切过了：先读一眼，别抢着替他切
+            return "read"
+        if s["stirred"]:
+            return "leave"
+        if s["place"] is None:
+            return "locate"
+        if not s["here"]:                                    # 调档以前先确认它在，免得它自己跑了却怪到调档头上
+            return "confirm" if s["back"] else "return"
+        if not s["raised"] and not s["stay"] and self.ledger["raise"] != "vanished" and self.high > self.tier:
+            fair, both = self.port.weigh(self.high)
+            if self.rules.raise_first and fair:
+                return "raise"
+            s["stay"] = True                                 # 不调高，两边的好处坏处说一次
+            self._save()
+            if both:
+                self._say(f"{both}这次不调高")
+        if not s["back"]:
+            return "return"
+        return "act" if s["sure"] else "confirm"
+
+    def _p_locate(self, look, now):
+        result = self._do("locate")
+        if result is None:
+            return self.limits.beat_go
+        old = [*(self.run["known"] or ()), *self.run["left"]]
+        fresh = [p for p in result.value or () if all(dist(p, q) > SAME_M for q in old)] if result.ok else []
+        if fresh:
+            self.run["special"].update(place=list(min(fresh, key=lambda p: dist(p, self.spot.where))), guess=False)
+            self._save()
+            return self._go(self._special_next())
+        if result.ok and not self.run["special"].get("seen"):       # 是早就知道的那只，走远了才变成箭头
+            self.run["special"], self._arrows = None, None
+            self._save()
+            return self._go(self._next())
+        self._no_marks = self._no_marks or not result.ok     # 说不出在哪，以后箭头不再打断
+        return self._hand_over("没看出它在哪")
+
+    def _p_raise(self, look, now):
+        s = self.run["special"]
+        if self.ledger["raise"] == "unknown" and not s["watched"]:
+            return self._ask("switch", f"接下来要把世界等级调到「{TIERS[self.high - 1]}」再抓。调高以后它还在不在，没人试过，"
+                             f"第一次请你看着。它{self._where(s)}。",
+                             "我看着，你来切", "我自己切好了", "不切，就在这一档处理")
+        if self._chased(look):
+            return self.limits.beat
+        done = self._set_tier(self.high)
+        if done is None:
+            return self.limits.beat_go
+        s.update(raised=done, stay=not done, back=False, sure=False)
+        self._save()
+        if not done:
+            self._say(f"世界等级没调上去{self._balk}。就在这一档处理")
+        return self._go(self._special_next())
+
+    def _on_switch(self, choice):
+        s = self.run["special"]
+        s["watched"] = True
+        if choice.startswith("不切"):
+            s["stay"] = True
+        if choice == "我自己切好了":
+            self.ledger["restore"].setdefault(self.plan.region, {"original": self.tier, "ours": []})
+            s["by_user"] = True
+            self._save()
+            return self._go("read")
+        self._save()
+        return self._go(self._special_next())
+
+    def _p_return(self, look, now):
+        s, fresh = self.run["special"], self._doing is None
+        result = self._do("go", place=tuple(s["place"]), spot="")
+        if result is None:
+            return self.limits.beat if fresh else self.limits.beat_go
+        if not result.ok:
+            return self._hand_over("回不到它那里" + self._because(result))
+        s["back"] = True
+        return self._go(self._special_next())
+
+    def _p_confirm(self, look, now):
+        """看它还在不在。看见一眼就算在；连续一段时间都看清了没有，才算不在。"""
+        self._since = now if self._since is None else self._since
+        s = self.run["special"]
+        wait = self.limits.calm if s["touched"] or s["drawn"] else 0.
+        gone = self._quiet(look, now, wait)
+        if not look.found and not gone and now - self._since <= self.limits.confirm_max + wait:
+            return self.limits.beat
+        if s["raised"] and s["watched"]:
+            seen = "我看到它还在" if look.found else "我没看到它了" if gone else "我看不清它还在不在"
+            return self._ask("there", f"世界等级已经调到「{TIERS[self.tier - 1]}」。{seen}，请你也看一眼：它还在吗？", "还在", "不见了")
+        if look.found:
+            if look.found in KINDS:
+                s["kind"] = look.found
+            s.update(here=True, sure=True)                   # 不当它消了气：定位线程的提醒会留好几秒，也算看到
+            self._save()
+            return self._go(self._special_next())
+        if not gone:
+            return self._hand_over("看不清它还在不在")
+        if s["touched"] or s["drawn"] or self._barred(s["place"]):
+            return self._hand_over(DRAWN if s["drawn"] and not s["touched"] else HIDDEN)
+        return self._vanished() if s["raised"] else self._resolved("gone")
+
+    def _quiet(self, look, now, more=0.):
+        """连着一段时间都看清了没有特殊奇波，也没有在打架。打架的时候它头上没有标记，看不到不算没有。"""
+        if look.fighting is not False:
+            self._clear_since = self._clear_at = None
+            return False
+        return self._steady(look, now, self.limits.confirm + more)
+
+    def _on_there(self, choice):
+        if choice == "不见了":
+            return self._vanished()
+        self.ledger["raise"] = "kept"
+        self.run["special"].update(here=True, sure=True)
+        self._save()
+        self._say("记下了：调高世界等级以后它还在。以后可以自动先调高再抓")
+        return self._go(self._special_next())
+
+    def _vanished(self):
+        """调高以后不见了：马上记账、告诉用户，以后不再先调高。"""
+        kind = self.run["special"]["kind"]
+        self.ledger["raise"] = "vanished"
+        self._came(self.run["special"])
+        self.run["special"], self._arrows = None, None
+        self._save()
+        self._say(f"调高世界等级以后，那只{kind}奇波不见了，已经记下来")
+        return self._ask("vanished", f"调高世界等级以后，那只{kind}奇波不见了。以后再发现，就在原来的等级直接处理，不再先调高。",
+                         "知道了，接着刷", "先停下")
+
+    def _came(self, s):
+        """记进账里：刷出来的算在它那一系头上，早先标过的另外数。"""
+        if s["old"]:
+            self.run["met"] += 1
+        else:
+            self.run["found"].append(self._whose(s))
+
+    def _on_vanished(self, choice):
+        return self._go(self._next()) if choice == "知道了，接着刷" else self._clean("先停下")
+
+    # ---- 捕捉或提醒 ----
+    def _p_act(self, look, now):
+        self._since = now if self._since is None else self._since
+        s, r = self.run["special"], self.rules
+        if s["watched"] or r.on_special != "capture":
+            return self._hand_over("第一次先由你来抓" if s["watched"] else "")
+        if self._doing is None:
+            if self._quiet(look, now):
+                return self._hand_over(DRAWN if s["drawn"] and not s["touched"] else HIDDEN) if s["touched"] or s["drawn"] or self._barred(s["place"]) else self._resolved("gone")
+            if not look.found or not self._fresh:            # 看不清就不投
+                return self.limits.beat if now - self._since <= self.limits.confirm_max else self._hand_over("看不清它还在不在")
+            if s["throws"] >= self.limits.rounds:
+                return self._hand_over(f"走回去试了 {s['throws']} 回，用掉 {s['used']} 张卡，都没抓到")
+            s.update(throws=s["throws"] + 1, clean=not s["touched"])        # 第几回。用卡的账在卡包那边，投之前先记
+            self._touch()                                    # 断在半路，下次也不会在它旁边开打
+            if not self._save():
+                return self._hand_over("进度存不进去，先不投")
+        result = self._do("throw", kind=s["kind"], place=tuple(s["place"]))
+        if self._gone:                                       # 抓到一半任务停了：当场放手，不再问他
+            return self._give_up(self._gone)
+        if result is None:
+            return self.limits.beat
+        if not result.ok:                                    # 说清楚了没动过手的，和没碰过一样；半路断了、没有回音的，照碰过算
+            if s["clean"] and result.value == "untouched":
+                self._untouch(s)
+            return self._hand_over(result.note.rstrip("。") or "没能开始抓")
+        end = result.value
+        self._book(s, end)
+        if end.get("over"):                                  # 任务已经停了：账记好，把话说完，不再问他，下一眼就会放手
+            if end["thrown"] or not end["back"]:
+                self._say(end["why"] + end["stuck"])
+            return self._resolved(*s["end"]) if end["how"] in ("caught", "gone") else self._retry(s)
+        if self.held and end["how"] == "left" and not end["unsure"]:          # 被暂停、停止打断的，没有卡在飞：不算一回，也不问他，接着来的时候自己退出星结界面
+            s["throws"], self._stuck = s["throws"] - 1, end["stuck"]
+            return self._retry(s)
+        if not end["back"]:                                  # 还停在介绍页、星结界面里：一个键都不按，先请他弄好
+            return self._ask("page", f"{end['why']}{end['stuck']}弄好了、人回到大世界里，告诉我：", "弄好了")
+        return self._ended()
+
+    def _book(self, s, end):
+        """抓了一回，先记账、存盘。前几回碰过它的，这一回抓到的说不准就是它：走回来看到的也许是另一只，同一群里种类、等级都一样的分不出来。"""
+        s.update(used=s["used"] + end["thrown"], stirred=s["stirred"] or end["stirred"], others=s["others"] or end["others"] > 0, alone=end["alone"] and s["clean"], end=[end["how"], end["why"]])
+        self.run["cards"] += end["thrown"]
+        if s["clean"] and end["back"] and not (end["thrown"] or end["stirred"] or end["others"]):          # 画面还停在星结界面里的，要请用户去弄，他可能顺手投一张
+            self._untouch(s)
+        self._save()
+
+    def _retry(self, s):
+        """脱战，走回去，看清它还在，再来一回。"""
+        s.update(back=False, sure=False)
+        self._save()
+        return self._go("leave")
+
+    def _on_page(self, choice):
+        return self._ended()
+
+    def _ended(self):
+        """抓完一回。只有亲眼看清抓到了、画面明写着它跑了，才算处理完；别的都还当它在。"""
+        s = self.run["special"]
+        how, why = s["end"]
+        if how in ("caught", "gone"):
+            return self._resolved(how, why)
+        if how == "escaped":
+            self._say(why or "没抓到，它还在")
+            return self._retry(s)
+        return self._hand_over(why.rstrip("。") or "没看清投卡的结果")
+
+    def _where(self, s):
+        gap, near = self._beside(s)
+        if gap == inf:
+            return "的位置没看出来"
+        return f"在「{near.name}」" + ("旁边" if gap <= NEAR_M else f"往外约 {gap:.0f} 米")
+
+    def _hand_over(self, reason):
+        s = self.run["special"]
+        self._touch()
+        self._save()
+        text = f"{reason}。这只{s['kind']}奇波交给你，它{self._where(s)}" if reason else f"{OLD if s['old'] else '有一只'}{s['kind']}奇波，它{self._where(s)}"
+        self._say(text)
+        return self._ask("yours", text + "。处理完告诉我：", "抓到了", "没抓到", "先不管它")
+
+    def _on_yours(self, choice):
+        return self._resolved({"抓到了": "caught", "没抓到": "lost"}.get(choice, "left"))
+
+    def _resolved(self, how, why=None):
+        """这一只处理完了。why 是我们自己抓的那一回怎么说的；用户说的、它自己走了的是 None。"""
+        s = self.run["special"]
+        place = s["place"] or list(self.spot.where)
+        self.run["caught"] += how == "caught"
+        if (how != "gone" or s["here"]) and not self._left_before(s):       # 回去一看就没有它的，多半是看错了，不算出过
+            self._came(s)
+        if how in ("left", "lost"):                          # 它多半还在原地：以后不再为它停下来。那里照样封着：他可能自己投过，标记没了也不是走了
+            self.run["left"].append(place)
+        elif s["own"] and not s["others"] and (why is None or s["alone"]):           # 只划掉为它封的。我们自己抓的，还要亲眼转过一圈
+            self._free(place)
+        if how == "caught" and why is None and s.get("target"):
+            self._quietly(self.port.over, s["target"])
+        nothing = how == "gone" and not s["used"]            # 用过卡的，跑掉了也算处理完一只
+        shut = ("" if not self._barred(place) or why is not None and s["others"] else "，那一处今天都不去了" if why is None else
+                "。先前碰过的那只说不准还在不在，那一处今天都不去了" if not s["clean"] else "。旁边可能还有别的特殊奇波，那一处今天都不去了")
+        self._say({"caught": f"抓到了一只{s['kind']}奇波", "lost": "没抓到，记下了", "left": "好，先不管它",
+                   "gone": f"那只{s['kind']}奇波不在了" if nothing else f"没抓住，那只{s['kind']}奇波跑了，用掉 {s['used']} 张卡"}[how] + shut)
+        # 别处还有没有没抓的，调低以前重新看一遍
+        self.run.update(special=None, known=None, again="nothing" if nothing else "done", beside=[place, s["own"]] if why is not None and s["others"] else None)
+        self._arrows = None
+        self._save()
+        return self._go("again")
+
+    def _p_again(self, look, now):
+        """再看一眼原地还有没有别的特殊奇波。没有才能动档位、接着打。"""
+        self._since = now if self._since is None else self._since
+        ignored, waited = bool(self.run["left"]) and self._ignored(look), now - self._since
+        if look.found and not ignored and waited > self.limits.linger:
+            return self._spotted(look, look.place or self.spot.where)
+        if not ignored and not self._steady(look, now, self.limits.settle) and waited <= self.limits.watch:
+            return self.limits.beat
+        if self.run["beside"]:                               # 别说处理完了：旁边那只看不到，也不能接着打，交给用户
+            place, own = self.run["beside"]                  # 照走回去再抓的那一套：脱战，回来看清它的标记就抓，看不到就交给用户
+            self._found_one(SOME, place, here=True, stirred=True, touched=True, own=own)
+            self._save()
+            self._say(BESIDE)
+            return self._go("leave")
+        nothing, self.run["again"] = self.run["again"] == "nothing", ""
+        self._save()
+        return self._go(self._next()) if self.rules.after == "continue" or nothing else self._clean("特殊奇波处理完了")
+
+    # ---- 收尾 ----
+    def _clean(self, reason):
+        if not self._checked:                                # 用户还没同意开始，就什么都不替他动
+            return self._finish(reason)
+        self.port.cease()
+        self._cleaning, self._fixing, self._retreated = reason, None, False
+        return self._go("clean")
+
+    def _p_clean(self, look, now):
+        """脱战、把档位调回去、松开按键。哪一步不成都接着往下做，最后说清楚。"""
+        if self._chased(look):
+            return self.limits.beat
+        restore = self._restore()
+        if restore and not self._keep:
+            if self.tier is None:
+                result = self._do("read_tier")
+                if result is None:
+                    return self.limits.beat_go
+                if not result.ok:
+                    return self._finish(self._cleaning)
+                self._know(result.value[0])
+                return self.limits.beat
+            special = self.run["special"]
+            if special and self.tier != restore["original"] and "keep" not in self._passed:
+                return self._ask("keep", f"那只{special['kind']}奇波还没处理。现在把世界等级调回「{TIERS[restore['original'] - 1]}」，"
+                                 "它会不会消失没人试过。", "先不调，我自己处理", "调回去")
+            if not self._tried:
+                if self._set_tier(restore["original"]) is None:
+                    return self.limits.beat_go
+                self._tried = True                           # 调没调成都再看一眼，最后按实际的档位说
+                return self.limits.beat
+        return self._finish(self._cleaning)
+
+    def _on_keep(self, choice):
+        self._keep = choice != "调回去"
+        return self._go("clean")
+
+    def _give_up(self, reason):
+        """发不了按键了（用户接管、掉线、又按了一次停止）：放手，把档位的情况说清楚。"""
+        self.port.cease()
+        return self._finish(reason, keep=not self._quit)
+
+    def _finish(self, reason, keep=False):
+        """结束。keep：不是用户要停的，进度留着，下次接着做。"""
+        self._drop()                                         # 档位换到一半停的，现在是哪一档说不准，别照换之前的说
+        restore, m, self.question = self._restore(), self.meter, None
+        reason = reason.replace("再点继续", "再重新开始")     # 别处写的话是停下等人用的，这里已经结束了
+        came, met = f"出了 {self.found} 只、" if self.found else "", self.run["met"] + self._waiting(True)
+        text = f"{reason.rstrip('。')}。" + (f"这次用了 {span(m.seconds)}，打了 {m.kills} 只，{came}抓到 {self.run['caught']} 只特殊奇波{f"，用掉 {self.run['cards']} 张卡" if self.run['cards'] else ''}"
+                               f"{f'，碰到 {met} 只今天早先标过的' if met else ''}{self._each()}。" if m.visits or m.kills or self.found or met else "")
+        if restore:
+            now = f"现在是「{TIERS[self.tier - 1]}」" if self.tier else "现在是哪一档没读出来"
+            text += (f"世界等级没调回「{TIERS[restore['original'] - 1]}」，{now}。请你在大地图左上角自己调回来；"
+                     "下次开始我也记得原来是哪一档。")
+        self._go("done")
+        self._say(text)
+        self.run.update(self._books())
+        kept = self.run if keep or not self._checked else None                # 还没开始就结束的，以前的进度别丢
+        self._quietly(self.port.save, {"schema": SCHEMA, "ledger": self.ledger, "run": kept})
+        self._quietly(self.port.release)
+        return self.limits.beat

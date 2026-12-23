@@ -1,0 +1,49 @@
+{
+  "source": "planned",
+  "name": "full-fls-04",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 1690.8,
+      "y": 5806.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1516.0,
+      "y": 6415.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1297.6,
+      "y": 6592.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1286.3,
+      "y": 6566.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1360.0,
+      "y": 6548.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "花林幽境·简易节点",
+    "data_version": "35614636"
+  }
+}

@@ -16,6 +16,20 @@ node.exe java.exe javaw.exe
 """.split())
 
 
+def allow_desktop():
+    """让 Windows 准许开后台桌面（它自己管这叫「子会话」）。新电脑上默认是关的：不先打开，点了开始要白等两分钟，最后只说连不上。
+    本来就开着的什么都不动。返回 ""：开着了；"admin"：要用管理员身份打开软件才开得了；"no"：这台电脑开不了。"""
+    from ok.child_session import win_api
+    try:
+        if win_api.is_enabled():
+            return ""
+        if not win_api.is_elevated():
+            return "admin"
+        return "" if win_api.enable(True) and win_api.is_enabled() else "no"
+    except (AttributeError, OSError):       # 这个版本的 Windows 里没有这几个入口
+        return "no"
+
+
 def is_game(name):
     name = name.lower()
     return name.startswith("azurpromilia") and name.endswith(".exe")

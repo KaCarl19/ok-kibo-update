@@ -9,13 +9,16 @@ from __future__ import annotations
 from collections import deque
 import importlib.util
 import logging
+import math
+from numbers import Real
 import sys
 import time
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread, current_thread
 
+from src.kibo import helpers_alive
 from src.kibo.apmap_client import MapState
-from src.kibo.kibo_marks import KiboMarks
+from src.kibo.kibo_marks import KiboMarks, is_confirmed
 
 APMAP_DIR = Path(__file__).resolve().parents[2] / "apmap"
 if str(APMAP_DIR) not in sys.path:
@@ -24,7 +27,14 @@ if str(APMAP_DIR) not in sys.path:
 SPECIAL_KIBO_MESSAGE = "附近有特殊奇波"
 NOTICE_SECONDS = 8
 
+
+class _ProvisionalState(MapState):
+    """保留普通弱跟踪的导航行为，落地判断可原子地识别同一帧的临时标记。"""
+    provisional = True
+
+
 logger = logging.getLogger(__name__)
+notice_log = logging.getLogger("ok.kibo.notice")
 
 
 def uses_child_session():
@@ -32,11 +42,83 @@ def uses_child_session():
     return bool(og.device_manager and og.device_manager.uses_child_session())
 
 
+def _child_project_dir():
+    """Choose the project identity owning the active child-session agent.
+
+    The development checkout can be reached through a junction.  Resolving
+    ``__file__`` therefore may point at a different path identity than the
+    host process used when it registered the agent.  Prefer a registration
+    whose session matches the current child session, then fall back to the
+    host working directory without ever selecting an unrelated stale agent.
+    """
+    from ok.child_session import protocol, win_api
+
+    current_session = None
+    try:
+        current_session = win_api.child_session_id()
+    except Exception:
+        pass
+    candidates = []
+    for root in (Path.cwd(), APMAP_DIR.parent):
+        root = Path(root)
+        if root not in candidates:
+            candidates.append(root)
+    for root in candidates:
+        info = protocol.read_json(protocol.agent_file(str(root)))
+        if not isinstance(info, dict) or not info.get("port"):
+            continue
+        if current_session is not None and info.get("session") != current_session:
+            continue
+        return str(root)
+    return str(candidates[0] if candidates else APMAP_DIR.parent)
+
+
+_seen = None, 0., 0.            # 从这里要到的最后一张整窗画面；最近一次去要是什么时候；那一张是几时到的（和框架一样用 time.time）
+
+
+def _see(frame, gone=False):
+    """记下刚要到的那一张。没有新的（None）就还是上一张；要不到（gone）的不能再当成现在的样子。"""
+    global _seen
+    _seen = (None, 0., 0.) if gone else (_seen[0], time.monotonic(), _seen[2]) if frame is None else (frame, time.monotonic(), time.time())
+    return frame
+
+
+def latest(within=10.):
+    """画面上现在是什么样：定位那条线手里最后一张整窗画面，只许看不许改。画面一动不动时截图接口不给新的，那一张就还是现在的样子。
+    有一会儿没去要过了（定位没开、正在开游戏、助手断了）是 None。"""
+    frame, asked, _ = _seen
+    return frame if frame is not None and time.monotonic() - asked <= within else None
+
+
+def newest(executor):
+    """手里最晚的那张整窗画面，没有新的一张时用。跑图和定位各要各的，一张只给一边：弹出来的框可能只有定位那边拿到了。"""
+    frame, _, came = _seen
+    ours = getattr(executor, "_last_frame", None)
+    return frame if ours is None or frame is not None and came > getattr(executor, "_last_frame_time", 0.) else ours
+
+
 def child_capture():
+    """后台桌面的画面，定位和认游戏号都从这里要。
+
+    正在开游戏的时候一张也不要：那会儿助手对着的是启动器窗口，画面不动就好几秒才有一张，这边拿走了那边就等不到；
+    两边同时重开截图还会把助手挤崩（2026-12-22 各碰到一次，「启动游戏」都没点成）。
+    """
     from bsm.capture import ExternalFrameCapture
     from ok.child_session.client import AgentClient
-    client = AgentClient(str(APMAP_DIR.parent))
-    return ExternalFrameCapture(client.frame, client.close)
+    from ok.child_session.protocol import AgentError
+    from src.kibo.game_launcher import LOCK
+    client = AgentClient(_child_project_dir())
+
+    def read():
+        if LOCK.locked():
+            return None
+        try:
+            return _see(client.frame())
+        except AgentError as error:
+            _see(None, gone=True)
+            helpers_alive.KEEPER.doubt(f"定位取不到画面：{error}")
+            raise
+    return ExternalFrameCapture(read, client.close)
 
 
 def ok_capture():
@@ -63,11 +145,11 @@ def desktop_capture(app, source=ok_capture):
     def read():
         method = source()
         if method is None:
-            return None
+            return _see(None, gone=True)
         try:
-            return method.get_frame(busy_wait=.25)
+            return _see(method.get_frame(busy_wait=.25))
         except Exception:
-            return None
+            return _see(None, gone=True)
     return ExternalFrameCapture(read, lambda: None)
 
 
@@ -84,13 +166,71 @@ def load_apmap():
     return module
 
 
+LANDING_PLACE_M = 20.   # 地图图标离登记的落点最远 14.8 米（两张图 25 个传送站）
+
+
+def landing_place(region, x, y):
+    """传送点图标旁边登记的准确落点（底图像素）。本机没有数据包、附近没有登记时返回 None。"""
+    from src.kibo import game_data
+    try:
+        data = game_data.load(region)
+        spots = [data.pixel(p.x, p.z) for p in data.places] if data else []
+    except Exception:
+        logger.warning("读取登记的传送落点失败，按没有数据处理", exc_info=True)
+        return None
+    near = min(spots, key=lambda spot: math.dist(spot, (x, y)), default=None)
+    return near if near and math.dist(near, (x, y)) * data.scale <= LANDING_PLACE_M else None
+
+
 FIX_STALE_SECONDS = 1.5
 WORKER_STALL_SECONDS = 10.0
 LOCATOR_RESET_COOLDOWN = 600.0
 
+# 队列里带代号的事件。旧回放只有六个定位字段，原生线程另附截图时刻和可用性。
+_EVENT_SIZES = {
+    "frame": (6, 8), "mount_state": (2,), "sweep_fix": (4,),
+    "region_fallback": (2,), "region_unavailable": (2,), "auto_done": (4,),
+    "special_kibo_batch": (5,), "special_kibo_frame": (3,),
+}
+
+
+def _current_event(event, payload, generation):
+    if event in ("special_kibo_region", "sweep_break"):
+        return type(payload) is int and payload == generation
+    sizes = _EVENT_SIZES.get(event)
+    return sizes is None or (isinstance(payload, (tuple, list)) and len(payload) in sizes
+                             and type(payload[0]) is int and payload[0] == generation)
+
+
+def _number(value):
+    return isinstance(value, Real) and not isinstance(value, bool) and -1e20 < value < 1e20
+
+
+def _map_point(region, x, y):
+    return (isinstance(region, str) and bool(region) and _number(x) and _number(y)
+            and 0 <= x < 8192 and 0 <= y < 8192)
+
+
+def _consistent_sightings(payload):
+    """同拍的方向线索和精确点各走原有通道。错位或残缺的一拍不占用时刻。"""
+    if len(payload) == 5:
+        edge, points, alerted = payload[2:]
+        if type(alerted) is not bool:
+            return False
+        if edge is not None and not (isinstance(edge, (tuple, list)) and len(edge) in (5, 7, 8)
+                                     and edge[3] is True and _map_point(*edge[:3])):
+            return False
+    else:
+        points = payload[2]
+    return isinstance(points, (tuple, list)) and all(
+        isinstance(p, (tuple, list)) and len(p) == 8 and p[3] is False and _map_point(*p[:3])
+        for p in points)
+
 
 class MapService:
+    has_capture_stamp = True
     _instance: "MapService | None" = None
+    _no_helper_at = 0.          # 最近一次看见截图助手断着
 
     @classmethod
     def instance(cls) -> "MapService":
@@ -122,11 +262,19 @@ class MapService:
         self._marks = marks
         self.clock = clock or (marks.clock if isinstance(marks, KiboMarks) else time.time)
         self._day = KiboMarks._day(self.clock())
+        self._created_mono = time.perf_counter()
+        self._special_stamp = None
         self.worker = None
         self._child_session = None
+        self._native_only = False
         self._hz = 8.0
         self.maps: dict = {}
         self.fix = None
+        self.fix_frame_at = None
+        self._source_at = None   # 包含失锁、弱跟踪帧，用于拦截后来才送到的更早结果
+        self._sure = None        # 最后一次认准（不是临时）的位置，换代也留着：传送后用它排除「人其实没走成」
+        self._frame_revision = 0
+        self._await_mount = False
         self.fix_at = 0.0       # 最近一次收到定位结果的时间：太久没更新就不算已定位
         self.frame_at = 0.0     # 最近一次收到画面事件的时间：太久没有就重启定位线程
         self.restart_requested = False  # 跑图发现定位结果卡住时置位，由界面线程的 poll() 重启
@@ -135,10 +283,16 @@ class MapService:
         self.region: str | None = None
         self.heading: float | None = None
         self.mounted = None
-        self.status = "未启动"
+        self.status = "还没开始定位"
         self.loading: str | None = None
         self.fps = 0.0
         self.special_kibo_at = 0.0
+        self._mark_feedback = None
+        self._alert_unlocated = False
+        self.special_alerts = None
+        self._recorded_marks = set()
+        self._retry_after = {}
+        self._record_errors = {}
         self.scans = deque(maxlen=20)
         self.route_events = []
         self.climbing = False
@@ -159,38 +313,99 @@ class MapService:
 
     @property
     def kibo_marks(self):
-        return self._marks or KiboMarks.shared()
+        if self._marks is None:
+            self._marks = KiboMarks.shared()
+        return self._marks
 
     @property
     def marks_version(self):
         return self.kibo_marks.version
 
+    def _clear_pose(self, *, keep_stamp=False):
+        self.fix = self.fix_frame_at = self.heading = self.mounted = None
+        self.fix_at = 0.
+        if not keep_stamp:
+            self._source_at = None
+        self._frame_revision += 1
+
+    def _refresh_mount(self):
+        # 骑乘事件只有代号，没有拍摄时间，且只在状态变化时发出。换日或跨区须重新采样。
+        self.mounted = None
+        self._await_mount = getattr(self.worker, "include_frame_source", False) is True
+        reset = getattr(self.worker, "mount_reset", None)
+        if self._await_mount and reset is not None:
+            reset.set()
+
     def _check_day(self):
         now = self.clock()
         day = KiboMarks._day(now)
+        store = self._marks
+        if isinstance(store, KiboMarks) and KiboMarks._older(day, store.data.get("day")):
+            store.ensure_day(now)
+            if day != store.data.get("day"):
+                return None  # 回拨期间重开程序，不能把新日存档当成旧日底图
+        if KiboMarks._older(day, self._day):
+            return None  # 保留已经开始的新日，时钟恢复前不接收旧日证据
         if self._day != day:
+            self._clear_pose()
+            self._refresh_mount()
             self.kibo_marks.ensure_day(now)
             self.route_events.clear()
             self.scans.clear()
             self.special_kibo_at = 0
+            self._mark_feedback = None
+            self._alert_unlocated = False
+            if self.special_alerts is not None:
+                self.special_alerts.stop()
             self._day = day
+            self._recorded_marks.clear()
+            self._retry_after.clear()
+            self._record_errors.clear()
+        return day
+
+    def _same_day(self, day, generation, stamp=None):
+        if (day is None or generation != self.generation or self.restart_requested
+                or self._pending_locator_reset is not None or self._check_day() != day):
+            return False
+        # 监听器可能重入 poll 并先交付更新的一拍，外层旧拍不能再触发提醒。
+        return stamp is None or (self._fresh_event(stamp)
+                                 and (self._special_stamp is None or stamp >= self._special_stamp))
+
+    def _fresh_event(self, stamp):
+        """原生工作线程使用 perf_counter，标点与记录簿使用北京时间。"""
+        if type(stamp) not in (int, float) or not 0 <= stamp < 1e20:
+            return False
+        wall = self.clock()
+        mono = time.perf_counter()
+        age = mono - stamp
+        if KiboMarks._day(wall) != self._day:
+            return False
+        # 旧离线回放可用从零计的相对时间。原生线程始终声明 include_frame_source。
+        relative = age > WORKER_STALL_SECONDS or (mono < self._created_mono and age < 0)
+        if (getattr(self.worker, "include_frame_source", False) is not True
+                and stamp < self._created_mono and relative):
+            return True
+        return 0 <= age <= FIX_STALE_SECONDS and KiboMarks._day(wall - age) == self._day
 
     @property
     def generation(self):
         return self._generation
 
     # ---- 生命周期 ----
-    def start(self, hz: float = 8.0, *, recovery_region=None):
+    def start(self, hz: float = 8.0, *, recovery_region=None, native_only=False):
         with self._lock:
             if self.worker is not None:
+                return
+            child = uses_child_session()
+            if native_only and not child:
+                self.status = "原生 PC 子会话不可用，自动标记已停止"
                 return
             app = load_apmap()
             if self._generation == 0:
                 import cv2
                 cv2.setNumThreads(2)
-            self._generation += 1
-            self.mounted = None
-            self._child_session = uses_child_session()
+            self._next_generation()
+            self._child_session = child
             self._hz = hz
             capture_factory = child_capture if self._child_session else (lambda: desktop_capture(app))
 
@@ -202,24 +417,67 @@ class MapService:
 
             worker = app.LiveWorker(hz, self._locator_region or self._selected_region, include_pois=False,
                                     capture_factory=fresh_capture if recovery_region else capture_factory)
+            worker.include_frame_source = True
             worker.recovery_region = recovery_region
             self._select_worker_region(worker)
             worker.start()
             self.worker = worker
+            self._native_only = native_only
             self.frame_at = time.time()
             self.status = "正在加载地图"
 
     def stop(self):
         with self._lock:
-            self._pending_locator_reset = None
-            self.restart_requested = False
             if self.worker is not None:
-                self.worker.stop.set()
-                self.worker = None
-                self.fix = self.heading = self.mounted = None
-                self.status = "未启动"
+                self._generation += 1  # 监听器重入停止后，外层半拍不得继续写簿或发提醒
+            self._disconnect()
+
+    def _disconnect(self):
+        worker, self.worker = self.worker, None
+        self._native_only = False
+        if self.special_alerts is not None:
+            self.special_alerts.stop()
+        self._mark_feedback = None
+        self.special_kibo_at = 0
+        self._pending_locator_reset = None
+        self.restart_requested = False
+        if worker is not None:
+            self._clear_pose()
+            self.status = "还没开始定位"
+            worker.stop.set()
+            # 截图句柄由原线程 finally 释放。界面只短等一次，绝不消费旧队列。
+            thread = getattr(worker, "thread", None)
+            if isinstance(thread, Thread) and thread is not current_thread() and thread.is_alive():
+                thread.join(timeout=.1)
+                if thread.is_alive():
+                    logger.warning("定位线程仍在退出，已停止接收旧结果")
 
     # ---- 事件 ----
+
+    def request_landing_prior(self, region: str, x: float, y: float) -> bool:
+        """传送后只给当前路线一次短时局部搜索。换代排除传送前在途结果。
+        (x, y) 是地图上的图标。知道登记的准确落点和传送前的位置时，站着不动也能认；缺一样就照旧要动一下。"""
+        before = self._sure
+        place = landing_place(region, x, y) if before else None  # 第一次要读零点几秒文件，放在锁外
+        with self._lock:
+            request = getattr(self.worker, "request_landing_prior", None)
+            if (not callable(request) or not region or self._locator_region != region
+                    or self._pending_locator_reset is not None or self.restart_requested
+                    or not (0 <= x < 8192 and 0 <= y < 8192)):
+                return False
+            self._next_generation()
+            if place is None:
+                request(self._generation, region, x, y)
+            else:
+                self.worker.selection.put((self._generation, region, True, (*place, time.perf_counter(), before)))
+            return True
+
+    def recent_route_detail(self) -> bool:
+        """仅供路线延后一次丢失重启，不返回或恢复旧坐标。"""
+        with self._lock:
+            signal = getattr(self.worker, "route_detail", None)
+            return bool(self._locator_region and isinstance(signal, tuple)
+                        and signal[0] == self.generation and 0 <= time.perf_counter() - signal[1] <= 1.5)
 
     def request_locator_reset(self, region: str) -> bool:
         """路线线程请求冷启动。立即撤下旧结果，下一次界面轮询负责换代。"""
@@ -231,14 +489,38 @@ class MapService:
             self._pending_locator_reset = region, self.generation
             if self._locator_region is not None:
                 self._locator_region = region  # 以本次落地目标重建，丢弃旧路线的匹配范围
-            self.fix = self.heading = self.mounted = self.region = None
-            self.fix_at = 0.0
+            self._clear_pose()
+            self.region = None
             return True
 
+    def _accept_region_fallback(self, payload):
+        if not _current_event("region_fallback", payload, self.generation):
+            return False
+        selected = payload[1]
+        if self._locator_region is not None or selected is None or selected != self._selected_region:
+            return False
+        # 同代接管，不再发 selection 丢掉刚确认的锚点。
+        self._selected_region = None
+        self._mark_feedback = None
+        self.special_kibo_at = 0.
+        return True
+
+    def _notify_region_fallback(self):
+        day, generation = self._day, self.generation
+        self._notify("auto_region", None)
+        if self._same_day(day, generation):
+            self._notify("region_notice", "当前不在所选区域，已改为自动")
+
     def _restart_worker(self):
+        self._mark_feedback = None
         pending = self._pending_locator_reset
         coverage = self.worker.sweep_active.is_set()
-        self.stop()
+        old = self.worker
+        native_only = self._native_only
+        # 只继承停止请求前已经排队的回退。退出等待期间新增的结果一律丢弃。
+        fallbacks = old.events.pending_fallbacks()
+        self._disconnect()
+        fallback = any(self._accept_region_fallback(p) for p in fallbacks)
         region = None
         conflicting_region = False
         if pending:
@@ -255,12 +537,49 @@ class MapService:
                                   and self._selected_region not in (None, region))
             if conflicting_region:
                 self._selected_region = None
-        self.start(self._hz, recovery_region=region)
+        self.start(self._hz, recovery_region=region, native_only=native_only)
+        if self.worker is None:
+            self._notify("sweep_break", self.generation)
+            return
         if coverage:
             self.worker.sweep_active.set()
+        day, generation = self._day, self.generation
         self._notify("sweep_break", self.generation)
-        if conflicting_region:
+        if not self._same_day(day, generation):
+            return
+        if fallback:
+            self._notify_region_fallback()
+        elif conflicting_region:
             self._notify("auto_region", None)
+
+    def _accept_frame(self, payload):
+        day = self._check_day()
+        if not day:
+            return False
+        if payload[2] == "已定位":
+            fix = payload[1]
+            if (not _map_point(getattr(fix, "region", None), getattr(fix, "x", None), getattr(fix, "y", None))
+                    or not _number(getattr(fix, "score", None))
+                    or payload[5] is not None and not _number(payload[5])):
+                return False
+        if len(payload) == 6:
+            return getattr(self.worker, "include_frame_source", False) is not True
+        captured, unavailable = payload[6:]
+        return (type(unavailable) is bool and type(captured) in (float, int)
+                and 0 < captured <= self.clock() <= captured + FIX_STALE_SECONDS
+                and (self._source_at is None or captured > self._source_at)
+                and KiboMarks._day(captured) == day)
+
+    def _accept_mount(self, mounted):
+        if type(mounted) is not bool or not self._check_day():
+            return False
+        if self._await_mount:
+            reset = getattr(self.worker, "mount_reset", None)
+            if self.fix is None or self._source_at is None or (reset is not None and reset.is_set()):
+                self._refresh_mount()
+                return False
+            self._await_mount = False
+        return True
 
     def poll(self):
         with self._lock:
@@ -270,7 +589,10 @@ class MapService:
             if self._pending_locator_reset is not None:
                 self._restart_worker()
                 return
-            stalled = self.frame_at and self.status != "正在加载地图" and time.time() - self.frame_at > WORKER_STALL_SECONDS
+            if helpers_alive.KEEPER.broken:
+                self._no_helper_at = time.time()     # 没有助手就没有画面，重启定位没用，还要重新加载整张地图。接上以后重新等
+            stalled = (self.frame_at and self.status != "正在加载地图"
+                       and time.time() - max(self.frame_at, self._no_helper_at) > WORKER_STALL_SECONDS)
             if self.restart_requested or stalled:
                 logger.warning("定位卡住（%s），重启定位线程", "跑图请求" if self.restart_requested else "没有新画面")
                 self._restart_worker()
@@ -278,28 +600,195 @@ class MapService:
             if self._child_session is not None and self._child_session != uses_child_session():
                 self.region = None
                 self.special_kibo_at = 0
+                if self._native_only:
+                    self.stop()
+                    self.status = "原生 PC 子会话不可用，自动标记已停止"
+                    self._notify("sweep_break", self.generation)
+                    return
                 self._restart_worker()
                 return
-            for event, payload in self.worker.drain():
-                if event in ("frame", "sweep_fix", "mount_state", "sweep_catch") and payload[0] != self.generation:
+            # 重启会换队列并递增 generation。监听器也可能在轮询中重入并换掉工作线程。
+            source = self.worker
+            for event, payload in source.drain():
+                if source is not self.worker or self.restart_requested or self._pending_locator_reset is not None:
+                    break
+                if event in ("pois", "sweep_catch") or not _current_event(event, payload, self.generation):
                     continue
-                if event == "sweep_break" and payload != self.generation:
+                if event == "region_fallback":
+                    if self._accept_region_fallback(payload):
+                        self._notify_region_fallback()
                     continue
-                if event in ("pois", "sweep_catch"):
+                if event == "special_kibo_region":
+                    if self.special_alerts is not None:
+                        self.special_alerts.changed_region()
+                    self._clear_pose(keep_stamp=True)
+                    self._refresh_mount()
+                    self._mark_feedback = None
+                    self._alert_unlocated = False
+                    self.special_kibo_at = 0.
                     continue
-                self._apply(event, payload)
-                self._notify(event, payload)
+                if event in ("special_kibo_batch", "special_kibo_frame"):
+                    stamp = payload[1]
+                    if (not self._check_day() or not self._fresh_event(stamp) or not _consistent_sightings(payload)
+                            or self._special_stamp is not None and stamp <= self._special_stamp):
+                        continue
+                    self._special_stamp = stamp
+                    if event == "special_kibo_batch":
+                        self._kibo_batch(*payload)
+                    else:
+                        self.apply_sightings(payload[2], stamp)
+                    continue
+                if event == "frame" and not self._accept_frame(payload):
+                    continue
+                if event == "mount_state" and not self._accept_mount(payload[1]):
+                    continue
+                if (event in ("special_kibo", "special_kibo_seen")
+                        and getattr(source, "include_frame_source", False) is True):
+                    continue  # 原生模式只收带采集时刻和代次的整拍
+                if event in ("sweep_fix", "special_kibo"):
+                    stamp = payload[3] if event == "sweep_fix" else payload
+                    day = self._check_day()
+                    if not day or not self._fresh_event(stamp):
+                        continue
+                    if event == "special_kibo":
+                        self._apply(event, payload, expected_day=day)
+                    if self._same_day(day, self.generation):
+                        self._notify(event, payload)
+                    continue
+                day = self._day
+                self._apply(event, payload, expected_day=day)
+                if day != self._day:
+                    continue
+                self._notify(event, payload[:6] if event == "frame" else payload)
+
+    def _kibo_batch(self, generation, stamp, edge, precise, alerted):
+        """同一拍的提示只认该拍实际保存的结果，绝不反查附近的历史标点。"""
+        day = self._check_day()
+        if not self._same_day(day, generation, stamp):
+            return
+        alerts = self.special_alerts
+        pairs = [] if alerts is not None else None
+        if alerted:
+            self._mark_feedback = None
+        if edge:
+            mark = self._apply("special_kibo_seen", edge, expected_day=day)
+            if not self._same_day(day, generation, stamp):
+                return
+            if pairs is not None:
+                pairs.append((edge, mark))
+            self._notify("special_kibo_seen", edge)
+            if not self._same_day(day, generation, stamp):
+                return
+        confirmed = self.apply_sightings(precise, stamp, pairs=pairs, expected_day=day)
+        if not self._same_day(day, generation, stamp):
+            return
+        if alerts is not None and alerts is self.special_alerts:
+            try:
+                alerts.receive(generation, stamp, pairs, alerted)
+            except Exception:
+                alerts.stop()
+        if not self._same_day(day, generation, stamp):
+            return
+        if alerted:
+            self.special_kibo_at = self.clock()
+            self._alert_unlocated = not edge and not precise
+            # 仅汇总本拍证据；边缘方向和旧星标都不是本次精确坐标。
+            outcome = ("有坐标，精确确认" if confirmed else "无确认坐标，候选待核" if precise else
+                       "无确认坐标，仅边缘方向" if edge else "本帧无可信定位，等待新的独立观测")
+            notice_log.info("特殊奇波提醒：%s，精确确认数=%d", outcome, len(confirmed))
+        for mark in confirmed:
+            if not self._same_day(day, generation, stamp):
+                return
+            self._record_confirmation(mark, stamp, alerted)
+        if alerted and self._same_day(day, generation, stamp):
+            self._notify("special_kibo", stamp)
+
+    def _record_confirmation(self, mark, stamp, alerted):
+        """只有本拍精确确认能触发写簿。失败不缓存坐标，在下次精确观测时重试。"""
+        day = self._check_day()
+        if not day or ("last" in mark and KiboMarks._day(mark["last"]) != day):
+            return
+        key = mark["region"], mark.get("id")
+        if not key[1]:
+            return
+        if not alerted and (key in self._recorded_marks or stamp < self._retry_after.get(key, 0)):
+            return
+        # 界面尚未就绪、写入异常时限频，防止高频读写和回调重入。
+        self._retry_after[key] = stamp + 1.
+        generation = self.generation
+        if self._notify("special_kibo_record", mark) and self._same_day(day, generation, stamp):
+            self._recorded_marks.add(key)
+            self._retry_after.pop(key, None)
+
+    def apply_sightings(self, sightings, stamp, *, pairs=None, expected_day=None):
+        """同一张小地图的精确峰一起分配，整帧处理完成后再通知界面。"""
+        pending = list(sightings)
+        confirmed = []
+        if not pending:
+            return confirmed
+        with self._lock:
+            ordered = []
+            day, generation = self._check_day(), self.generation
+            if (expected_day is not None and expected_day != day) or not self._same_day(day, generation, stamp):
+                return []
+            store = self.kibo_marks
+            with store.lock:
+                while pending:
+                    index = store.next_sighting(pending, stamp) if len(pending) > 1 else 0
+                    observation = (*pending.pop(index), stamp)
+                    mark = self._apply("special_kibo_seen", observation, expected_day=day)
+                    if not self._same_day(day, generation, stamp):
+                        return []
+                    if pairs is not None:
+                        pairs.append((observation, mark))
+                    if mark and not observation[3] and is_confirmed(mark):
+                        confirmed.append(mark)
+                    ordered.append(observation)
+            for observation in ordered:
+                if not self._same_day(day, generation, stamp):
+                    return []
+                self._notify("special_kibo_seen", observation)
+            return confirmed if self._same_day(day, generation, stamp) else []
 
     def _notify(self, event, payload):
+        acknowledged = False
+        day, generation = self._day, self.generation
+        source, revision = self.worker, self._frame_revision
+        special = event.startswith("special_kibo")
+        stamp = payload if event == "special_kibo" else self._special_stamp if special else None
         for listener in list(self.listeners):
+            if source is not self.worker or not self._same_day(day, generation, stamp):
+                break
+            if event == "frame" and (revision != self._frame_revision or
+                    self._source_at is not None and not 0 <= self.clock() - self._source_at <= FIX_STALE_SECONDS):
+                break
+            if event == "mount_state" and payload[1] is not self.mounted:
+                break
+            if event == "sweep_fix" and not self._fresh_event(payload[3]):
+                break
+            key = None
+            if event == "special_kibo_record" and isinstance(payload, dict) and payload.get("id"):
+                key = (id(listener), payload["region"], payload["id"])
             try:
-                listener(event, payload)
-            except Exception:
+                if listener(event, payload) is True:
+                    acknowledged = True
+                    if key is not None:
+                        self._record_errors.pop(key, None)
+            except Exception as exc:
+                # 同一记录簿持续异常时只压掉重复报错，不降低新的精确观测补写机会。
+                if key is not None:
+                    cause = (type(exc), getattr(exc, "errno", None), getattr(exc, "winerror", None))
+                    if self._record_errors.get(key) == cause:
+                        continue
+                    self._record_errors[key] = cause
                 logger.exception("地图事件回调出错")
+        return acknowledged
 
-    def _apply(self, event, payload):
+    def _apply(self, event, payload, *, expected_day=None):
         with self._lock:
-            self._check_day()
+            day = self._check_day()
+            if (expected_day is not None and expected_day != day) or (not day and event.startswith("special_kibo")):
+                return
             if event == "maps":
                 self.maps = payload
             elif event == "loading":
@@ -310,12 +799,21 @@ class MapService:
             elif event in ("status", "worker_failed"):
                 self.status = payload
             elif event == "frame":
-                _generation, fix, state, _elapsed, fps, heading = payload
+                _generation, fix, state, _elapsed, fps, heading, *source = payload
+                self._frame_revision += 1
+                self._source_at = source[0] if len(source) == 2 else None
+                self.fix_frame_at = None
                 self.status, self.fps = state, fps
                 self.frame_at = time.time()
                 if state == "已定位" and fix is not None:
                     self.fix, self.region = fix, fix.region
                     self.fix_at = self.frame_at
+                    if not getattr(fix, "provisional", False):
+                        self._sure = fix
+                    if (len(source) == 2 and source[1] is False and _generation == self.generation
+                            and not getattr(fix, "provisional", False) and type(source[0]) in (float, int)
+                            and 0 < source[0] <= self.frame_at):
+                        self.fix_frame_at = source[0]
                     self.heading = heading
                 else:
                     self.fix = self.heading = None
@@ -323,14 +821,61 @@ class MapService:
                 self.mounted = payload[1]
             elif event == "special_kibo_seen":
                 region, x, y, edge, _score, *detail = payload
-                self.kibo_marks.observe(region, x, y, edge, **(dict(source=detail[0], radius=detail[1], ray=detail[2] if len(detail)>2 else None) if detail else {}))
+                now = self.clock()
+                if KiboMarks._day(now) != day:
+                    return
+                mark = self.kibo_marks.observe(region, x, y, edge, now=now, **(dict(
+                    source=detail[0], radius=detail[1], ray=detail[2] if len(detail)>2 else None,
+                    frame_key=detail[3] if len(detail)>3 else None
+                ) if detail else {}))
+                if mark is None:
+                    reason = "这附近你说过看错了，没有再标"
+                elif not is_confirmed(mark):
+                    reason = "以前就没看清，这次也还没" if mark.get("review") else "只看到个方向，飞近了才知道在哪"
+                elif edge:
+                    reason = "就是标过的那一只"
+                elif mark.get("precise_hits") == 1:
+                    reason = "看清了，已经标在地图上"
+                else:
+                    reason = "还是标过的那一只，位置更准了"
+                now = self.clock()
+                old = self._mark_feedback
+                if not old or old[:2] != (region, reason) or now - old[2] >= NOTICE_SECONDS:
+                    notice_log.info("特殊奇波观测：%s", reason)
+                self._mark_feedback = (region, reason, now)
+                return mark
             elif event == "special_kibo":
-                self.special_kibo_at = time.time()
+                self._alert_unlocated = False
+                self.special_kibo_at = self.clock()
+                feedback = self._mark_feedback
+                if (not feedback or not 0 <= self.clock() - feedback[2] <= 1
+                        or (self.region is not None and self.region != feedback[0])):
+                    self._mark_feedback = None
+                notice_log.info("特殊奇波提醒：无本拍精确坐标（独立通知）")
+
+    def mark_notice(self, region):
+        """仅用于大地图提示，不改变跑图判断或已确认数量。"""
+        with self._lock:
+            if not self._check_day():
+                return "还没定出位置，再看几眼就有了"
+            feedback = self._mark_feedback
+            if feedback and feedback[0] == region and 0 <= self.clock() - feedback[2] < NOTICE_SECONDS:
+                if self._alert_unlocated and 0 <= self.clock() - self.special_kibo_at < NOTICE_SECONDS:
+                    return "这一下没定出位置。刚才那次：" + feedback[1]
+                return feedback[1]
+            return "还没定出位置，再看几眼就有了"
 
     def record_scan(self, sample):
         with self._lock:
-            self._check_day()
-            self.scans.append((sample.region, sample.x, sample.y, time.time()))
+            day = self._check_day()
+            stamp = getattr(sample, "t", None)
+            now = self.clock()
+            if not day or KiboMarks._day(now) != day:
+                return
+            if stamp is not None and (type(stamp) not in (int, float) or not 0 < stamp <= now
+                                      or KiboMarks._day(stamp) != day):
+                return
+            self.scans.append((sample.region, sample.x, sample.y, now))
 
     def add_route_event(self, kind, region, x, y):
         with self._lock:
@@ -419,11 +964,17 @@ class MapService:
         else:
             worker.selection.put((self._generation, self._selected_region))
 
+    def _next_generation(self):
+        self._clear_pose()
+        self._await_mount = False
+        self._special_stamp = None
+        self._generation += 1
+        self._mark_feedback = None
+        self.special_kibo_at = 0.
+
     def _change_search(self):
         if self.worker is not None:
-            self._generation += 1
-            self.fix = self.heading = self.mounted = None
-            self.fix_at = 0.0
+            self._next_generation()
             self._select_worker_region(self.worker)
 
     def set_locator_region(self, region: str | None):
@@ -444,20 +995,28 @@ class MapService:
 
     def state(self) -> MapState:
         with self._lock:
-            self._check_day()
+            current = (self._check_day() is not None and not getattr(self, "restart_requested", False)
+                       and getattr(self, "_pending_locator_reset", None) is None)
             fix = self.fix
+            now = time.time()
+            captured = getattr(self, "_source_at", None)
             # 定位结果超过 FIX_STALE_SECONDS 没更新（画面卡住、被界面挡住）就不算已定位：
             # 否则跑图会拿着旧位置和旧朝向一直原地转向。
-            located = (fix is not None and self.status == "已定位"
-                       and time.time() - self.fix_at <= FIX_STALE_SECONDS)
+            located = (current and fix is not None and self.status == "已定位"
+                       and 0 <= now - self.fix_at <= FIX_STALE_SECONDS
+                       and (captured is None or 0 <= now - captured <= FIX_STALE_SECONDS))
             if not located:
                 fix = None
             m_per_px = None
             if fix is not None:
                 from apmap.bsm.render import METERS_PER_PIXEL
                 m_per_px = METERS_PER_PIXEL.get(fix.region)
-            notice = SPECIAL_KIBO_MESSAGE if time.time() - self.special_kibo_at < NOTICE_SECONDS else None
-            return MapState(region=fix.region if fix else None,
+            notice = (SPECIAL_KIBO_MESSAGE if current and self.special_kibo_at
+                      and 0 <= self.clock() - self.special_kibo_at < NOTICE_SECONDS else None)
+            snapshot = _ProvisionalState if getattr(fix, "provisional", False) else MapState
+            return snapshot(region=fix.region if fix else None,
                             x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
                             heading=self.heading if located else None, score=float(fix.score) if fix else None,
-                            fix=located, m_per_px=m_per_px, notice=notice, t=time.time(), mounted=self.mounted)
+                            fix=located, m_per_px=m_per_px, notice=notice, t=now,
+                            mounted=self.mounted if current else None,
+                            fix_at=(captured or getattr(self, "fix_frame_at", None) or self.fix_at) if located else None)

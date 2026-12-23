@@ -8,6 +8,8 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 from ok.ui.qt.kit import Button, Pill
 
+from src.ui.floating import main_window
+
 
 ART = Path(__file__).resolve().parents[2] / "assets/ui"
 STATES = {
@@ -124,7 +126,7 @@ class _RouteActivity(QObject):
     def eventFilter(self, obj, event):
         kind = event.type()
         if kind in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel, QEvent.TouchBegin):
-            if isinstance(obj, QWidget) and obj.window() is self.parent().window():
+            if isinstance(obj, QWidget) and main_window(obj) is main_window(self.parent()):
                 self._active_at = time.monotonic()
         return False
 

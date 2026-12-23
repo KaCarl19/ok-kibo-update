@@ -1,0 +1,56 @@
+{
+  "source": "planned",
+  "name": "full-fls-08",
+  "region": "fls",
+  "arrive_m": 10.0,
+  "waypoints": [
+    {
+      "x": 1653.6,
+      "y": 2647.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1717.0,
+      "y": 2896.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1428.7,
+      "y": 3578.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1158.3,
+      "y": 3678.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1119.5,
+      "y": 3977.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 826.7,
+      "y": 4291.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    }
+  ],
+  "replay": true,
+  "mesh_metadata": {
+    "planner": "route_design",
+    "station": "丰饶谷地·简易节点",
+    "data_version": "35614636"
+  }
+}

@@ -1,4 +1,5 @@
 """冒险地图配准。scale 表示每个世界像素对应的截图像素数。"""
+from dataclasses import dataclass
 from math import dist
 import unicodedata
 
@@ -9,6 +10,13 @@ from apmap.bsm.render import METERS_PER_PIXEL
 
 
 BORDER_RADIUS = 150  # 世界像素：离场景边界传送点这么近的传送点会把人送进另一个场景（如 新芽山谷「夏露露村」→ 夏露露村场景）
+
+
+def transfers(data, region):
+    """这张图上真能传过去的点，底图像素。通往别的图的出口、紧挨着它的、要先做任务才开的不算。"""
+    ways_out = [(p.x, p.y) for p in data.points if p.region == region and p.sub == "sceneBorderTransfer"]
+    return [(p.x, p.y) for p in data.points if p.region == region and p.category == "transfer" and p.sub in ("transfer", "subTransfer") and not p.prereq
+            and not any(dist((p.x, p.y), way) <= BORDER_RADIUS for way in ways_out)]
 
 
 def nearest_transfer(data, region, x, y, max_m=150):
@@ -26,6 +34,33 @@ def nearest_transfer(data, region, x, y, max_m=150):
     return None
 
 
+@dataclass(frozen=True)
+class BossPort:
+    """大地图上点开能直接传送的首领。x、y 是图标，land 是落点（都是底图像素）：离首领 26 到 70 米，落地不会开打。"""
+    name: str
+    x: float
+    y: float
+    land: tuple
+
+
+# 游戏里有「传送」按钮的首领就这九个，别的首领只能追踪。怯影之翼的洞四面都是空气墙，飞不进去，只能这样进（主人 2026-12-22）
+BOSS_PORTS = {
+    "xysg": (BossPort("铁鬃霸主", 3452, 5198, (3422, 5360)), BossPort("森彩灵蝶", 2877, 3272, (2878, 3546)),
+             BossPort("巨刺凶鸟", 4861, 3267, (5103, 3331)), BossPort("角斗蜥", 4413, 5788, (4321, 5729)),
+             BossPort("怯影之翼", 1322, 3160, (1298, 3360))),
+    "fls": (BossPort("雷冠牦", 5343, 833, (5284, 966)), BossPort("柯瑞夏", 3268, 4636, (3277, 4552)),
+            BossPort("阿玛尔蒂亚", 6535, 1424, (6372, 1526)), BossPort("炎鬃霸主", 3938, 5685, (3858, 5785))),
+}
+
+
+def lookout(region, spots, reach_m=100.):
+    """这些地方（底图像素）从哪个首领的落点看得到最多：(BossPort, 看得到的是第几个)。一处都看不到是 (None, ())。"""
+    def seen(port):
+        return tuple(i for i, spot in enumerate(spots) if dist(port.land, spot) * METERS_PER_PIXEL[region] <= reach_m)
+    port = max(BOSS_PORTS.get(region, ()), key=lambda port: len(seen(port)), default=None)
+    return (port, seen(port)) if port is not None and seen(port) else (None, ())
+
+
 def normalized_title(text):
     return "".join(unicodedata.normalize("NFKC", text).split())
 
@@ -38,6 +73,12 @@ def map_header(title, floor):
             or (title.startswith("冒") and "地" in title[1:4])  # 2026-12-11 读成「冒检地扫克大风车」
             or (any(hint in title for hint in ("冒险地", "险地", "新芽山谷", "弗利斯城邦", "夏露露村"))
                 and re.search(r"[0-9]+层", normalized_title(floor)) is not None))
+
+
+def clickable(x, y):
+    """大地图上这个位置点得到传送点：四周的面板和按钮以外，也不压着底下那条缩放条。缩放条上下一带都会把点击吃掉
+    （2026-12-22 弗利斯，传送点在 (.42, .89)，两次都点不开）。"""
+    return .08 <= x <= .665 and .08 <= y <= .92 and not (.36 <= x <= .64 and y >= .85)
 
 
 def drag_origin(frame, dx, dy, avoid=()):

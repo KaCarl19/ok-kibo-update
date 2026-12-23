@@ -4,38 +4,55 @@
 ok 的「以管理员运行代理」又会变成 SYSTEM 身份连不上。所以由跑图/AI 操控任务通过 ok 代理把本脚本启动进子会话，
 本脚本自己申请管理员身份（UAC），再按任务的命令发键鼠。
 
-安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / drag / release_all / quit；
+安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / drag / card_page / release_all / quit；
+card_page 仅在本连接已受限打开 G 时按序核对左栏，不接受任意鼠标位置、方向或滚动量。
 click / drag（拖动地图）只能在游戏窗口客户区内（按 0–1 比例坐标，助手自己找游戏窗口换算）；不能输入文字或启动程序。连接断开、或有键按着但 2 秒没收到命令，就松开所有键。
 只由勾选了「我已了解键鼠模拟的封号风险」的任务启动（见 CLAUDE.md 安全分层）。
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import socket
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+# Keep the spelling used to launch the checkout.  ``resolve()`` follows the
+# desktop junction to H: and makes the framework project hash select a
+# different child-session registration from the host process.
+ROOT = Path(__file__).absolute().parents[2]
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ok-kibo"
 CONN_FILE = STATE_DIR / "child_input.json"
 LOG_FILE = STATE_DIR / "child_input.log"
 MUTEX = "Local\\ok-kibo-child-input"
 HOLD_TIMEOUT = 2.0      # 有键按着时，多久没命令就全部松开
+MAX_TAP = 1.8
+TAP_SLACK = .15
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
-COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "release_all", "quit"}
-VERSION = 5  # GPT：让旧助手重启，以按游戏进程名验证各服窗口。
+COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "card_page", "launcher_click", "release_all", "quit"}
+VERSION = 12  # 点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
 GAME_CLASS = "UnityWndClass"
+
+WALK_TAP_KEYS = {"w", "s"}
+WALK_TAP_MIN = .08
+WALK_TAP_MAX = .24
+WALK_TAP_SINGLE = .03
+WALK_MOVE_MAX = 900
+WALK_EXPIRY_MAX = .65
 
 VK = {"space": 0x20, "shift": 0x10, "lshift": 0xA0, "ctrl": 0x11, "alt": 0x12, "esc": 0x1B, "escape": 0x1B,
       "tab": 0x09, "enter": 0x0D, "return": 0x0D, "capslock": 0x14, "up": 0x26, "down": 0x28, "left": 0x25,
-      "right": 0x27}
+      "right": 0x27, "`": 0xC0}
 VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 EXTENDED = {0x26, 0x28, 0x25, 0x27}
+BUTTONS = {"mouse_left": 0x01, "mouse_right": 0x02, "mouse_middle": 0x04}               # 战斗用，按在指针现在的位置
+BUTTON_EVENTS = {0x01: (0x0002, 0x0004), 0x02: (0x0008, 0x0010), 0x04: (0x0020, 0x0040)}     # 虚拟键码 → (按下, 松开)
 
 
 def vk_code(key) -> int:
@@ -62,14 +79,66 @@ def runtime_pythonw(project_dir):
             return candidate
     raise FileNotFoundError("找不到 pythonw.exe，无法启动子会话输入助手")
 
+@contextmanager
+def _pressed_button(check, change):
+    """按下前先确认。即使中途失去焦点或抛错也必须尝试释放。"""
+    check()
+    try:
+        change(True)
+        yield
+    finally:
+        change(False)
+
+
+class TooLate(ValueError):
+    """过了时限，没有按。画面可能已经不是主程序刚才看的那张。"""
+
+
+def close_crash_boxes():
+    """关掉后台桌面里别的程序崩了弹出来的「停止工作」：它盖在游戏中间，鼠标就按不到游戏上（12-23 验收时碰到，跟着系统启动的 QuickLook 崩了，打奇波停在第一处）。
+    只认 Windows 自己的报错程序，只发普通的关闭。游戏和我们的助手崩了不归这里：那两样有人接着管（game_launcher、helpers_alive）。
+    用户自己桌面上的一律不碰。返回关了谁的。"""
+    import ctypes
+    import psutil
+    import win32gui
+    import win32process
+    from src.kibo.game_locale import game_exe
+    if _session_id() in (None, int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())):
+        return []
+    closed = []
+
+    def look(hwnd, _):
+        if win32gui.GetClassName(hwnd) != "#32770" or not win32gui.IsWindowVisible(hwnd):
+            return
+        try:
+            box = psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1])
+            if box.name().lower() != "werfault.exe":
+                return
+            fell = box.parent()                 # 报错程序是崩掉的那个叫起来的
+            name = fell.name() if fell is not None else ""
+        except psutil.Error:
+            return
+        if not name.lower().startswith("python") and not game_exe(name):
+            win32gui.PostMessage(hwnd, 0x0010, 0, 0)        # WM_CLOSE
+            closed.append(name)
+    win32gui.EnumWindows(look, None)
+    return closed
+
+
 class SendInputBackend:
     """真正发键鼠（只在子会话里的助手进程使用）。"""
 
     def __init__(self):
         import ctypes
         self.user32 = ctypes.windll.user32
+        self.closed = []  # 最近一次启动器点击前关掉的外部窗口类名
 
     def key(self, vk, down):
+        if vk in BUTTON_EVENTS:
+            if down:
+                self._over_game()
+            self.user32.mouse_event(BUTTON_EVENTS[vk][0 if down else 1], 0, 0, 0, 0)
+            return
         scan = self.user32.MapVirtualKeyW(vk, 0)
         flags = (0 if down else 2) | (1 if vk in EXTENDED else 0)
         self.user32.keybd_event(vk, scan, flags, 0)
@@ -78,7 +147,7 @@ class SendInputBackend:
         from src.kibo.camera import move_mouse_relative
         move_mouse_relative(int(dx), int(dy))
 
-    def _game_point(self, nx, ny):
+    def _game_point(self, nx, ny, expected_window=None):
         """游戏窗口客户区内 (nx, ny)（0–1）→ 屏幕坐标。找不到游戏窗口就报错。"""
         import ctypes
         from ctypes import wintypes
@@ -96,31 +165,276 @@ class SendInputBackend:
         if not game_exe(name):
             raise ValueError("子会话里没找到游戏窗口")
         rect = wintypes.RECT()
-        u.GetClientRect(hwnd, ctypes.byref(rect))
-        point = wintypes.POINT(round(rect.right * nx), round(rect.bottom * ny))
-        u.ClientToScreen(hwnd, ctypes.byref(point))
+        if not u.GetClientRect(hwnd, ctypes.byref(rect)) or min(rect.right, rect.bottom) <= 0:
+            raise ValueError("游戏窗口尺寸异常")
+        if expected_window is not None and (expected_window != [hwnd, rect.right, rect.bottom]
+                                            or u.GetForegroundWindow() != hwnd or u.IsIconic(hwnd)):
+            raise ValueError("游戏窗口、前台或尺寸已变化")
+        point = wintypes.POINT(min(rect.right-1, round(rect.right * nx)),
+                               min(rect.bottom-1, round(rect.bottom * ny)))
+        if not u.ClientToScreen(hwnd, ctypes.byref(point)):
+            raise ValueError("游戏窗口坐标无效")
         return point.x, point.y
 
-    def drag(self, x1, y1, x2, y2, seconds):
+    def _over_game(self):
+        """鼠标键按在指针现在的位置：前台必须是游戏，指针必须在它的画面里，没有别的窗口盖着。"""
+        import ctypes
+        from ctypes import wintypes
+        (left, top), (right, bottom) = self._game_point(0., 0.), self._game_point(1., 1.)
+        u, cursor = self.user32, wintypes.POINT()
+        hwnd = u.FindWindowW(GAME_CLASS, None)
+        if (u.GetForegroundWindow() != hwnd or not u.GetCursorPos(ctypes.byref(cursor))
+                or not (left <= cursor.x <= right and top <= cursor.y <= bottom) or u.WindowFromPoint(cursor) != hwnd):
+            raise ValueError("鼠标不在游戏画面里，没有按" + self._whose_window(cursor, hwnd))
+
+    def _whose_window(self, cursor, game):
+        """指针底下是别的程序的窗口时，说清是谁，用户好去关。只说程序名，窗口标题里可能有聊天对象之类的。"""
+        import psutil
+        import win32gui
+        import win32process
+        try:
+            root = win32gui.GetAncestor(win32gui.WindowFromPoint((cursor.x, cursor.y)), 2)
+            if not root or root == game:
+                return ""
+            return f"。挡在上面的是「{psutil.Process(win32process.GetWindowThreadProcessId(root)[1]).name()}」的窗口"
+        except (psutil.Error, win32gui.error, OverflowError):
+            return ""
+
+    def guard_window(self, expected_window):
+        return self._game_point(0., 0., expected_window)
+
+    def _mouse_guard(self, x, y, expected_window, point):
+        if expected_window is None:
+            return
+        import ctypes
+        from ctypes import wintypes
+        cursor = wintypes.POINT()
+        fresh = self._game_point(x, y, expected_window)
+        if (max(abs(a-b) for a, b in zip(fresh, point)) > 1
+                or not self.user32.GetCursorPos(ctypes.byref(cursor))
+                or max(abs(cursor.x-point[0]), abs(cursor.y-point[1])) > 2):
+            raise ValueError("游戏窗口或鼠标位置已变化")
+
+    def card_page(self, action, window, previous, expires):
+        """只在子会话游戏左栏悬停或滚动一格，不发送鼠标按键。"""
+        import ctypes
+        from ctypes import wintypes
+        x, y = 190/1920, .5
+        if (window is None or window[2] < 720 or window[1]*9 != window[2]*16
+                or action not in ("card_hover", "card_down", "card_back")):
+            raise ValueError("星结卡窗口或动作无效")
+        point = self._game_point(x, y, window)
+        u = self.user32
+
+        class LastInput(ctypes.Structure):
+            _fields_ = (("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD))
+
+        def latest():
+            record = LastInput(ctypes.sizeof(LastInput), 0)
+            if not u.GetLastInputInfo(ctypes.byref(record)):
+                raise ValueError("无法核实子会话输入时间")
+            return record.dwTime
+
+        def verify():
+            if (u.WindowFromPoint(wintypes.POINT(*point)) != window[0]
+                    or any(u.GetAsyncKeyState(key) & 0x8000 for key in (1, 2, 4, 5, 6, 16, 17, 18))
+                    or not 0 < expires-time.monotonic() <= 2.):
+                raise ValueError("左栏有遮挡、按键或请求已过期")
+
+        verify()
+        if action == "card_hover":
+            self._move_abs(*point)
+            time.sleep(.08)
+        else:
+            if previous != (point, latest()):
+                raise ValueError("左栏位置变化或用户接管")
+            self._mouse_guard(x, y, window, point)
+            verify()
+            if latest() != previous[1]:
+                raise ValueError("用户已接管")
+            u.mouse_event(0x0800, 0, 0, -120 if action == "card_down" else 120, 0)
+        input_time = latest()
+        self._mouse_guard(x, y, window, point)
+        verify()
+        if latest() != input_time:
+            raise ValueError("用户已接管")
+        return point, input_time
+
+    def _launcher_snapshot(self, expected_window):
+        """读取并核对启动器窗口，点击前再次确认窗口绑定。"""
+        import ctypes
+        import win32gui
+        import win32process
+        import psutil
+        from ctypes import wintypes
+
+        if not _valid_walk_window(expected_window):
+            raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u8eab\u4efd\u65e0\u6548")
+        hwnd, expected_width, expected_height = expected_window
+        if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+            raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u4e0d\u5b58\u5728\u6216\u4e0d\u53ef\u89c1")
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        try:
+            process_name = psutil.Process(pid).name().lower()
+        except psutil.Error:
+            process_name = ""
+        if process_name != "launcher.exe":
+            raise ValueError("\u76ee\u6807\u7a97\u53e3\u4e0d\u662f\u5b98\u65b9\u542f\u52a8\u5668")
+        sid = wintypes.DWORD()
+        if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)):
+            raise ValueError("\u65e0\u6cd5\u6838\u5bf9\u542f\u52a8\u5668\u4f1a\u8bdd")
+        current_session = _session_id()
+        if current_session is None or int(sid.value) != current_session:
+            raise ValueError("\u542f\u52a8\u5668\u4e0d\u5728\u5f53\u524d\u5b50\u4f1a\u8bdd")
+        rect = win32gui.GetClientRect(hwnd)
+        width, height = rect[2] - rect[0], rect[3] - rect[1]
+        if (width, height) != (expected_width, expected_height):
+            raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u5c3a\u5bf8\u5df2\u53d8\u5316")
+        if win32gui.IsIconic(hwnd) or not win32gui.IsWindowEnabled(hwnd):
+            raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u4e0d\u53ef\u8f93\u5165")
+        popup = win32gui.GetWindow(hwnd, 6)  # GW_ENABLEDPOPUP
+        if _owned_popup(hwnd, popup):
+            try:  # 只报窗口种类、是否可见和大小，不读标题和文字
+                box = win32gui.GetWindowRect(popup)
+                note = _popup_note(win32gui.GetClassName(popup), win32gui.IsWindowVisible(popup),
+                                   box[2] - box[0], box[3] - box[1])
+            except Exception as error:
+                note = f"（句柄={'空' if not popup else '有'} 读取失败={type(error).__name__}）"
+            raise ValueError("\u542f\u52a8\u5668\u5b58\u5728\u672a\u786e\u8ba4\u5f39\u7a97" + note)
+        try:
+            cloaked = ctypes.c_int()
+            result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            if result == 0 and cloaked.value:
+                raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u5df2\u88ab\u9690\u85cf")
+        except (AttributeError, OSError):
+            pass
+        # 主人 2026-12-21：启动器以外的窗口不看。前台是谁不再检查，按钮有没有被盖住由命中测试决定。
+        return hwnd, width, height
+
+    def _launcher_point(self, hwnd, width, height, nx, ny):
+        import win32gui
+        x = min(width - 1, max(0, round(width * nx)))
+        y = min(height - 1, max(0, round(height * ny)))
+        return win32gui.ClientToScreen(hwnd, (x, y))
+
+    def _launcher_blockers(self, hwnd, width, height, nx, ny):
+        import win32gui
+        center = self._launcher_point(hwnd, width, height, nx, ny)
+        samples = [center]
+        for dx, dy in ((.010, .008), (-.010, .008), (.010, -.008), (-.010, -.008)):
+            samples.append(self._launcher_point(hwnd, width, height, nx + dx, ny + dy))
+        blockers = []
+        for point in samples:
+            hit = win32gui.WindowFromPoint(point)
+            root = win32gui.GetAncestor(hit, 2) if hit else 0  # GA_ROOT
+            if root != hwnd and root not in blockers:
+                blockers.append(root)
+        return center, blockers
+
+    def _close_blocker(self, root):
+        """关掉盖住「启动游戏」的外部窗口。只发普通关闭消息，不结束进程；不该关的窗口报错停下。"""
+        import ctypes
+        import win32gui
+        import win32process
+        import psutil
+        from ctypes import wintypes
+        covered = "\u542f\u52a8\u6e38\u620f\u6309\u94ae\u4f4d\u7f6e\u88ab\u5176\u5b83\u7a97\u53e3\u906e\u6321"
+        if not root or not win32gui.IsWindow(root):
+            raise ValueError(covered)
+        _, pid = win32process.GetWindowThreadProcessId(root)
+        try:
+            name = psutil.Process(pid).name()
+        except psutil.Error:
+            name = ""
+        sid = wintypes.DWORD()
+        same = bool(ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid))) \
+            and _session_id() is not None and int(sid.value) == _session_id() \
+            and int(sid.value) != int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())  # 绝不关主人桌面会话里的窗口
+        cls = win32gui.GetClassName(root)
+        action = _blocker_action(cls, name, same)
+        if action != "close":
+            raise ValueError(action)
+        win32gui.PostMessage(root, 0x0010, 0, 0)  # WM_CLOSE
+        return cls
+
+    def _launcher_hit_test(self, hwnd, width, height, nx, ny, *, clear=False):
+        """按钮中心和四周五个点都必须落在启动器窗口上。
+
+        clear=True 只用在还没有任何鼠标动作之前：按钮被外部窗口盖住时把它关掉再测，最多三轮。
+        """
+        center, blockers = self._launcher_blockers(hwnd, width, height, nx, ny)
+        for _ in range(3 if clear else 0):
+            if not blockers:
+                break
+            for root in blockers:
+                self.closed.append(self._close_blocker(root))
+            time.sleep(.8)
+            center, blockers = self._launcher_blockers(hwnd, width, height, nx, ny)
+        if blockers:
+            raise ValueError("\u542f\u52a8\u6e38\u620f\u6309\u94ae\u4f4d\u7f6e\u88ab\u5176\u5b83\u7a97\u53e3\u906e\u6321")
+        return center
+
+    def launcher_click(self, nx, ny, expected_window, expires):
+        """在已核验的启动器窗口内执行一次受保护点击。"""
+        import ctypes
+        from ctypes import wintypes
+        if not (isinstance(nx, (int, float)) and isinstance(ny, (int, float))
+                and 0 < nx < 1 and 0 < ny < 1 and _valid_launcher_expiry(expires)):
+            raise ValueError("\u542f\u52a8\u5668\u70b9\u51fb\u8bf7\u6c42\u65e0\u6548")
+        hwnd, width, height = self._launcher_snapshot(expected_window)
+        self.closed = []
+        point = self._launcher_hit_test(hwnd, width, height, nx, ny, clear=True)
+        if any(self.user32.GetAsyncKeyState(key) & 0x8000
+               for key in (1, 2, 4, 5, 6, 16, 17, 18)):
+            raise ValueError("\u68c0\u6d4b\u5230\u7528\u6237\u8f93\u5165\uff0c\u505c\u6b62\u542f\u52a8\u5668\u70b9\u51fb")
+        cursor = wintypes.POINT()
+        self._move_abs(*point)
+        if not self.user32.GetCursorPos(ctypes.byref(cursor)) \
+                or max(abs(cursor.x-point[0]), abs(cursor.y-point[1])) > 2:
+            raise ValueError("\u542f\u52a8\u5668\u70b9\u51fb\u524d\u9f20\u6807\u4f4d\u7f6e\u672a\u786e\u8ba4")
+        hwnd2, width2, height2 = self._launcher_snapshot(expected_window)
+        if hwnd2 != hwnd or (width2, height2) != (width, height):
+            raise ValueError("\u542f\u52a8\u5668\u7a97\u53e3\u5728\u70b9\u51fb\u524d\u53d1\u751f\u53d8\u5316")
+        self._launcher_hit_test(hwnd, width, height, nx, ny)
+        # 关遮挡窗口要等几轮，主程序按画面复核过的请求只有 2 秒有效：过期就不点，由主程序重新看画面再发。
+        if not time.monotonic() < float(expires):
+            raise ValueError("\u542f\u52a8\u5668\u70b9\u51fb\u8bf7\u6c42\u5df2\u8fc7\u671f")
+        down = False
+        try:
+            self.user32.mouse_event(0x0002, 0, 0, 0, 0)
+            down = True
+            time.sleep(.05)
+            self._launcher_snapshot(expected_window)
+            self._launcher_hit_test(hwnd, width, height, nx, ny)
+        finally:
+            if down:
+                self.user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+    def drag(self, x1, y1, x2, y2, seconds, expected_window=None):
         """按住左键从 (x1,y1) 拖到 (x2,y2)（都在游戏窗口内，0–1），用于拖动冒险地图。"""
         u = self.user32
-        ax, ay = self._game_point(x1, y1)
-        bx, by = self._game_point(x2, y2)
+        ax, ay = self._game_point(x1, y1, expected_window)
+        bx, by = self._game_point(x2, y2, expected_window)
         # 2026-12-08：只用 SetCursorPos 不产生原始输入，游戏地图时拖得动时拖不动；
         # 改用绝对坐标的 mouse_event 移动（会产生鼠标移动事件），按下后和松开前各停一会儿防止被当成点击/甩动。
         self._move_abs(ax, ay)
         time.sleep(.08)
-        u.mouse_event(0x0002, 0, 0, 0, 0)
-        try:
+        with _pressed_button(lambda: self._mouse_guard(x1, y1, expected_window, (ax, ay)),
+                             lambda down: u.mouse_event(0x0002 if down else 0x0004, 0, 0, 0, 0)):
             time.sleep(.1)
             steps = max(10, int(seconds / .015))
+            point = (ax, ay)
             for i in range(1, steps + 1):
                 t = i / steps
-                self._move_abs(round(ax + (bx - ax) * t), round(ay + (by - ay) * t))
+                if expected_window is not None:
+                    prior = (i-1)/steps
+                    self._mouse_guard(x1+(x2-x1)*prior, y1+(y2-y1)*prior, expected_window, point)
+                point = round(ax + (bx - ax) * t), round(ay + (by - ay) * t)
+                self._move_abs(*point)
                 time.sleep(seconds / steps)
             time.sleep(.2)
-        finally:
-            u.mouse_event(0x0004, 0, 0, 0, 0)
+            self._mouse_guard(x2, y2, expected_window, (bx, by))
 
     def _move_abs(self, x, y):
         """屏幕坐标 → mouse_event 绝对移动（虚拟桌面归一化到 0–65535）。"""
@@ -132,44 +446,224 @@ class SendInputBackend:
         u.SetCursorPos(x, y)
         u.mouse_event(0x0001 | 0x8000 | 0x4000, nx, ny, 0, 0)
 
-    def click(self, nx, ny):
-        """点游戏窗口客户区内 (nx, ny)（0–1）。找不到游戏窗口就报错。"""
+    def click(self, nx, ny, expected_window=None, expires=None):
+        """点游戏窗口客户区内 (nx, ny)（0–1）。找不到游戏窗口就报错。expires：真要按下去的那一刻过了它，就不按。"""
         u = self.user32
         # 2026-12-10：只用 SetCursorPos 不产生原始输入，骑乘轮盘的高亮不跟着走，点头像选不中
         # （子会话里「仅点击」换坐骑从没成功过，成功的都是本来就骑着的格）。和拖地图一样用会产生移动事件的绝对移动。
-        self._move_abs(*self._game_point(nx, ny))
+        point = self._game_point(nx, ny, expected_window)
+        self._move_abs(*point)
         time.sleep(.08)
-        u.mouse_event(0x0002, 0, 0, 0, 0)  # 左键按下
-        time.sleep(.05)
-        u.mouse_event(0x0004, 0, 0, 0, 0)  # 左键松开
+
+        def check():
+            self._mouse_guard(nx, ny, expected_window, point)
+            if expires is not None and time.monotonic() >= expires:
+                raise TooLate("晚了，没有点")
+        with _pressed_button(check,
+                             lambda down: u.mouse_event(0x0002 if down else 0x0004, 0, 0, 0, 0)):
+            time.sleep(.05)
+            self._mouse_guard(nx, ny, expected_window, point)
+
+
+def _valid_duration(seconds):
+    return type(seconds) in (int, float) and 0 <= seconds <= MAX_TAP
+
+
+def _valid_elapsed(seconds):
+    return type(seconds) in (int, float) and 0 <= seconds < math.inf
+
+
+_SHELL_CLASSES = frozenset(("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"))
+
+
+def _blocker_action(class_name, process_name, same_session) -> str:
+    """盖住「启动游戏」的窗口该怎么办：返回 "close"，或者停下的原因。
+
+    主人 2026-12-21：启动器以外的窗口挡住了直接关闭。启动器自己的窗口（更新、登录要玩家处理）、
+    游戏本体、桌面壳层、别的会话里的窗口都不关。
+    """
+    cls, exe = str(class_name or ""), str(process_name or "").lower()
+    if not cls or not exe or same_session is not True:
+        return "\u542f\u52a8\u6e38\u620f\u6309\u94ae\u4f4d\u7f6e\u88ab\u5176\u5b83\u7a97\u53e3\u906e\u6321"
+    if exe == "launcher.exe":
+        return "\u542f\u52a8\u5668\u5b58\u5728\u672a\u786e\u8ba4\u5f39\u7a97"
+    if exe.startswith("azurpromilia"):
+        return "游戏窗口已经在启动器前面"
+    if cls in _SHELL_CLASSES:
+        return "「启动游戏」按钮被桌面或任务栏盖住了"
+    return "close"
+
+
+def _owned_popup(hwnd, popup) -> bool:
+    """启动器是否带着一个已启用的弹窗。没有弹窗时系统返回空句柄或启动器自己。"""
+    return bool(popup) and popup != hwnd
+
+
+def _popup_note(class_name, visible, width, height) -> str:
+    """启动器弹窗的排查信息：窗口类名、是否可见、大小。不含标题和文字。"""
+    return f"（类={str(class_name)[:40]} 可见={'是' if visible else '否'} 大小={int(width)}x{int(height)}）"
+
+
+def _valid_walk_window(window: object) -> bool:
+    return (type(window) is list and len(window) == 3
+            and all(type(value) is int and value > 0 for value in window))
+
+
+def _valid_walk_expiry(expires: object) -> bool:
+    if not (type(expires) is int or type(expires) is float):
+        return False
+    try:
+        now = time.monotonic()
+    except (OSError, ValueError, OverflowError):
+        return False
+    return (type(now) in (int, float) and math.isfinite(now)
+            and now < expires <= now + WALK_EXPIRY_MAX)
+
+
+def _valid_launcher_expiry(expires: object) -> bool:
+    if type(expires) not in (int, float) or not math.isfinite(float(expires)):
+        return False
+    now = time.monotonic()
+    return type(now) in (int, float) and now < float(expires) <= now + 2.0
+
+
+def _walk_request_error(message: dict[str, object], connection: object | None) -> str | None:
+    cmd = message.get("cmd")
+    if connection is None:
+        return "没有活动连接"
+    if message.get("walk_v1") is not True:
+        return "试走协议标志无效"
+    if cmd == "tap":
+        if set(message) != {"cmd", "walk_v1", "key", "seconds", "expected_window", "expires"}:
+            return "试走请求字段无效"
+        key = message.get("key")
+        if type(key) is not str or key not in WALK_TAP_KEYS:
+            return "试走按键无效"
+        seconds = message.get("seconds")
+        if (type(seconds) is not float
+                or not (seconds == WALK_TAP_SINGLE or WALK_TAP_MIN <= seconds <= WALK_TAP_MAX)):
+            return "试走按住时长无效"
+    elif cmd == "move_relative":
+        if set(message) != {"cmd", "walk_v1", "dx", "dy", "expected_window", "expires"}:
+            return "试走请求字段无效"
+        dx, dy = message.get("dx"), message.get("dy")
+        if (type(dx) is not int or dx == 0 or abs(dx) > WALK_MOVE_MAX
+                or type(dy) is not int or dy != 0):
+            return "试走相对位移无效"
+    else:
+        return "试走命令无效"
+    if not _valid_walk_window(message.get("expected_window")):
+        return "游戏窗口无效"
+    if not _valid_walk_expiry(message.get("expires")):
+        return "试走请求已过期"
+    return None
+
+
+def tap_seconds(reply, requested):
+    """仅接受与本次请求相符的成功回执，绝不用请求值代替实际时长。"""
+    held = reply.get("held_seconds") if isinstance(reply, dict) else None
+    if (not _valid_duration(requested) or not _valid_elapsed(held)
+            or reply.get("ok") is not True or "error" in reply
+            or not requested - .001 <= held <= requested + TAP_SLACK):
+        raise ChildInputError("缺少有效按键时长回执")
+    return held
 
 
 class InputServer:
     """命令处理（与 socket 无关，便于测试）。"""
 
-    def __init__(self, backend, token, clock=time.monotonic):
-        self.backend, self.token, self.clock = backend, token, clock
+    def __init__(self, backend, token, clock=None):
+        # Windows Python 3.12 的 monotonic 分辨率可低至 15.625 ms。
+        # 时长与看门狗统一使用高精度单调时钟，保留原来的实际松键容差。
+        self.backend, self.token = backend, token
+        self.clock = time.perf_counter if clock is None else clock
         self.held = set()
-        self.last = clock()
+        self.taps = {}
+        self.pending_up = set()
+        self.last = self._now()
         self.lock = threading.Lock()
         self.quit = threading.Event()
+        self.card_step = None
+        self.sequence = 0
 
-    def handle(self, msg: dict) -> dict:
+    def handle(self, msg: dict, *, connection=None) -> dict:
         cmd = msg.get("cmd")
-        if cmd not in COMMANDS:
-            return {"error": f"未知命令 {cmd}"}
         with self.lock:
-            self.last = self.clock()
+            if cmd != "ping":
+                previous_step, self.card_step = self.card_step, None
+                self.sequence += 1
+                sequence = self.sequence
+            if type(cmd) is not str or cmd not in COMMANDS:
+                return {"error": f"未知命令 {cmd}"}
+            self.last = self._now()
+            if self.last is None and cmd not in ("key_up", "release_all", "quit"):
+                self._release_all()
+                return {"error": "时钟异常，拒绝执行"}
+            if self.pending_up and cmd not in ("ping", "key_up", "release_all", "quit"):
+                return {"error": "先前松键未确认，拒绝新输入"}
+            walk = "walk_v1" in msg
+            if walk:
+                error = _walk_request_error(msg, connection)
+                if error is not None:
+                    return {"error": error}
+                if self.held or self.taps or self.quit.is_set():
+                    return {"error": "助手忙，拒绝试走输入"}
             if cmd == "ping":
                 return {"ok": True, "session": _session_id(), "admin": _is_admin(), "held": sorted(self.held),
-                        "version": VERSION}
+                        "version": VERSION, "window_guard_v1": True, "card_page_v1": True,
+                        "walk_guard_v1": True, "launcher_click_v1": True, "mouse_buttons_v1": True,
+                        "precise_timer_v1": self.clock is time.perf_counter
+                        and time.get_clock_info("perf_counter").monotonic
+                        and time.get_clock_info("perf_counter").resolution <= .0001}
             if cmd == "release_all":
                 self._release_all()
-                return {"ok": True}
+                return {"error": "松键失败"} if self.held else {"ok": True}
             if cmd == "quit":
                 self._release_all()
+                if self.held:
+                    return {"error": "仍有键未松开，保留看门狗重试"}
                 self.quit.set()
                 return {"ok": True}
+            binding = {}
+            if "expected_window" in msg:
+                window = msg["expected_window"]
+                if ((not walk and cmd not in ("tap", "click", "drag", "card_page", "launcher_click"))
+                        or self.held or not _valid_walk_window(window)):
+                    return {"error": "窗口绑定无效，拒绝输入"}
+                if cmd != "launcher_click":
+                    try:
+                        self.backend.guard_window(window)
+                    except (ValueError, OSError):
+                        return {"error": "窗口校验失败，拒绝输入"}
+                binding["expected_window"] = window
+            if cmd == "launcher_click":
+                if (set(msg) != {"cmd", "x", "y", "expected_window", "expires"}
+                        or not _valid_launcher_expiry(msg.get("expires"))):
+                    return {"error": "启动器点击请求无效"}
+                try:
+                    self.backend.launcher_click(float(msg["x"]), float(msg["y"]),
+                                                msg["expected_window"], msg["expires"])
+                except (ValueError, OSError) as error:
+                    return {"error": str(error)}
+                closed = [str(name)[:40] for name in getattr(self.backend, "closed", ())]
+                return {"ok": True, "launcher_click_v1": True, **({"closed": closed} if closed else {})}
+            if cmd == "card_page":
+                action, expires = msg.get("action"), msg.get("expires")
+                if (connection is None or not previous_step or previous_step[0] is not connection
+                        or set(msg) != {"cmd", "action", "expires", "expected_window"} or not binding
+                        or previous_step[1] != tuple(window) or previous_step[2] != action
+                        or not 0 < self.last - previous_step[3] <= 24.
+                        or not _valid_elapsed(expires) or not 0 < expires-time.monotonic() <= 2.
+                        or window[2] < 720 or window[1]*9 != window[2]*16):
+                    return {"error": "未确认本次左栏核对步骤"}
+                try:
+                    point = self.backend.card_page(action, window, previous_step[4], expires)
+                except (ValueError, OSError):
+                    return {"error": "左栏鼠标或窗口核对失败"}
+                following = {"card_hover": "card_down", "card_down": "card_back"}.get(action)
+                if following:
+                    self.card_step = (connection, tuple(window), following, self.last, point)
+                return {"ok": True, "card_page_v1": True, "action": action}
             if cmd == "click":
                 try:
                     nx, ny = float(msg["x"]), float(msg["y"])
@@ -177,8 +671,14 @@ class InputServer:
                     return {"error": "点击坐标无效"}
                 if not (0 <= nx <= 1 and 0 <= ny <= 1):
                     return {"error": "点击坐标必须在游戏窗口内（0–1）"}
+                if "expires" in msg:
+                    if not _valid_launcher_expiry(msg["expires"]):
+                        return {"ok": True, "late": True}
+                    binding["expires"] = msg["expires"]
                 try:
-                    self.backend.click(nx, ny)
+                    self.backend.click(nx, ny, **binding)
+                except TooLate:
+                    return {"ok": True, "late": True}
                 except ValueError as e:
                     return {"error": str(e)}
                 return {"ok": True}
@@ -191,44 +691,137 @@ class InputServer:
                 if not all(0 <= v <= 1 for v in pts):
                     return {"error": "拖动坐标必须在游戏窗口内（0–1）"}
                 try:
-                    self.backend.drag(*pts, seconds)
+                    self.backend.drag(*pts, seconds, **binding)
                 except ValueError as e:
                     return {"error": str(e)}
                 return {"ok": True}
             if cmd == "move_relative":
+                if walk:
+                    if not _valid_walk_expiry(msg["expires"]):
+                        return {"error": "试走请求已过期"}
+                    try:
+                        self.backend.move_relative(msg["dx"], msg["dy"])
+                    except (ValueError, OSError):
+                        return {"error": "试走转向未确认"}
+                    return {"ok": True, "walk_guard_v1": True}
                 dx, dy = int(msg.get("dx", 0)), int(msg.get("dy", 0))
                 if abs(dx) > 2000 or abs(dy) > 2000:
                     return {"error": "移动幅度过大"}
                 self.backend.move_relative(dx, dy)
                 return {"ok": True}
             try:
-                vk = vk_code(msg.get("key"))
+                name = msg.get("key")
+                vk = BUTTONS[name] if cmd in ("key_down", "key_up") and name in BUTTONS else vk_code(name)
             except ValueError as e:
                 return {"error": str(e)}
             if cmd == "key_down":
-                self.backend.key(vk, True)
+                if vk in self.taps:
+                    return {"error": "该键正在定时按下"}
+                if "expires" in msg and not _valid_launcher_expiry(msg["expires"]):
+                    return {"ok": True, "late": True}
+                try:
+                    self.backend.key(vk, True)
+                except ValueError as e:
+                    return {"error": str(e)}
                 self.held.add(vk)
             elif cmd == "key_up":
-                self.backend.key(vk, False)
-                self.held.discard(vk)
-            else:  # tap
-                seconds = min(max(float(msg.get("seconds", .08)), 0), 5)
-                self.backend.key(vk, True)
-                self.held.add(vk)
+                if not self._release_key(vk):
+                    return {"error": "松键失败"}
+            else:
+                record = self._begin_tap(vk, msg.get("seconds", .08), expires=msg["expires"] if walk else None)
+                if "error" in record:
+                    return record
         if cmd == "tap":
-            time.sleep(seconds)
-            with self.lock:
-                self.backend.key(vk, False)
-                self.held.discard(vk)
+            reply = self._finish_tap(vk, record)
+            if walk and reply.get("ok") is True:
+                reply["walk_guard_v1"] = True
+            if (connection is not None and binding and msg.get("key") == "g"
+                    and msg.get("seconds") == .065 and reply.get("ok") is True):
+                with self.lock:
+                    if sequence == self.sequence and not self.held:
+                        self.card_step = (connection, tuple(window), "card_hover", record["end"], None)
+            return reply
         return {"ok": True}
 
+    def _now(self):  # 读时钟：出异常、不是数字或不是有限值时返回 None，不拿它去算时长
+        try:
+            value = self.clock()
+            if type(value) not in (int, float):
+                return None
+            t = float(value)
+        except Exception:
+            return None
+        return t if math.isfinite(t) else None
+
+    def _begin_tap(self, vk: int, seconds: float, *, expires: float | None = None) -> dict:
+        if not _valid_duration(seconds):
+            return {"error": "按住时长须在 0 到 1.8 秒之间"}
+        if vk in self.held or vk in self.taps:
+            return {"error": "该键正被按住，拒绝重复按下"}
+        start = self._now()
+        if start is None:
+            return {"error": "时钟异常，未按键"}
+        if expires is not None and not _valid_walk_expiry(expires):
+            return {"error": "试走请求已过期"}
+        rec = {"seconds": seconds, "start": start,
+               "end": None, "by": None, "fail": None}
+        self.taps[vk] = rec
+        self.held.add(vk)
+        try:
+            self.backend.key(vk, True)
+        except BaseException as e:
+            self._release_key(vk, by=None)  # 按下失败也补发一次松键
+            if not isinstance(e, Exception):
+                raise
+            return {"error": f"按键失败：{e}"}
+        return rec
+
+    def _release_key(self, vk, by="外部松键（key_up/release_all/看门狗）"):
+        # 必须在锁内调用；key_up 和 release_all 都走这里
+        rec = self.taps.pop(vk, None)
+        try:
+            self.backend.key(vk, False)
+            self.held.discard(vk)  # 只有松键成功才移出，失败的留给看门狗重试
+            self.pending_up.discard(vk)
+        except Exception as e:
+            if vk in self.held:
+                self.pending_up.add(vk)
+            if rec is not None:
+                rec["fail"] = f"松键失败：{e}"
+            return False
+        finally:
+            if rec is not None:
+                rec["end"] = self._now()
+                rec["by"] = by
+        return vk not in self.held
+
+    def _finish_tap(self, vk, record):  # 在锁外调用
+        sleep = getattr(self, "sleep", time.sleep)
+        try:
+            sleep(record["seconds"])
+        finally:  # sleep 中途出异常也会松键
+            with self.lock:
+                if self.taps.get(vk) is record:  # 只松自己按下的那一次
+                    self._release_key(vk, by=None)
+        start, end = record["start"], record["end"]
+        if end is None or end < start:
+            return {"error": "时钟异常，无法确认真实按住时长", "held_seconds": None}
+        held = end - start
+        if record["fail"]:
+            return {"error": record["fail"], "held_seconds": None}
+        if not math.isfinite(held):
+            return {"error": "按键时钟异常", "held_seconds": None}
+        if record["by"] is not None:
+            return {"error": f"按住途中被{record['by']}提前松开", "held_seconds": held}
+        if not record["seconds"] - .001 <= held <= record["seconds"] + TAP_SLACK:
+            return {"error": "按键时长超出容差", "held_seconds": held}
+        return {"ok": True, "held_seconds": held}
+
     def _release_all(self):
+        self.card_step = None
+        self.sequence += 1
         for vk in list(self.held):
-            try:
-                self.backend.key(vk, False)
-            except Exception:
-                pass
-        self.held.clear()
+            self._release_key(vk)
 
     def release_all(self):
         with self.lock:
@@ -237,9 +830,12 @@ class InputServer:
     def watchdog_tick(self):
         """有键按着但超过 HOLD_TIMEOUT 没命令 → 全部松开；返回是否松开了。"""
         with self.lock:
-            if self.held and self.clock() - self.last > HOLD_TIMEOUT:
+            now = self._now()
+            # 已经松键失败时，不能让后续 ping 一直推迟重试。
+            if self.held and (self.pending_up or now is None or self.last is None
+                              or not 0 <= now - self.last <= HOLD_TIMEOUT):
                 self._release_all()
-                return True
+                return not self.held
         return False
 
 
@@ -248,6 +844,7 @@ def serve_connection(server: InputServer, conn):
     conn.settimeout(.5)
     buf = b""
     authed = False
+    connection = object()
     try:
         while not server.quit.is_set():
             try:
@@ -276,7 +873,7 @@ def serve_connection(server: InputServer, conn):
                         conn.sendall(b'{"error": "unauthorized"}\n')
                         return
                 else:
-                    reply = server.handle(msg)
+                    reply = server.handle(msg, connection=connection)
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode())
     finally:
         server.release_all()
@@ -316,6 +913,27 @@ def _log(message):
         pass
 
 
+def raise_priority():
+    """把自己和框架的代理调到比普通程序高一档，返回调了几个。
+
+    后台桌面里的程序是框架用系统计划任务带起来的，计划任务默认比普通程序低一档，从代理打开的启动器、游戏也跟着低。
+    电脑一忙，系统先照顾别的程序，游戏和取画面的代理就好几秒分不到处理器：画面停住，键还按着
+    （2026-12-22 实飞：同时开着别的游戏，三次各 6 到 12 秒）。两个助手很少用处理器，但要随叫随到。
+    代理不再低一档，之后从它打开的启动器和游戏就是普通档。不碰游戏进程本身。"""
+    raised = 0
+    try:
+        import psutil
+        me = psutil.Process()
+        for proc in [me, *me.parents()]:
+            if not proc.name().lower().startswith("python"):
+                break
+            proc.nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
+            raised += 1
+    except Exception as error:           # 调不成照样能用，只是电脑忙的时候容易卡
+        _log(f"调优先级没成：{type(error).__name__}")
+    return raised
+
+
 def _write_conn(info):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = CONN_FILE.with_suffix(".tmp")
@@ -335,23 +953,31 @@ def main(argv=None):
                                                 f'"{os.path.abspath(__file__)}" --elevated', str(ROOT), 0)
         _log(f"申请管理员重启 -> {r}")
         return 0 if r > 32 else 1
+    raised = raise_priority()            # 在查有没有别的助手之前：代理可能是新的，自己是多余的那个
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX)
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         _log("已有助手在运行，退出")
         return 0
     sys.path.insert(0, str(ROOT))
     token = secrets.token_hex(16)
-    server = InputServer(SendInputBackend(), token)
+    server, swept = InputServer(SendInputBackend(), token), [0.]
     sock = socket.create_server(("127.0.0.1", 0))
     sock.settimeout(.5)
     port = sock.getsockname()[1]
     _write_conn(dict(port=port, token=token, pid=os.getpid(), session=_session_id(), started=time.time()))
-    _log(f"已启动 session={_session_id()} admin={_is_admin()} port={port}")
+    _log(f"已启动 session={_session_id()} admin={_is_admin()} port={port} 调高优先级 {raised} 个")
 
     def watchdog():
         while not server.quit.is_set():
             if server.watchdog_tick():
                 _log("超时未收到命令，已松开所有键")
+            if time.monotonic() >= swept[0]:
+                swept[0] = time.monotonic() + 2.
+                try:
+                    if names := close_crash_boxes():
+                        _log(f"关掉了崩溃提示框：{'、'.join(names)}")
+                except Exception as error:              # 关不掉就算了，松键的看门狗不能跟着停
+                    _log(f"关崩溃提示框时出错 {type(error).__name__}")
             time.sleep(.2)
 
     threading.Thread(target=watchdog, daemon=True).start()
@@ -403,9 +1029,23 @@ class ChildInputError(RuntimeError):
     pass
 
 
+class ChildInputLaunchPending(ChildInputError):
+    """The framework accepted a launch request but did not return a receipt."""
+
+
+class ChildInputLost(ChildInputError):
+    """和输入助手的连接断了。手上的这一下作废：键都松了，人可能也不在原地。接上（regain）以后重新看一眼，再决定做什么。"""
+    sent = False            # 这一下已经发出去了，做没做成不知道
+
+
+ENSURE_S = 15.          # 起一个输入助手、等它连上的时限。平常 1 到 3 秒
+
+
 class ChildInputClient:
+    _LAUNCH_LOCK = threading.Lock()
     START_HELP = ("子会话输入助手没能以管理员身份启动：请在 ok「子会话」页关掉「仅查看」，"
                   "在子会话画面里同意管理员权限提示后重试")
+    HELP = "请到「后台桌面」页看一眼；要是一直这样，点「停止」再点「启动」，游戏会关掉重开"
 
     def __init__(self, project_dir=ROOT, agent_factory=None, conn_file=CONN_FILE):
         self.project_dir = Path(project_dir)
@@ -414,12 +1054,21 @@ class ChildInputClient:
         self.sock = None
         self.buf = b""
         self.lock = threading.Lock()
+        self.on_call = None          # 每条命令成功后调一次 (命令, 参数)：跑图用它记下什么时候按着什么键
+        self.lost = False            # 连上过又断了。重新接上之前，除了问好和松键，一条命令都不发
+        self.auto_run = None         # (键, 秒)：这个键按满这么久，游戏就自己往前走，松开也不停，要再点一下
+        self.cut = set()             # 断的时候手上正按着哪些键。用它的人看过以后清掉
+        self._down, self._letting = {}, threading.Lock()       # 按着的键和按下的时刻
+        self._renewed = []           # 最近几次是什么时候换成新起的
 
-    def _connect(self, sleep=time.sleep):
+    def _connect(self, sleep=time.sleep, timeout=None):
         info = json.loads(self.conn_file.read_text(encoding="utf-8"))
-        sock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=3)
-        sock.settimeout(8)
+        limit = 3.0 if timeout is None else max(.001, min(3.0, float(timeout)))
+        sock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=limit)
+        sock.settimeout(8.0 if timeout is None else limit)
         self.sock, self.buf = sock, b""
+        if sock.getsockname() == sock.getpeername():      # 没人听的端口，本机偶尔会自己连上自己，说什么就回什么
+            raise ConnectionError("助手不在")
         reply = self._roundtrip({"cmd": "hello", "token": info["token"]})
         if reply.get("ok") and reply.get("version") != VERSION:
             # 旧版助手（命令不全）：让它退出，交给调用方重新启动
@@ -428,11 +1077,13 @@ class ChildInputClient:
             except (OSError, ValueError, ConnectionError):
                 pass
             self.close()
-            sleep(1.5)
+            sleep(1.5 if timeout is None else min(1.5, max(0.0, timeout)))
             raise ConnectionError("旧版助手已退出")
         if not reply.get("ok") or not reply.get("admin"):
             self.close()
             raise ChildInputError(self.START_HELP)
+        _log("host probe ok session=%s admin=%s version=%s" %
+             (reply.get("session"), reply.get("admin"), reply.get("version")))
         return reply
 
     def _roundtrip(self, msg):
@@ -445,53 +1096,341 @@ class ChildInputClient:
         line, self.buf = self.buf.split(b"\n", 1)
         return json.loads(line)
 
-    def _launch(self):  # noqa: D401
-        if self.agent_factory is None:
-            from ok.child_session.client import AgentClient
-            agent = AgentClient(str(self.project_dir))
-        else:
+    def _launch(self, timeout=None):  # noqa: D401
+        if self.agent_factory is not None:
             agent = self.agent_factory()
+            pythonw = runtime_pythonw(self.project_dir)
+            script = Path(__file__).resolve()
+            agent.call("launch", path=str(pythonw), args=f'"{script}"', cwd=str(self.project_dir))
+            return
+        from ok.child_session.client import AgentClient
+        from ok.child_session import protocol
+        from ok.child_session.protocol import AgentError
+
         pythonw = runtime_pythonw(self.project_dir)
         script = Path(__file__).resolve()
-        agent.call("launch", path=str(pythonw), args=f'"{script}"', cwd=str(self.project_dir))
+        agent = AgentClient(str(self.project_dir))
+        if timeout is None:
+            agent.call("launch", path=str(pythonw), args=f'"{script}"', cwd=str(self.project_dir))
+            return
 
-    def ensure(self, timeout=15.0, sleep=time.sleep):
-        """连上助手；没在跑就通过 ok 子会话代理启动它。返回 ping 结果。"""
+        limit = max(.001, min(3.0, float(timeout)))
+        info = agent.agent_info()
+        if not info or not info.get("port"):
+            raise AgentError("child-session agent is not running")
+        sock = reader = None
+        launch_sent = False
+        try:
+            sock = socket.create_connection((protocol.HOST, int(info["port"])), timeout=limit)
+            sock.settimeout(limit)
+            reader = sock.makefile("rb")
+            protocol.send_message(sock, {"cmd": "hello", "token": info.get("token"),
+                                         "version": protocol.PROTOCOL_VERSION})
+            reply, _ = protocol.read_message(reader)
+            if not isinstance(reply, dict) or reply.get("error"):
+                message = reply if isinstance(reply, dict) else {}
+                raise AgentError(message.get("error", "child-session agent hello failed"))
+            launch_sent = True
+            protocol.send_message(sock, {"cmd": "launch", "path": str(pythonw),
+                                         "args": f'"{script}"', "cwd": str(self.project_dir)})
+            reply, _ = protocol.read_message(reader)
+            if not isinstance(reply, dict) or reply.get("error"):
+                message = reply if isinstance(reply, dict) else {}
+                raise AgentError(message.get("error", "child-session agent launch failed"))
+        except (AgentError, OSError, ValueError, KeyError, ConnectionError) as error:
+            if launch_sent:
+                raise ChildInputLaunchPending("子会话助手已启动，但连接尚未完成") from error
+            raise
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def ensure(self, timeout=15.0, sleep=time.sleep, clock=time.monotonic):
+        """确保子会话助手在线，并返回有效的 Agent 连接。断的时候还按着、没人松过的键，接上先松掉。"""
+        reply = self._ensure(timeout, sleep, clock)
+        lost, self.lost = self.lost, False
+        if lost:
+            with self._letting:
+                left = list(self._down)
+            for key in left:
+                self.call("key_up", key=key)
+        return reply
+
+    def _ensure(self, timeout, sleep, clock):
         with self.lock:
+            _log("host ensure start conn=%s timeout=%.3f" % (self.conn_file, float(timeout)))
             if self.sock is not None:
                 try:
                     return self._roundtrip({"cmd": "ping"})
-                except (OSError, ValueError, ConnectionError):
+                except (OSError, ValueError, ConnectionError) as error:
+                    _log("host existing probe failed error=%s" % type(error).__name__)
                     self.close()
+            deadline = clock() + max(0.0, float(timeout))
+            launch_attempted = False
+            launch_error = None
+            launch_lock_held = False
             try:
-                return self._connect(sleep)
-            except (OSError, ValueError, KeyError):
-                pass
-            self._launch()
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                sleep(.5)
-                try:
-                    return self._connect(sleep)
-                except (OSError, ValueError, KeyError):
-                    continue
-            raise ChildInputError(self.START_HELP)
+                while clock() < deadline:
+                    remaining = max(.001, deadline - clock())
+                    try:
+                        return self._connect(sleep, timeout=remaining)
+                    except (OSError, ValueError, KeyError, ConnectionError) as error:
+                        _log("host connect failed stage=registration error=%s" % type(error).__name__)
+                        self.close()
+                    if not launch_attempted:
+                        if not launch_lock_held:
+                            wait = max(0.0, deadline - clock())
+                            if not self._LAUNCH_LOCK.acquire(timeout=wait):
+                                break
+                            launch_lock_held = True
+                        try:
+                            # 使用剩余时限尝试连接已登记的子会话助手。
+                            remaining = max(.001, deadline - clock())
+                            try:
+                                return self._connect(sleep, timeout=remaining)
+                            except (OSError, ValueError, KeyError, ConnectionError) as error:
+                                _log("host connect failed stage=before-launch error=%s" % type(error).__name__)
+                                self.close()
+                            # 连接失败后才启动新的 AgentClient。
+                            self._launch(timeout=remaining)
+                        except ChildInputLaunchPending as error:
+                            _log("host launch pending error=%s" % type(error).__name__)
+                            launch_error = error
+                            launch_attempted = True
+                        except Exception as error:
+                            try:
+                                from ok.child_session.protocol import AgentError
+                            except ImportError:
+                                AgentError = None
+                            if not ((AgentError is not None and isinstance(error, AgentError))
+                                    or isinstance(error, (OSError, ConnectionError))):
+                                _log("host launch failed stage=launch error=%s" % type(error).__name__)
+                                raise
+                            _log("host launch retry error=%s" % type(error).__name__)
+                            launch_error = error
+                            sleep(min(.5, max(0.0, deadline - clock())))
+                            continue
+                        else:
+                            launch_attempted = True
+                    sleep(min(.5, max(0.0, deadline - clock())))
+                if launch_error is not None:
+                    _log("host ensure exhausted error=%s" % type(launch_error).__name__)
+                    raise ChildInputError(self.START_HELP) from launch_error
+                _log("host ensure exhausted error=timeout")
+                raise ChildInputError(self.START_HELP)
+            finally:
+                if launch_lock_held:
+                    self._LAUNCH_LOCK.release()
 
     def call(self, cmd, **kwargs):
-        with self.lock:
-            for attempt in range(2):
-                try:
-                    if self.sock is None:
-                        self._connect()
-                    reply = self._roundtrip({"cmd": cmd, **kwargs})
-                    break
-                except (OSError, ValueError, KeyError, ConnectionError):
-                    self.close()
-                    if attempt:
-                        raise ChildInputError("和子会话输入助手的连接断开了")
-        if reply.get("error"):
-            raise ChildInputError(reply["error"])
+        if "walk_v1" in kwargs:
+            raise ChildInputError("试走请求必须绑定当前助手连接")
+        if cmd == "tap" and not _valid_duration(kwargs.get("seconds", .08)):
+            raise ChildInputError("按住时长须在 0 到 1.8 秒之间")
+        try:
+            with self.lock:
+                reply = self._exchange(cmd, kwargs)
+        except ChildInputLost:
+            self._let_go()
+            raise
+        reply = self._checked_reply(cmd, reply, kwargs)
+        if self.on_call is not None:
+            self.on_call(cmd, kwargs)
         return reply
+
+    def _exchange(self, cmd, kwargs):
+        safe = cmd in ("ping", "key_up", "release_all")        # 只有查询和释放可安全重发
+        key = kwargs.get("key") if cmd in ("key_down", "tap") else "mouse_left" if cmd in ("click", "drag") else None
+        if self.lost and not safe:
+            raise ChildInputLost("和子会话输入助手的连接断开了")
+        for attempt in range(1 if self.lost else 0, 2):       # 早就断了的，只试一次就够
+            sent = False
+            try:
+                if self.sock is None:
+                    if cmd == "card_page":
+                        raise ChildInputError("星结卡助手连接已断开，禁止重连")
+                    self._connect()
+                elif not safe and self._hung_up():
+                    raise ConnectionError("助手断开")
+                if key:
+                    self._down.setdefault(key, time.monotonic())
+                sent = True
+                reply = self._roundtrip({"cmd": cmd, **kwargs})
+                break
+            except (OSError, ValueError, KeyError, ConnectionError) as error:
+                if not self.lost and self.sock is not None:            # 头一次就没连上的，不叫断
+                    self.lost = True
+                    self._say("后台桌面的输入助手断了：%s（正要发 %s，%s）", type(error).__name__, cmd, "发出去了" if sent else "还没发")
+                self.close()
+                # 即使 sendall 失败，另一端也可能已经执行。
+                if sent and not safe:
+                    lost = ChildInputLost("输入回执丢失，执行情况未知，禁止重放")
+                    lost.sent = True
+                    raise lost from error
+                if attempt or self.lost and not safe:
+                    raise (ChildInputLost if self.lost else ChildInputError)("和子会话输入助手的连接断开了") from error
+        if cmd == "release_all":
+            if not self.lost:                # 断过的：现在这个可能是新起的，它没按过的键它不松
+                self._down.clear()
+        elif cmd != "key_down" or reply.get("late"):
+            self._down.pop(kwargs.get("key") if cmd == "key_up" else key, None)
+        return reply
+
+    def _hung_up(self):
+        """对面关了没有。发之前看一眼：还没发出去的，不用落个「不知道做没做成」。几微秒。"""
+        limit = self.sock.gettimeout()
+        self.sock.settimeout(0)
+        try:
+            return self.sock.recv(1, socket.MSG_PEEK) == b""
+        except BlockingIOError:
+            return False
+        finally:
+            self.sock.settimeout(limit)
+
+    def _agent(self):
+        """框架的截图助手，松键、起程序都能请它。不在就抛错，不在这里等。"""
+        from src.kibo import helpers_alive
+        if self.agent_factory is not None:
+            return self.agent_factory()
+        if helpers_alive.look(self.project_dir)[0] != helpers_alive.FINE:
+            raise ConnectionError("截图助手也不在")
+        from ok.child_session.client import AgentClient
+        return AgentClient(str(self.project_dir))
+
+    @staticmethod
+    def _say(message, *args):
+        import logging
+        logging.getLogger("ok.kibo.helpers").warning(message, *args)
+
+    def _let_go(self):
+        """只是断线，对面自己会松键；整个进程没了就没有谁松，游戏会一直当它按着。请截图助手松掉，它也不在就留到接上以后（regain）。"""
+        with self._letting:
+            held = dict(self._down)
+            if not held:
+                return
+            self.cut |= set(held)
+            try:
+                agent = self._agent()
+                for key, since in held.items():
+                    if key in BUTTONS:
+                        agent.call("mouse_up", key=key.removeprefix("mouse_"))
+                        continue
+                    agent.call("key_up", key=key)
+                    if self.auto_run and key == self.auto_run[0] and time.monotonic() - since >= self.auto_run[1]:
+                        agent.call("send_key", key=key, down_time=.05)
+            except Exception as error:
+                self._say("断的时候按着 %s，截图助手没能松开（%s），等接上以后松", "、".join(sorted(held)), type(error).__name__)
+                return
+            self._down.clear()
+            self._say("断的时候按着 %s，已经请截图助手松开", "、".join(sorted(held)))
+        if self.on_call is not None:
+            self.on_call("release_all", {})
+
+    def _registered(self):
+        try:
+            info = json.loads(self.conn_file.read_text(encoding="utf-8"))
+            return info.get("pid"), info.get("port")
+        except (OSError, ValueError):
+            return None
+
+    def _bury(self):
+        """崩了还没退干净的那一个，占着「只许一个」的名字，新起的见了就自己退。它是管理员身份，请截图助手去结束。"""
+        from src.kibo import helpers_alive
+        try:
+            info = json.loads(self.conn_file.read_text(encoding="utf-8"))
+            if (body := helpers_alive.process(info)) is None:
+                return                                       # 它确实不在了，没有什么要清
+            self._say("原来的输入助手（进程 %s）还没退干净，先结束它", body.pid)
+            self._agent().call("launch", path=str(runtime_pythonw(self.project_dir)), cwd=str(self.project_dir),
+                               args=f'"{helpers_alive.__file__}" --bury {body.pid} {body.create_time()!r} --')
+            for _ in range(20):
+                if helpers_alive.process(info) is None:
+                    return
+                time.sleep(.5)
+        except Exception as error:
+            self._say("没能结束原来的输入助手：%s", type(error).__name__)
+
+    def regain(self, check=lambda: None, sleep=time.sleep, limit=180.):
+        """断了以后从头接上：等截图助手在，再连上输入助手，没有就请它起一个。返回截图助手断没断过。
+        接不上抛 HelperGone，那句话直接给用户看。check() 每一轮都叫，不该再等时由它抛错。"""
+        from ok.child_session.protocol import AgentError
+        from src.kibo import helpers_alive
+        now, before = time.monotonic(), self._registered()
+        self._renewed = [t for t in self._renewed if now - t < helpers_alive.AGAIN_S]
+        if self.lost and len(self._renewed) >= 3:            # 一起来就崩的。只是停住几秒、又连上同一个的不算
+            raise helpers_alive.HelperGone("后台桌面的输入助手接上又断，几分钟里断了好几次，先停下来。" + self.HELP)
+        waited = False
+        for turn in range(2):
+            waited = helpers_alive.KEEPER.wait(check, sleep, max(1., now + limit - time.monotonic())) or waited
+            check()
+            try:
+                broke = self.lost
+                self.ensure(ENSURE_S)
+                if broke:
+                    fresh = self._registered() != before
+                    self._renewed += [now] * fresh
+                    self._say("后台桌面的输入助手接上了（第 %d 次，%s）", turn + 1, "新起的" if fresh else "还是原来那个")
+                break
+            except (ChildInputError, AgentError, OSError) as error:
+                self._say("后台桌面的输入助手第 %d 次没接上：%s", turn + 1, error)
+                if turn:
+                    raise helpers_alive.HelperGone("后台桌面的输入助手断开了，重新起了两次都没起来。" + self.HELP) from error
+                self._bury()
+        return waited
+
+    @staticmethod
+    def _checked_reply(cmd: str, reply: object, kwargs: dict[str, object]) -> dict:
+        if not isinstance(reply, dict):
+            raise ChildInputError("子会话输入助手回执格式异常")
+        if "error" in reply or reply.get("ok") is not True:
+            error = ChildInputError(reply.get("error") or "子会话输入助手未明确确认成功")
+            if cmd == "tap" and _valid_elapsed(reply.get("held_seconds")):
+                error.held_seconds = reply["held_seconds"]
+            raise error
+        if cmd == "tap":
+            tap_seconds(reply, kwargs.get("seconds", .08))
+        return reply
+
+    def call_bound(self, connection: socket.socket, cmd: str, **kwargs: object) -> dict:
+        """在当前连接上发一次受限查询或 walk_v1 输入，绝不重连或重放。"""
+        with self.lock:
+            if connection is None or self.sock is not connection:
+                raise ChildInputError("助手连接已变化，拒绝绑定调用")
+            if type(cmd) is not str:
+                raise ChildInputError("绑定调用命令受限")
+            request = {"cmd": cmd, **kwargs}
+            if cmd in ("ping", "release_all"):
+                if kwargs:
+                    raise ChildInputError("绑定调用字段无效")
+            elif cmd in ("tap", "move_relative"):
+                error = _walk_request_error(request, connection)
+                if error is not None:
+                    raise ChildInputError(error)
+            else:
+                raise ChildInputError("绑定调用命令受限")
+            try:
+                reply = self._checked_reply(cmd, self._roundtrip(request), kwargs)
+                if self.sock is not connection:
+                    raise ChildInputError("助手连接已变化，禁止重放")
+                if cmd in ("tap", "move_relative") and reply.get("walk_guard_v1") is not True:
+                    raise ChildInputError("缺少试走守卫成功回执")
+                return reply
+            except (OSError, ValueError, KeyError, TypeError, ChildInputError) as exc:
+                if self.sock is connection:
+                    self.close()
+                else:
+                    connection.close()
+                if isinstance(exc, ChildInputError):
+                    raise
+                raise ChildInputError("绑定助手连接失败，禁止重放") from exc
 
     def close(self):
         if self.sock is not None:
