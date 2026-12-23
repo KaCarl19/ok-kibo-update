@@ -36,7 +36,7 @@ TAP_SLACK = .15
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
 COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "card_page", "launcher_click", "release_all", "quit"}
-VERSION = 12  # 点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
+VERSION = 13  # 按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
 GAME_CLASS = "UnityWndClass"
 
 WALK_TAP_KEYS = {"w", "s"}
@@ -944,6 +944,10 @@ def _write_conn(info):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)      # 按真实像素看窗口、点位置，和截图助手一致（child_session/agent.py 的 real_pixels）
+    except (AttributeError, OSError):
+        pass
     if not _is_admin():
         if "--elevated" in argv:
             _log("提权后仍不是管理员，退出")

@@ -231,7 +231,7 @@ class View:
     ticks: tuple = ()                  # 打勾的一行：((做好了没有, 文字), …)
     go: Button | None = None           # 第一次用的第 2 步：去游戏里弄
     steps: tuple = ()                  # 要你帮忙的三步
-    case: str = ""                     # 22 种里的哪一种
+    case: str = ""                     # 23 种里的哪一种
     others: bool = False               # 能不能说「不是这样，是别的原因」
     switch: str = ""                   # 多出来的小开关：以后软件自己关月卡画面
     pct: int | None = None
@@ -605,6 +605,7 @@ def _help(f: Facts) -> View:
     why, ask = ("", "") if waiting else _spoken(f.ending_text)
     if ask:                                                    # 停在哪、该做什么，它说得比这一类的那几句准
         steps = Step(fill["go"], _go(f)), Step(ask), Step(t("state.help.back"))
+        steps = steps[1:] if case == "here" else steps         # 要关的在他自己的桌面上，别叫他去后台桌面
     main = (_eggs_again(f, t("state.egg.fixed")) if f.eggs_at else
             _hunt_again(t("case.setting.main" if case == "setting" else "state.hunt.again")) if f.flown == "hunt" else
             _there_again(t("case.setting.main") if case == "setting" else "") if f.flown == "goto" else

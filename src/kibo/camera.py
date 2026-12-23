@@ -566,7 +566,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
                                    press_launcher=press_launcher if entry else None, press_home=press_home,
                                    home_confirm=lambda frame: launch.home_confirm_box(read_text(frame)),
                                    notify=say, language=language, sleep=sleep, bound_agent=agent, allow_entry=entry, walk_back=walk_back,
-                                   puzzled=puzzled)
+                                   puzzled=puzzled, here=launch.on_own_desktop)
             kicked.entered()
             break
         except (AgentError, ChildInputError, launch.LaunchPaused) as error:

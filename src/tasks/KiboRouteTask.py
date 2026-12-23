@@ -1599,7 +1599,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
 
         def tell(text):
             self.asks = text if text in launch.ASKS else ""             # 正等着用户做什么。AI 问「好了没有」时说得出来（ai_door.job）
-            self.log_info(text, notify=bool(self.asks))                 # 要他动手的弹出来：首页这时写着「不用管它」
+            self.log_info(text, notify=bool(self.asks) or text == launch.HERE["maybe_here"])       # 要他动手的弹出来：首页这时写着「不用管它」
 
         client = child or ChildInputClient()
         try:

@@ -13,7 +13,7 @@ WORDS = {
     "Don't Save": "不保存", "Apply": "应用", "Reset": "重置", "Restore Defaults": "恢复默认", "Help": "帮助", "Open": "打开", "Retry": "再试一次", "Ignore": "忽略", "Abort": "中止",
     "&Undo": "撤销", "&Redo": "重做", "Cu&t": "剪切", "&Copy": "复制", "&Paste": "粘贴", "Delete": "删除", "Select All": "全选", "Copy &Link Location": "复制链接",
     "&Select All": "全选", "&Step up": "加一点", "Step &down": "减一点",
-    "Automatic sign-in failed (code {code}). Enter your Windows account password to sign in.": "自动登录没成（代码 {code}）。请填登录这台电脑用的密码。",
+    "Automatic sign-in failed (code {code}). Enter your Windows account password to sign in.": "自动登录没成（代码 {code}）。请填登录这台电脑用的密码，不是 PIN。账号没有密码的，先用自己的桌面跑。",
     "Enter password": "填密码",
 }
 PLACES = {"QPlatformTheme", "QDialogButtonBox", "QMessageBox", "QLineEdit", "QWidgetTextControl", "QAbstractSpinBox", "ChildSessionTab"}

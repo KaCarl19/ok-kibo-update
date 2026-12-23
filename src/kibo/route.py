@@ -203,9 +203,9 @@ def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=Fa
     return None
 
 
-def transfer_timing(log, group=()):
-    """成功加载的段首，对齐录像中首个已骑乘样本。日志使用 PC 时间，录像名使用北京时间。"""
-    from datetime import datetime, timedelta
+def transfer_timing(log, group=(), zone=None):
+    """成功加载的段首，对齐录像中首个已骑乘样本。录像名是北京时间，日志是 zone 那个时区的，不给就是这台电脑自己的。"""
+    from datetime import datetime, timedelta, timezone
     from src.kibo.run_stats import HEADER
     samples = []
     exact = []
@@ -215,7 +215,8 @@ def transfer_timing(log, group=()):
         if mounted is None:
             continue
         try:
-            epoch = datetime.strptime(attempt.run, "%Y%m%d_%H%M%S") - timedelta(hours=18)
+            epoch = datetime.strptime(attempt.run, "%Y%m%d_%H%M%S").replace(tzinfo=timezone(timedelta(hours=8)))
+            epoch = epoch.astimezone(zone).replace(tzinfo=None)
         except ValueError:
             continue
         key = attempt.index, attempt.total, attempt.region, attempt.count

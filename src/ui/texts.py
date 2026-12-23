@@ -633,6 +633,8 @@ SIMPLE = {
     "tray.reset": "界面恢复默认样子",
     "tray.old": "用回旧界面",
     "tray.quit": "退出",
+    "tray.still": "软件还在右下角。要关掉，在右下角的图标上点右键，选「退出」。",
+    "tray.still_game": "软件还在右下角，后台的游戏也还开着。要全关，在右下角的图标上点右键，选「退出」。",
     # 小提示
     "toast.clipboard": "复制好了",
     "toast.saved": "存好了",
@@ -868,7 +870,7 @@ SIMPLE = {
     "state.ai.title": "AI 正在帮你操作",
     "state.ai.line": "它选了：{doing}。按键由软件来按。",
     "state.ai.small": "停下以后，权限自动退回「只给建议」。",
-    # 22 种「要你帮忙」：几个字、一句说明、三步、大按钮。{go} 填「去哪儿操作」
+    # 23 种「要你帮忙」：几个字、一句说明、三步、大按钮。{go} 填「去哪儿操作」
     "case.keys.short": "按键可能没松开",
     "case.keys.line": "停下的时候，有按键没能确认松开。角色可能还在往前走。",
     "case.keys.1": "{go}",
@@ -881,6 +883,12 @@ SIMPLE = {
     "case.setting.2": "打开游戏的「设置」，照上面写的改。软件不会替你改",
     "case.setting.3": "改好了，回来点下面的大按钮",
     "case.setting.main": "我改好了，再试一次",
+    "case.here.short": "你自己的桌面上还开着游戏或启动器",
+    "case.here.line": "同一个服的启动器，一台电脑只能开一个。你自己的桌面上开着，后台就开不了游戏。",
+    "case.here.1": "关掉你自己桌面上的游戏",
+    "case.here.2": "启动器也退出：右下角找到它的图标，点右键，选「退出启动器」",
+    "case.here.3": "都关好了，点下面的大按钮",
+    "case.here.main": "关好了，再试一次",
     "case.hungry.short": "坐骑饿了",
     "case.hungry.line": "坐骑饿了，飞不动。按键都松开了，角色停在原地。",
     "case.hungry.1": "{go}",

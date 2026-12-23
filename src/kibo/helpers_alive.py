@@ -28,6 +28,7 @@ ABSENT = 10         # 有过登记、后来没了，连着几次才算断
 TRIES = 2           # 一回最多起几次
 GAP_S = 5.          # 两次中间隔开
 UP_S = 25.          # 起了以后等它登记多久。平常 1 到 3 秒
+SAME_S = 60.         # 一模一样的话，日志里这么久只写一次
 AGAIN_S = 180.      # 刚接上没几分钟又断，算同一回：一起来就崩的，不能没完没了地起
 
 BACK = "后台桌面的助手断了一下，已经自己接上"
@@ -146,7 +147,7 @@ class Keeper:
         self.project = self._desk = self._known = self._lost = None      # 哪一次登录有过它；哪一次登录里断的
         self._relaunch, self._sleep, self._clock = relaunch, sleep, clock
         self._tries, self._back, self._looked = 0, -AGAIN_S, 0.
-        self._lock = threading.Lock()
+        self._lock, self._told = threading.Lock(), {}
 
     @property
     def watching(self):
@@ -213,7 +214,11 @@ class Keeper:
                 if (state == CRASHED or state == GONE and (not session or count > 1)      # 隔一秒再看：也许是整个后台桌面正在关
                         or state == NONE and (not session or count >= ABSENT)
                         or count >= STUCK and self._clock() - since >= STUCK_S):
-                    logger.warning("后台桌面的截图助手断了：%s（进程 %s）。起因：%s", state, (info or {}).get("pid"), why)
+                    said, now = f"后台桌面的截图助手断了：{state}（进程 {(info or {}).get('pid')}）。起因：{why}", self._clock()
+                    self._told = {text: at for text, at in self._told.items() if now - at < SAME_S}      # 后台桌面没登录的时候，隔几秒就有人来问一回
+                    if said not in self._told:
+                        self._told[said] = now
+                        logger.warning(said)
                     self._mend(session, seen)
                     return
                 self._sleep(1.)

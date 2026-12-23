@@ -19,7 +19,7 @@ from ok.util import GlobalConfig as G
 
 from src.kibo import consent, data_pack
 from src.kibo.records import BEIJING
-from src.ui import actions, look
+from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
 from src.ui.panels import Body, Button, Feed, Text, named
 from src.ui.texts import t
@@ -635,8 +635,7 @@ class SoftwarePanel(Setting):
         config = options("Basic Options")
         config[key] = on
         if on and key in (G.CREATE_START_MENU_SHORTCUT, G.CREATE_DESKTOP_SHORTCUT):
-            from ok.util import shortcut
-            shortcut.create_app_shortcut(config)       # 框架要到下次打开软件才建，这里当场就建
+            app_icons.put(key)                         # 当场就建，不等下次打开软件
         self.sync()
 
     def _launcher(self, key: str, value) -> None:
@@ -661,7 +660,8 @@ class SoftwarePanel(Setting):
         from ok import og
         kinds = getattr(og.executor.global_config.config_options.get("Basic Options"), "config_type", None) or {}
         for line, key in ((self.menu_line, G.CREATE_START_MENU_SHORTCUT), (self.desk_line, G.CREATE_DESKTOP_SHORTCUT)):
-            line.setVisible(not (kinds.get(key) or {}).get("hidden"))       # 框架自己建不了图标的电脑上，它也不给这一项
+            # 从源码开的不建图标；框架自己建不了图标的电脑上，它也不给这一项
+            line.setVisible(bool(app_icons.kind()) and not (kinds.get(key) or {}).get("hidden"))
             line.tell("" if basic.get(key) is True else t("set_adv.icon_off"))
         launcher = options(G.APP_LAUNCHER_OPTION_NAME)
         for line in (self.boot_line, self.update_line):

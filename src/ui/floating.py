@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QHideEvent, QIcon, QPainter, QPen, QPixmap, QShowEvent
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QHideEvent, QIcon, QPainter, QPen, QPixmap, QShowEvent, QWindow
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QSlider, QStackedWidget, QToolTip,
                                QVBoxLayout, QWidget)
@@ -25,7 +25,7 @@ from ok.ui.qt.kit.popover import Popover
 from ok.ui.qt.kit.theme import theme
 from ok.ui.qt.kit.window import TITLE_BAR_HEIGHT, ContentLayer, KitWindow
 from ok.ui.qt.shell.lazy_page import LazyPage
-from shiboken6 import isValid
+from shiboken6 import invalidate, isValid
 
 from src.ui import actions, look, native
 from src.ui.layout_store import GAP, KEYS, MIN_OPACITY, MIN_SIZE, PATH as LAYOUT, LayoutStore, Spot, beside, fit, nearest
@@ -522,6 +522,14 @@ class FloatingWindow(KitWindow):
     seen = QRect()                     # 上一次看到的样子，和现在不一样就是他又动过
     owes = False                       # 最小能缩到多小变了，还没照着撑开、缩回去。收在任务栏里、铺满屏幕的时候先欠着
     ours = 0                           # 正在自己撑高、缩回去，这时候的挪动不是他做的。会套着来：一撑高，提醒条换了行，又要再量一次
+
+    def windowHandle(self):
+        """新窗口的地址正好是哪个刚删掉的东西用过的，PySide 偶尔会把它认成那个东西，页面就拿不出去了（2026-12-24 测试里碰到一次）。作废了再要一次就对。"""
+        handle = super().windowHandle()
+        if handle is not None and not isinstance(handle, QWindow):
+            invalidate(handle)
+            handle = super().windowHandle()
+        return handle
 
     def __init__(self, host: "Host", title: str, icon: QIcon):
         super().__init__()

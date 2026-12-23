@@ -3,7 +3,7 @@
 为什么要占：框架把截图组件的入口缓存着一直用。助手里一条连接一条线程，第一次用到它的那条线程结束以后，进程里最后一个 COM 公寓
 可能跟着没了，不到一秒系统就把 GraphicsCapture.dll 卸掉；下一条连接再用缓存的入口就读到空处，整个助手崩掉（_ctypes.pyd+0x79b7，
 2026-12-18 到 22 有过六次，软件只看到「截不到画面」）。占住多线程公寓，它就一直不卸。每次都能重现的步骤在 tests/test_child_agent.py。
-框架里改好、我们也换上那一版以后，删掉本文件和 ok_patches.use_our_agent。
+框架里改好、我们也换上那一版以后，删掉本文件和 ok_patches.use_our_agent。另外补上框架漏的一句：按真实像素看窗口（real_pixels）。
 
 文件名和文件夹名照着框架那份起：认助手的地方看命令行结尾是不是 /child_session/agent.py（child_apps.py）。
 这一份在后台桌面里单独当脚本跑，开头不能 import 项目里别的东西。
@@ -27,6 +27,15 @@ def keep_com():
         pass
 
 
+def real_pixels():
+    """要系统按真实像素报窗口多大。软件本体有这一句（ok/__init__.py），框架的助手没有：显示缩放 125% 的电脑上，1920×1080 的窗口被报成 1536×864，
+    截图照着裁，左右各少 192，小地图没了一大半（12-24 玩家日志）。要赶在碰任何窗口以前。"""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        pass
+
+
 def note_crash(project):
     """真崩了，把每条线程停在哪一行写进 logs/child_session_crash.txt。平时是空的。"""
     try:
@@ -45,6 +54,7 @@ def main():
     for name in ("stdout", "stderr"):                               # pythonw 没有控制台，往上写字会出错
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+    real_pixels()
     keep_com()
     if "--project" in sys.argv[:-1]:
         note_crash(sys.argv[sys.argv.index("--project") + 1])

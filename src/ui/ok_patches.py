@@ -104,7 +104,7 @@ def remember_if_the_hotkey_works(bar_module):
 
 def no_desktop_shortcut_by_default():
     """ok 默认每次启动都重建桌面快捷方式（GitHub #1：玩家不想要）。新装默认不建；
-    已存过设置的玩家按自己的设置（设置 → 快捷方式 里可以关）。开始菜单快捷方式照旧。"""
+    已存过设置的玩家按自己的设置（设置 → 快捷方式 里可以关）。什么时候建、建几次由 app_icons 管。"""
     try:
         from ok.util import GlobalConfig as G
     except ImportError:
@@ -113,6 +113,63 @@ def no_desktop_shortcut_by_default():
         defaults = getattr(G, table, None)
         if isinstance(defaults, dict) and G.CREATE_DESKTOP_SHORTCUT in defaults:
             defaults[G.CREATE_DESKTOP_SHORTCUT] = False
+
+
+def small_boxes_follow_the_theme():
+    """问一句话的小弹窗：框架的样式只管字的颜色，底色还是 Windows 的。Windows 浅色、软件深色时，浅字压在浅底上，看不见（玩家 2026-12-24）。
+    补在框架拼样式的那一处，凡是带样式的窗口弹出来的都有。"""
+    from ok.ui.qt.kit import qss
+    if getattr(qss.build_stylesheet, "_kibo_patched", False):
+        return
+    build = qss.build_stylesheet
+
+    def build_stylesheet(theme):
+        from src.ui import look
+        ink = {name: look.color(name, theme.is_dark()) for name in ("surface", "text", "control", "control_hover", "line", "accent", "disabled")}
+        return build(theme) + """
+QMessageBox, QInputDialog {{ background: {surface}; }}
+QMessageBox QPushButton, QInputDialog QPushButton {{ background: {control}; color: {text}; border: 1px solid {line}; border-radius: 6px;
+    min-width: 72px; padding: 6px 14px; }}
+QMessageBox QPushButton:hover, QInputDialog QPushButton:hover {{ background: {control_hover}; }}
+QMessageBox QPushButton:default, QMessageBox QPushButton:focus, QInputDialog QPushButton:default, QInputDialog QPushButton:focus {{ border-color: {accent}; }}
+QMessageBox QPushButton:disabled, QInputDialog QPushButton:disabled {{ color: {disabled}; }}
+""".format(**ink)
+
+    build_stylesheet._kibo_patched = True
+    qss.build_stylesheet = build_stylesheet
+
+
+BOX_S = 1.          # 识别完画的框，过了这么久就不再画到存下来的截图上
+
+
+def _drop_old_boxes(ui_dict):
+    now = time.time()
+    for key, (_boxes, at, _color) in list(ui_dict.items()):
+        if now - at > BOX_S:
+            ui_dict.pop(key, None)
+    return ui_dict
+
+
+def old_boxes_stay_off_new_pictures():
+    """存截图时会把刚识别到的字画上去。框架存图时不清旧的框，早先画面上认出的字就画到了后来的画面上，看着像认错了（GitHub #4）。
+    只影响存下来的图：识别用的一直是当时那张画面。存图有两条路：任务里存的先排队，入队时筛；
+    用户自己点的（截图按钮、Ctrl+Alt+S）不排队，直接拿 self.ui_dict 去画，画之前筛。"""
+    from ok.core.screenshot import Screenshot
+    if getattr(Screenshot.add_task, "_kibo_patched", False):
+        return
+    queue_it, draw_it = Screenshot.add_task, Screenshot.generate_screen_shot
+
+    def add_task(self, *args, **kwargs):
+        _drop_old_boxes(self.ui_dict)
+        return queue_it(self, *args, **kwargs)
+
+    def generate_screen_shot(self, frame, ui_dict, *args, **kwargs):
+        if ui_dict is self.ui_dict:             # 排队的带的是入队时那一份，已经筛过，等了多久都不能再筛
+            ui_dict = _drop_old_boxes(ui_dict.copy())
+        return draw_it(self, frame, ui_dict, *args, **kwargs)
+
+    add_task._kibo_patched = True
+    Screenshot.add_task, Screenshot.generate_screen_shot = add_task, generate_screen_shot
 
 
 def _guide_egg_practice(task, parent=None):
@@ -158,10 +215,13 @@ def install_egg_guard(controller_type):
     controller_type._do_start = guard(controller_type._do_start)
 
 
-_SESSION_CHANGED = "子会话状态已变化，请检查助手连接后重新开始"
-_SESSION_STALE = "助手仍登记在上一次子会话。请在「子会话」页确认新助手已连接后再开始。"
-_SESSION_WAIT = "子会话助手未就绪。请在「子会话」页检查连接后再开始。"
-_SESSION_PERMISSION = "子会话助手的权限和「子会话」页的设置不一致。请检查管理员权限设置后重新开始。"
+# 连不上后台桌面时给用户看的。写法见 ui_state._spoken：怎么了。请做什么，再点开始。
+_SESSION_CHANGED = "后台桌面刚才断开又重连了，先停下。请到「后台桌面」页看一眼，看到桌面了，再点开始。"
+_SESSION_STALE = "后台桌面重新登录了，里面的助手还没起来。请到「后台桌面」页，看看是不是停在输密码那一步，看到桌面了，再点开始。"
+_SESSION_WAIT = "后台桌面还没登录进去。请到「后台桌面」页，看看是不是停在输密码那一步，填 Windows 的登录密码（不是 PIN），看到桌面了，再点开始。"
+_SESSION_MUTE = "后台桌面登录好了，里面的助手却没有回话。请到「后台桌面」页点「停止」，再点「启动」，看到桌面了，再点开始。"
+_SESSION_PERMISSION = "后台桌面里面的助手，权限和你设的不一样。请到「后台桌面」页点「停止」，再点「启动」，看到桌面了，再点开始。"
+_SIGN_IN_S = 25.         # 平常十几秒就登录好。过了这么久还没有，多半停在输密码那一步，首页上说一声
 _PROBE_SLICE = 5.0
 
 
@@ -342,8 +402,9 @@ def _expected_child_elevated():
     return value if type(value) is bool else True
 
 
-def _wait_route_agent(controller, manager, cancelled):
-    """Observe one child-session agent without mutating the shared client."""
+def _wait_route_agent(controller, manager, cancelled, tell=lambda text: None):
+    """Observe one child-session agent without mutating the shared client. tell(一句话)：请用户去看看登录停在哪，不用看了就是空的。"""
+    from src.kibo.game_launcher import DESK_SIGN_IN
     from ok import og
     from ok.child_session import win_api
     from ok.core.events import communicate
@@ -447,6 +508,8 @@ def _wait_route_agent(controller, manager, cancelled):
             session, registration_deadline = current, None
         info = client.agent_info() if session is not None else None
         reason = _SESSION_WAIT if info is None else _SESSION_STALE
+        here = isinstance(info, dict) and info.get("session") == session          # 上一次登录留下的登记不算
+        tell("" if here or now - started < _SIGN_IN_S else DESK_SIGN_IN)
         if info is not None:
             if (type(info) is not dict or type(info.get("session")) is not int
                     or type(info.get("pid")) is not int or info["pid"] <= 0):
@@ -455,7 +518,7 @@ def _wait_route_agent(controller, manager, cancelled):
                 # 只有当前子会话的登记才算进入登记阶段。上一次会话留下的登记不计时，也不联系。
                 if registration_deadline is None:
                     registration_deadline = max(login_deadline, now + registration_timeout)
-                reason = (_SESSION_WAIT if info.get("elevated") is expected_elevated
+                reason = (_SESSION_MUTE if info.get("elevated") is expected_elevated
                           else _SESSION_PERMISSION)
             if info["session"] == session and bound(info):
                 deadline = registration_deadline or login_deadline
@@ -513,19 +576,30 @@ def install_route_self_launch(controller_type):
         if _opens_game(task):
             from ok import og
             from ok.core.events import communicate
+            from src.kibo.game_launcher import HERE, here_first
             manager = og.device_manager
+            if task is not None and (code := here_first(manager)):          # 软件一打开自己来的那一回，他没点过开始，缘故由后台桌面页写
+                logging.getLogger("ok.kibo.ok_patches").info("后台开不了游戏：原因=%s", code)
+                communicate.starting_emulator.emit(True, HERE[code], 0)
+                return False
+
+            def tell(text):
+                if hasattr(task, "asks"):                    # 跑图：首页照着它说（KiboRouteTask.asks）
+                    task.asks = text
 
             def cancelled():
                 return (self.__dict__.get("_active_task") is not task or task is not None and not _opens_game(task)
                         or getattr(self, "_cancelled", lambda: False)())
 
             try:
-                if not _wait_route_agent(self, manager, cancelled):
+                if not _wait_route_agent(self, manager, cancelled, tell):
                     return False
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 logging.getLogger("ok.kibo.ok_patches").warning("助手状态读取失败，%s", type(exc).__name__)
                 communicate.starting_emulator.emit(True, _SESSION_WAIT, 0)
                 return False
+            finally:
+                tell("")
             window = manager.hwnd_window
             closed = window is None or window.exists is not None and not window.exists         # 自己桌面上的窗口回的是 1 和 0，不是真和假
             if closed:
@@ -647,6 +721,7 @@ def apply():
     chinese_buttons()
     number_box_commits_while_typing()
     no_desktop_shortcut_by_default()
+    old_boxes_stay_off_new_pictures()
     from functools import wraps
     try:  # 网页版/无界面入口也会导入 src.config：没有 Qt 任务页就不打这个补丁
         from PySide6.QtWidgets import QApplication, QAbstractSpinBox
@@ -656,6 +731,9 @@ def apply():
 
     from ok.ui.qt.MainWindow import MainWindow, ui_config
     from ok.ui.qt.shell import run_bar
+    from src.ui import app_icons
+    app_icons.install()
+    small_boxes_follow_the_theme()
     remember_if_the_hotkey_works(run_bar)
     install_theme_defaults(MainWindow, ui_config)
     install_start_page(MainWindow)

@@ -634,6 +634,7 @@ class Shell(QObject):
         self._disk, self._disk_at, self._asking, self._cleaning = None, None, (), False
         self._leaving = None                   # 点了退出，最晚等到什么时候
         self._from_notice = None               # 最近弹的那条电脑通知，点了要做什么
+        self._said_still = False               # 说过「软件还在右下角」没有
         self._low = None                       # 正问着「世界等级还没调回去」的，怎么替他收掉
         self._moved = 0., None                 # 调整界面时最近一次动的时刻，和那时鼠标在哪、摆成什么样
         self._unreadable = False               # 上次的摆法画不出来，已经换回默认
@@ -2276,8 +2277,20 @@ class Shell(QObject):
         elif (self._tier() or self.now.stopping) and self.window.basic_global_config.get(TO_TRAY) is not True:
             QTimer.singleShot(0, self, self.quit)           # 平时点叉就退的，这时候和右下角的「退出」一样：停好了再走，等级没调回去的先问一句
         else:
+            if self.window.basic_global_config.get(TO_TRAY) is True:
+                self._still_there()                         # 框架接着就把窗口收起来
             return False
         return True
+
+    def _still_there(self) -> None:
+        """缩到右下角了，说一声：不说的话，他以为软件、后台的游戏都关了。后台没开着游戏的，打开一次软件只说一回。"""
+        facts, self._from_notice = self.state.facts, None
+        back = facts is not None and facts.where == "back" and facts.link == "on"
+        if self._said_still and not back:
+            return
+        self._said_still = True
+        if (manager := getattr(self.window, "notification_manager", None)) is not None:
+            manager.notify_system(t("notify.title"), t("tray.still_game" if back else "tray.still"), False, True)
 
     def _must_ask(self) -> bool:
         """第一次点叉问一次，记住。正在跑图时一律先问。正在退出的不拦。"""
@@ -2314,6 +2327,7 @@ class Shell(QObject):
             self.window.basic_global_config[TO_TRAY] = choice == "tray"
         if choice == "tray":
             self.window.hide()
+            self._still_there()
         else:
             self.quit()
 

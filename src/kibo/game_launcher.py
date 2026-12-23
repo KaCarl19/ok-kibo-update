@@ -38,6 +38,25 @@ class LauncherClickStale(Exception):
 
 
 LAUNCHER_STALE_LIMIT = 3
+# 游戏或启动器开在用户自己的桌面上。同一个服的启动器，一台电脑只能开一个（它占着 Global\\LauncherMutex_品牌_游戏号_渠道号，点叉也只是缩到右下角），
+# 后台再开，后开的那个自己就退了；它管的那份游戏在哪个桌面上开着，它都写「运行中」，不给再开。maybe_here 是说不准的，只提醒
+HERE = {
+    "game_here": "游戏在你自己的桌面上开着，后台开不了第二个。请先把它关掉，启动器也退出（右下角找到它的图标，点右键，选「退出启动器」），再点开始。",
+    "launcher_here": "启动器在你自己的桌面上开着，后台开不了第二个。请在右下角找到它的图标，点右键，选「退出启动器」，再点开始。",
+    "maybe_here": "自己桌面上好像也开着这个游戏，后台那个可能开不起来。等很久都没动静的话，请把它退出，右下角的图标也看一眼，再点一次开始。",
+}
+# 等启动器没等到：看到的是什么，就说什么。键是日志里写的代号
+NOT_OPENED = {
+    "no_window": "启动器在后台桌面里没有出现。请到「后台桌面」里看看有没有弹出来的框挡着，自己打开启动器，点「启动游戏」，进到大世界，再点开始。",
+    "window_here": "启动器在后台桌面里没有出现，多半是你自己的桌面上还开着游戏或启动器。请把游戏关掉，再看看右下角有没有启动器的图标，有就点右键，选「退出启动器」，再点开始。",
+    "no_picture": "启动器打开了，可是一直截不到它的画面。请到「后台桌面」里自己点「启动游戏」，进到大世界，再点开始。",
+    "no_button": "启动器打开了，可是认不出「启动游戏」那个按钮。请到「后台桌面」里看看它写着什么，自己点「启动游戏」，进到大世界，再点开始。",
+    "checking": "启动器一直在检查版本，等了很久还没好。请到「后台桌面」里看看，等它出现「启动游戏」，再点开始。",
+    "running": "启动器写着游戏正在运行，可是后台桌面里没有游戏。请看看你自己的桌面上是不是开着，把它关掉，再点开始。",
+    "no_reaction": "点了「启动游戏」，启动器没有反应。请到「后台桌面」里自己点一次「启动游戏」，进到大世界，再点开始。",
+    "no_game": "点了「启动游戏」，等了很久游戏也没有出来。请到「后台桌面」里看看启动器写着什么，把游戏开到大世界，再点开始。",
+}
+UPDATE_FIRST = "启动器要先更新游戏。请到「后台桌面」里点「更新」，等它装完、出现「启动游戏」，再点开始。"
 LAUNCH_UNCLEAR = "未能确认官方启动器状态"      # 不知道启动器开没开成。不能再开一次
 
 
@@ -65,7 +84,8 @@ WAITS = {
     "小地图认不出": ("看着已经在大世界了，可是左上角的小地图认不出来，软件先等着。请看看它是不是被挡住了", "看着已经在大世界了，可是左上角的小地图一直认不出来。请看看它是不是被挡住了，再点继续。"),
 }
 SIGN_IN = "游戏要登录。请到「后台桌面」里登录，登好以后会自己接着进大世界，最多等 10 分钟"
-ASKS = {SIGN_IN, *(note for note, _ in WAITS.values())}        # 要用户动手的几句。光写进日志他看不到
+DESK_SIGN_IN = "后台桌面还没登录进去。请到「后台桌面」页看看，是不是停在输密码那一步（填 Windows 的登录密码，不是 PIN）。进到桌面以后会自己接着走"
+ASKS = {SIGN_IN, DESK_SIGN_IN, *(note for note, _ in WAITS.values())}        # 要用户动手的几句。光写进日志他看不到
 LOOKED = (INSIDE, STRANGE, LOADING, *WAITS)      # 照场景表再认一遍才有的几种（channel/lost.py）。只看不动的地方都当「未知」
 RESOURCE_PROMPTS = ("需要更新", "需更新", "本地资源需要", "本地資源需要",
                     "发现新版本", "发现更新", "立即更新", "更新资源", "资源更新", "资源需下载",
@@ -537,6 +557,66 @@ def launcher_path(game):
     return max(found, key=lambda p: p.stat().st_mtime)
 
 
+def _processes():
+    """现在开着的程序：[(会话号, 进程号, 小写的名字)]。只问系统一次，用管理员身份开的也看得到名字。"""
+    import win32ts
+    return [(session, pid, name.lower()) for session, pid, name, _user in win32ts.WTSEnumerateProcesses(0)]
+
+
+def _path_of(pid):
+    """程序在哪个文件夹。刚退出的返回 None，看不到的返回空串。"""
+    import psutil
+    try:
+        return psutil.Process(pid).exe()
+    except psutil.NoSuchProcess:
+        return None
+    except (psutil.Error, OSError):
+        return ""
+
+
+def on_own_desktop(game=None):
+    """用户自己的桌面上开没开着游戏、启动器，后台因此开不开得了。返回 HERE 里的代号，没有就是空串。只看，不关。
+    game 是要开的那个游戏的路径。后台已经有游戏的不管自己桌面上有什么；看不了的当没有，照旧往下走。"""
+    from ok.child_session import win_api
+    try:
+        rows, own, child = _processes(), win_api.current_session_id(), win_api.child_session_id()
+        there = {name for session, _pid, name in rows if session == child}
+        if any(map(game_exe, there)):
+            return ""
+        right = launcher_path(game) if game else None               # WeGame 版没有官方启动器，能不能开两个不知道
+        # 装在哪：启动器有的直接放在这一层，有的在版本号的文件夹里
+        home = right and (right.parent if right.parent in Path(game).parents else right.parent.parent)
+        found = ""
+        for _session, pid, name in (row for row in rows if row[0] == own):
+            if game_exe(name):
+                path = _path_of(pid)
+                if path is None:                                     # 刚关掉，正好退干净了
+                    continue
+                if right and name == Path(game).name.lower() and Path(path or game) == Path(game):      # 看不到在哪的，照名字算
+                    return "game_here"
+                found = found or "maybe_here"                        # 别的服的、另一处装的，能不能一起开没见过
+            elif name == LAUNCHER_NAME and name not in there:
+                path = _path_of(pid)
+                if path and home and Path(path).is_relative_to(home):
+                    found = "launcher_here"
+                elif path == "" or path and "azurpromilia" in path.lower():      # 看不到在哪的；别的服、别的渠道的。别的游戏的启动器也叫这个名字，不算
+                    found = found or "maybe_here"
+        return found
+    except Exception:
+        logger.warning("没看成自己的桌面上开没开着游戏", exc_info=True)
+        return ""
+
+
+def here_first(manager):
+    """点了开始、还没去连后台桌面时先看一眼：肯定开不了的返回代号，别的都是空串。"""
+    try:
+        game = game_path(manager)
+    except LaunchPaused:
+        return ""                                   # 没找到游戏、WeGame 版，后面有它自己的话
+    code = on_own_desktop(game)
+    return "" if code == "maybe_here" else code
+
+
 _NEWS_TABS = ("新闻", "活动", "公告")
 _NEWS_DATE = re.compile(r"\d{2}[-./]\d{2}")
 
@@ -887,6 +967,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
             raise LaunchPaused("启动器核验超时，未继续操作")
 
     opened = clicked = again = False
+    seen = "no_window"                               # 最后看到启动器是什么样（NOT_OPENED 的键）
     stale, clicked_at = 0, 0.
     waiting = None
     update_frames = 0
@@ -925,6 +1006,8 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                 frame = agent.frame()
                 boxes = read_text(frame) if frame is not None else ()
                 names = launcher_labels(boxes, frame)
+                if frame is None and seen == "no_window":
+                    seen = "no_picture"
                 try:
                     _check_launcher_page(names, frame, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
                 except UpdateRequired:
@@ -943,8 +1026,12 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                         continue
                     raise UpdateRequired()
                 update_frames = 0
-                if state == "等待" and _passive_check(_normalised_names(names)):
+                checking = state == "等待" and _passive_check(_normalised_names(names))
+                if checking:
                     waiting = _waiting_window(info, foreground=False)
+                if frame is not None:                   # 页面不动时常常没有新画面，那就还是上一眼的样子
+                    seen = (("no_reaction" if state == "启动" else "no_game") if clicked else
+                            "checking" if checking else "running" if state == "运行中" else "no_button")
                 if state == "启动" and clicked and not again and time.monotonic() - clicked_at >= AGAIN_S and not game_open():
                     again, clicked = True, False             # 只补这一次。12-23 实机：点击说是点到了，启动器却没有反应，干等两分钟就停了
                     logger.info("点过「启动游戏」%d 秒了，游戏没有开，启动器还停在原处：再点一次", AGAIN_S)
@@ -974,14 +1061,20 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                             logger.info("启动器这一轮没有点（%s），重新看画面", reason or "点击请求过期")
                             sleep(2)
                             continue
-                        clicked, clicked_at = True, time.monotonic()
+                        clicked, clicked_at, seen = True, time.monotonic(), "no_game"
                         opened = True
                         logger.info("启动游戏回执已确认，耗时 %.1f 秒", time.monotonic() - started)
                         sleep(5)
             sleep(2)
-        if clicked:
-            raise LaunchPaused("启动游戏后未看到游戏窗口，未重复点击，请检查子会话")
-        raise LaunchPaused("启动器没有启动游戏，请手动点「启动游戏」")
+        if seen == "no_reaction" and game_open():         # 启动器还停在原处，可是游戏的进程起来了
+            seen = "no_game"
+        if seen == "no_window" and on_own_desktop(game):  # 开以前看过、没有。这会儿有了才怪它，不然叫他去右下角找，找不到
+            seen = "window_here"
+        logger.info("启动器没有开出游戏：原因=%s", seen)
+        raise LaunchPaused(NOT_OPENED[seen])
+    except UpdateRequired:
+        logger.info("启动器没有开出游戏：原因=updating")
+        raise UpdateRequired(UPDATE_FIRST) from None
     finally:
         agent.try_call("configure", window=GAME_WINDOW)
 
@@ -1095,11 +1188,12 @@ def _review_title(agent, info, frame, inspect, name, x, y, check):
 
 def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None,
             press_home=None, home_confirm=None, sleep=time.sleep, notify=None, language=None,
-            bound_agent=None, allow_entry=True, walk_back=None, began=None, puzzled=None):
+            bound_agent=None, allow_entry=True, walk_back=None, began=None, puzzled=None, here=None):
     """一眼一眼看到进了大世界为止。inspect(画面) 说现在怎么样、点哪里；walk_back() 在它说停在哪一页时把人走回大世界，
     返回有没有进展（按过键，或者看清已经在大世界了），走不了由它抛错。began 是自己用的：开过启动器再从头看时，记着最早是什么时候开始的。
     puzzled：[kicked.Out]，非空就是说不清怎么到的标题页：做到一半才来的，或者看到过「退出登录」的框、没等看清就没了。这时见到标题页不点，照它停。
-    看到过框又没了的，最后不管凭什么停下，外面都要照它说（camera.enter_world）。"""
+    看到过框又没了的，最后不管凭什么停下，外面都要照它说（camera.enter_world）。
+    here(游戏路径)：要开启动器以前先看一眼自己的桌面，见 on_own_desktop。"""
     agent = bound_agent if bound_agent is not None else manager.child_session_client()
     next_shot = 0
     next_note = time.monotonic() + (10 if began is None else 90)       # 刚开起来的，加载要一分多钟，这时叫人关菜单只会让他糊涂
@@ -1164,6 +1258,11 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     raise LaunchPaused("请先用启动器打开游戏")
                 game = game_path(manager)
                 note_version(game)               # 游戏还没开：记下资源版本，好和本机地形数据核对
+                if code := here(game) if here is not None else "":
+                    logger.info("自己的桌面上也开着：原因=%s", code)
+                    if code != "maybe_here":
+                        raise LaunchPaused(HERE[code])
+                    tell(HERE[code])
                 start_via_launcher(agent, game, read_text, check, press_launcher, session=session, sleep=sleep,
                                    language=language)
                 tell("游戏开起来了，正在加载，等待进入大世界，一般要一两分钟")
