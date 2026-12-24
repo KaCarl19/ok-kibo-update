@@ -14,6 +14,8 @@ from pathlib import Path
 STORE = Path(__file__).resolve().parents[2] / "user_data" / "game_version.json"
 PACKAGE = "raw_streaming_package"      # 地形、碰撞、配置表都在这个包里
 _NAME = re.compile(rf"^\d+_{PACKAGE}_(\d+)\.bytes$")
+# 游戏小更新，地图没动：新版本号 → 我们的数据是照哪一版做的。逐个文件比过地形、碰撞、导航和配置表才许写进来
+SAME = {36013498: 35614636}            # 2026-12-24 的更新
 
 
 def installed(game_exe):
@@ -45,11 +47,16 @@ def note(game_exe, store=None):
         return None
 
 
+def same(version):
+    """地图和哪一版一样，就当哪一版。资料、游戏两边都这样换算过再比，换新数据包时忘了清空也不会说错。"""
+    return SAME.get(int(version), int(version))
+
+
 def last_seen(store=None):
-    """上次拉起游戏前看到的版本号；没看过返回 None。"""
+    """上次拉起游戏前看到的版本号；没看过返回 None。地图没动的小更新，当成我们数据的那一版。"""
     try:
         version = json.loads(Path(store or STORE).read_text(encoding="utf-8"))["version"]
-        return version if type(version) is int and version > 0 else None
+        return same(version) if type(version) is int and version > 0 else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -58,6 +65,6 @@ def outdated(package_version, store=None):
     """数据包和游戏对不上时返回游戏的版本号；对得上或没看过返回 None。"""
     seen = last_seen(store)
     try:
-        return seen if seen is not None and seen != int(package_version) else None
+        return seen if seen is not None and seen != same(package_version) else None
     except (TypeError, ValueError):
         return None

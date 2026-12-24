@@ -301,8 +301,8 @@ SIMPLE = {
     "alert.crash_line": "这次先用旧界面。新界面随时能换回来。",
     "alert.crash_go": "换回新界面",
     "alert.data_none": "这台电脑上没有游戏数据，有几样先用不了",
-    "alert.data_old": "游戏更新过了，软件里的游戏数据还是旧的",
-    "alert.data_ahead": "软件里的数据比你的游戏新",
+    "alert.data_old": "游戏更新过了，地形资料还是上一版的，照样能用",
+    "alert.data_ahead": "软件里的资料比你的游戏新，照样能用",
     "alert.data_ahead_line": "先把游戏更新好。刚更新过的，关掉游戏以后软件会再看一眼。",
     "alert.data_see": "看看是哪几样",
     # 换模式
@@ -1710,7 +1710,6 @@ ADVANCED = {
     "hunt.no_back": "只能在后台桌面里打，这台电脑开不了后台桌面。",
     "hunt.no_data": "这台电脑上没有奇波住在哪的资料，暂时不能打。",
     "hunt.no_ground": "这台电脑上没有{map}的地形，软件不敢落到它们旁边，暂时不能打。",
-    "hunt.old_ground": "游戏更新过了，{map}的地形还是旧的，软件不敢落到它们旁边，暂时不能打。",
     # 蛋和材料
     "egg.eggs": "捡蛋",
     "egg.eggs_note": "那里现在有没有蛋，要进游戏看。",

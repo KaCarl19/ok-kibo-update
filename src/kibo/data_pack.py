@@ -443,14 +443,13 @@ def state():
     if not packs:
         return State("none", None, seen, (why() or "这台电脑上没有游戏数据。") + "跑图照录制好的路线飞，不贴地；蛋巢、反复打一种奇波、配队养成、仓库家园这几样先用不了。")
     version = packs[0][0]
-    if seen is None or seen == version:
+    if seen is None or seen == (fits := game_version.same(version)):
         return State("fits", version, seen, "")
-    if seen > version:
+    if seen > fits:
         stuck = why()                            # 新的一份已经带来了，只是没装上
-        return State("old", version, seen, "游戏更新过了，软件带的数据还是上一版的。跑图先照录制好的路线飞，不贴地；自动捡蛋、反复打一种奇波先用不了。"
-                                           "刷新点、配队养成、家园照样能用，游戏这次改过、新加的可能对不上。"
-                                           + (f"新的一份没装上：{stuck}" if stuck else "软件更新以后会自己换上新数据。"))
-    return State("ahead", version, seen, "软件带的数据比你的游戏新。先把游戏更新好、关掉，再重开一次软件，贴地飞行才用得上。")
+        return State("old", version, seen, "游戏更新过了，软件带的地形资料还是上一版的，照样能用。地图要是有改动，可能会撞上新加的东西，碰到了请告诉我们；刷新点、配队养成的数字也可能对不上。"
+                                           + (f"新的一份没装上：{stuck}" if stuck else "软件更新以后会自己换上新资料。"))
+    return State("ahead", version, seen, "软件带的资料比你的游戏新，照样能用。先把游戏更新好会更准。")
 
 
 # ---- 下载 ----

@@ -111,9 +111,9 @@ class EggGo(Button):
         self.tell(*(REFUSED.get(refused, REFUSED["none"]) if refused else (GO, "")))
 
     def nowhere(self):
-        """没有可捡的，为什么：资料没有、和游戏对不上；蛋在别的图上；还没看到过。"""
+        """没有可捡的，为什么：没有资料；蛋在别的图上；还没看到过。"""
         data = data_pack.state()
-        if data.kind != "fits":
+        if data.kind == "none":
             return data.words
         here = self.layer.canvas.region
         there = [f"{name}有 {count} 处" for region, name in MAPS.items() if region != here and (count := len(egg_sightings.todo(region)))]

@@ -249,7 +249,7 @@ def plan_for(task, order, nav, state):
     source, book, rates = getattr(nav, "exact_source", None), hunt_plan.load(region), hunt_plan.load_rates()
     ground = source(region) if source else None         # 没开贴地飞行的时候连问法都没有
     if ground is None:
-        raise ValueError(f"没有和游戏同一版的{REGIONS[region]}地形数据，或者没打开贴地飞行，不敢落到它们旁边。")
+        raise ValueError(f"没有{REGIONS[region]}的地形资料，或者没打开贴地飞行，不敢落到它们旁边。")
     if book is None:
         raise ValueError(f"本机没有{REGIONS[region]}的奇波资料，不知道去哪打。")
     if rates is None:

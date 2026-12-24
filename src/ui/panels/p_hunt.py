@@ -112,20 +112,15 @@ def stamp() -> tuple:
 
 
 def grounds() -> dict:
-    """哪几张图的地形用不了：图 → none 没有、old 是游戏上一版的。流程照地形挑落点，没有、对不上都不敢去。只看文件名，不打开。"""
-    from src.kibo import game_version
-    bad, seen = {}, game_version.last_seen() or 0
-    for region in FULL_ORDER:
-        have = [int(path.parent.name) for path in game_data.ROOT.glob(f"*/{region}-ground.npy") if path.parent.name.isdigit()]
-        if not have or seen > max(have):                   # 数据比上次见到的游戏新的不拦：开一次游戏，才知道游戏更新了没有
-            bad[region] = "old" if have else "none"
-    return bad
+    """哪几张图没有地形：图 → none。流程照地形挑落点，没有就不敢去。游戏更新过、资料是上一版的照样能打（主人 2026-12-24）。只看文件名，不打开。"""
+    return {region: "none" for region in FULL_ORDER
+            if not any(path.parent.name.isdigit() for path in game_data.ROOT.glob(f"*/{region}-ground.npy"))}
 
 
 def barred(region: str, facts, bad: dict) -> tuple:
     """这张图现在为什么不能打：(写什么, 要不要给「换成在后台跑」)。能打是空串。bad 是 grounds() 看来的。"""
-    if (what := bad.get(region)) is not None:
-        return what == "none" and data_pack.why() or t("hunt.no_ground" if what == "none" else "hunt.old_ground", map=MAPS[region]), False
+    if region in bad:
+        return data_pack.why() or t("hunt.no_ground", map=MAPS[region]), False
     if facts.where != "back":
         return (t("hunt.back_only" if facts.where == "desk" else "hunt.back_pick"), True) if facts.can_back else (t("hunt.no_back"), False)
     return "", False

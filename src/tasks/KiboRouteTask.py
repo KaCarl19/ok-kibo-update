@@ -5067,10 +5067,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         return ground_for(region, clearance)
 
     def _will_fly_exact(self, region):
-        """这一趟在这张图是不是真的按真实地形飞（和 _attach_exact 一样，还要和游戏是同一版）。不是的话，自动排好的路线飞不准。"""
-        from src.kibo import game_version
-        ground = KiboRouteTask._real_ground(self, region)
-        return ground is not None and game_version.outdated(ground.data.version) is None
+        """这一趟在这张图是不是真的按真实地形飞（和 _attach_exact 一样）。不是的话，自动排好的路线飞不准。"""
+        return KiboRouteTask._real_ground(self, region) is not None
 
     def _full_segments(self, region):
         """某张图的全部分段文件：这一趟真的能按真实地形飞就用自动排好的那套，不能就用录制的（route_optimizer.pick）；
@@ -5382,7 +5380,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         unavailable = vars(self).setdefault("_grid_unavailable_regions", set())
         unavailable.add(region)
         notified = vars(self).setdefault("_grid_unavailable_notified", set())
-        if region not in notified and KiboRouteTask._real_ground(self, region) is None:        # 有真实地形的，没有三维网格不影响；版本对不上的另外说过了
+        if region not in notified and KiboRouteTask._real_ground(self, region) is None:        # 有真实地形的，没有三维网格不影响
             notified.add(region)
             name = REGION_NAMES.get(region, region)
             self.log_info(
@@ -5467,17 +5465,13 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         told = []
 
         def source(region):
-            """这张图的真实地面。游戏更新过、和数据包不是同一版时不用，照原来的方式飞。"""
+            """这张图的真实地面。游戏更新过、和数据包不是同一版也照用，说一声（主人 2026-12-24：不要让游戏更新就用不了）。"""
             ground = ground_for(region, clearance)
             newer = game_version.outdated(ground.data.version) if ground is not None else None
-            if newer is None:
-                return ground
-            if not told:
+            if newer is not None and newer > int(ground.data.version) and not told:
                 told.append(newer)
-                self.log_info("游戏更新过了，这台电脑上的地形数据还是上一版的。这趟先不贴地飞，软件换上新数据以后会自动用回来。"
-                              if newer > int(ground.data.version) else
-                              "这台电脑上的地形数据比你的游戏新，这趟先不贴地飞。把游戏更新好、关掉，再重开一次软件就会用上。", notify=True)
-            return None
+                self.log_info("游戏更新过了，地形资料还是上一版的，照样贴着地飞。地图要是有改动，可能会撞上新加的东西", notify=True)
+            return ground
         if vars(self).get("_flight_rates") is None:
             self._flight_rates = FlightRates(store=FLIGHT_RATES_FILE)
         self._flight_rates.sure = False          # 每趟开头重新亲眼认一次是哪一类坐骑：用户可能换了一只
@@ -6334,7 +6328,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             self.log_info(f"{place}：还不知道哪个蛋巢有蛋。先跑一趟这张图，路过时会认出来", notify=True)
             return
         if not KiboRouteTask._exact_ready(nav, region):
-            self.log_info(f"{place}：没有和游戏同一版的地形数据，不敢降到蛋巢旁边，不捡了", notify=True)
+            self.log_info(f"{place}：没有这张图的地形资料，或者没打开贴地飞行，不敢降到蛋巢旁边，不捡了", notify=True)
             return
         table = boss_territory.load(TERRITORY_FILE)
         bosses = [(xy, boss_territory.radius(table, region, xy) / scale) for xy in self._boss_points(region)]
