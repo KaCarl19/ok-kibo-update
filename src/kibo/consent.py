@@ -23,7 +23,7 @@ KINDS = {                      # 编号 → 说明是第几版
     "act_ai": 1,               # 让 AI 操作，按用途
     "send_ai_text": 1,         # 发资料给 AI，按哪一家
     "send_ai_image": 1,        # 发截图给 AI，按哪一家
-    "upload_found": 1,         # 上传发现
+    "upload_found": 2,         # 匿名参加大家的统计。第 2 版起写着：结果放在网页上，谁都看得到
     "send_phone": 1,           # 发到手机，按哪种推送
     "first_r2": 1,             # 会打怪、拾蛋、派驻的功能，第一次用的说明
 }
@@ -74,6 +74,12 @@ def outdated(kind: str, who: str = "") -> bool:
     """同意过，可是说明后来改了。界面要说清是重新问，不是忘了。"""
     with _lock:
         return not given(kind, who) and any((item.id, item.who, item.off) == (kind, who, None) for item in _open().items)
+
+
+def ever(kind: str) -> bool:
+    """以前点过头没有，收回了的也算。主动去问他之前看这个：点过又收回的，不再去劝。"""
+    with _lock:
+        return any(item.id == kind for item in _open().items)
 
 
 def standing() -> list:

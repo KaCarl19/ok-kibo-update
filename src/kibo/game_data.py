@@ -146,13 +146,21 @@ def _load(region, folder):
                       None if limit is None else float(limit), places)
 
 
+def _try(region, folder):
+    try:
+        return _load(region, str(folder))
+    except Exception:
+        return None  # 截断、损坏的文件只当没有数据包
+
+
 def load(region, root=None):
-    """这张图的数据；没有、坏了都返回 None。"""
-    for _, folder, _ in packages(root):
-        try:
-            data = _load(region, str(folder))
-        except Exception:
-            data = None  # 截断、损坏的文件只当没有数据包
+    """这张图的数据；没有、坏了都返回 None。清单说有却读不出来，是随软件带的那份的，先让 data_pack 核一遍、重装坏了的。"""
+    for _, folder, card in packages(root):
+        data = _try(region, folder)
+        if data is None and root is None and region in card["regions"]:
+            from src.kibo import data_pack
+            if data_pack.mend(folder, region):
+                data = _try(region, folder)
         if data is not None:
             return data
     return None

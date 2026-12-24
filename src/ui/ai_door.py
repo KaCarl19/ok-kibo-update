@@ -19,11 +19,11 @@ from src.kibo.channel.orders import ACTIONS, CLOSING, KEEP, Orders, booting, err
 from src.kibo.place_text import MAPS as MAP_NAMES
 from src.kibo.records import BEIJING
 from src.tasks.AIControlTask import AUTO, RISK
-from src.ui.actions import EGGS, GOTO, HUNT
+from src.ui.actions import CHESTS, EGGS, GOTO, HUNT
 
 logger = logging.getLogger(__name__)
 WAIT_S = 8.             # 界面忙着的时候最多等这么久
-TRIPS = {EGGS: "捡蛋", HUNT: "打群落", GOTO: "去某个地方"}        # 不是照路线跑图的三种，和工具表里叫的一样
+TRIPS = {EGGS: "捡蛋", CHESTS: "捡宝箱", HUNT: "打群落", GOTO: "去某个地方"}        # 不是照路线跑图的几种，和工具表里叫的一样。捡宝箱还没有开始它的工具，只说得出在做
 GUEST_S, GUESTS = 300., 20      # 这么久没来用就不算连着了；最多记几个
 PAGE_S = 3.             # 认过一遍字的，这么久以内又来问，照上次的答
 

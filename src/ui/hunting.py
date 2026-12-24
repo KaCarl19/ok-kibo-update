@@ -17,7 +17,7 @@ passed = set()                         # 今天标出过的那几只里，他说
 class Hunting:
     names: str = ""                    # 打哪几种
     at: tuple = ()                     # (第几处, 一共几处)
-    phase: str = ""                    # HuntLoop.phase
+    phase: str = ""                    # HuntLoop.phase；看等级、调等级时其实在忙别的，写 chased（先甩开旁边的奇波）、lost（掉线重进）、down（复活）
     kills: int = 0
     minutes: int = 0
     chance: int = 0                    # 到现在出过一只的机会，百分之几
@@ -32,6 +32,7 @@ class Hunting:
     each: tuple = ()                   # 不止一种的，一种一句：打了几只、出了几只、往后多快
     region: str = ""                   # 在哪张图打
     found: int = 0                     # 流程自己数着出过几只。地图上的标记一过凌晨 4 点就清了
+    alarm: str = ""                    # 停着等他答的时候，他的角色出了什么事：倒下了、掉线了、血快没了
     lap: str = ""                      # 一圈几处、几只、忙多久、在不在十分钟以内，带不进去的是哪几处
 
 
@@ -46,7 +47,7 @@ def called(lines, most: int = 2) -> str:
     return "、".join(names) if len(names) <= most else t("hunt.and_more", name=names[0], n=len(names))
 
 
-def _asks(loop):
+def asks(loop):
     """它在等用户选。答过了、流程还没走到下一步的不算；单子上写明照样开始的那几问，流程自己会答，也不算。
     那一两秒算进去的话，人走开以后平白收到一条「停下来了，等你选一个」。"""
     from src.tasks.hunt_hands import ANYWAY
@@ -56,21 +57,31 @@ def _asks(loop):
     return question.key, question.text, tuple(question.options)
 
 
+def _phase(loop) -> str:
+    """重新进游戏要好几分钟，跑开也要一两分钟：一直写着「正在看世界等级」，他会当成卡住了。"""
+    from src.kibo.hunt_loop import STILL
+    phase, job, fixing = loop.phase, loop._doing, loop._fixing
+    if phase in STILL:
+        return phase
+    return fixing if fixing in ("lost", "down") else "chased" if phase in ("read", "lower") and job is not None and job.name == "retreat" else phase
+
+
 def read(loop) -> Hunting:
     """界面线程里叫，流程可能正走到一半：问题先取下来再看，免得看的时候它已经换了一问。"""
     from src.kibo.channel.orders import OWN_PAUSE, winding
     from src.kibo.hunt_loop import TIERS
     from src.kibo.hunt_plan import group, span
-    ask, meter, ahead, run, said, rows = _asks(loop), loop.meter, loop.forecast, loop.run, loop.message, loop.lines()
+    ask, meter, ahead, run, said, rows = asks(loop), loop.meter, loop.forecast, loop.run, loop.message, loop.lines()
     restore = loop.ledger["restore"].get(loop.plan.region)
     can = isfinite(ahead.mean_s)
-    return Hunting(called(loop.plan.lines or group(loop.plan.want.codes)), loop.at, loop.phase, meter.kills, round(meter.seconds / 60),
+    return Hunting(called(loop.plan.lines or group(loop.plan.want.codes)), loop.at, _phase(loop), meter.kills, round(meter.seconds / 60),
                    round(100 * meter.so_far), span(ahead.mean_s) if can else "", span(ahead.p90_s) if can else "",
                    ask,
                    said if loop.phase == "paused" and loop.waiting and not said.startswith(OWN_PAUSE) else "",
                    loop.phase != "done" and winding(loop), TIERS[restore["original"] - 1] if restore else "", said,
                    bool(run["special"]) and loop.phase != "done",
-                   _each(rows, loop.found, loop.strays) if len(rows) > 1 else (), loop.plan.region, loop.found, loop.lap_text())
+                   _each(rows, loop.found, loop.strays) if len(rows) > 1 else (), loop.plan.region, loop.found,
+                   loop.alarm if ask else "", loop.lap_text())
 
 
 def _each(rows, found, strays=0) -> tuple:

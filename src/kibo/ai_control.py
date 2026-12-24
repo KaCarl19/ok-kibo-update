@@ -29,6 +29,8 @@ PAID_KEYS = set(BANNED_KEYS)  # 在大世界会直接打开通行证、抽卡、
 # 抽卡在游戏里叫「观测」，通行证叫「普罗米利亚游记」，月卡叫「飞信订约」，WORDS 里都没有。这些词只在付费页面上出现，动手之前也拦。
 PAGE_WORDS = tuple(word for word in PAID if word not in WORDS)
 DRAW = re.compile(r"观测[\d一二三五十]{1,3}次")  # 抽一次、抽十次的按钮，数字写法不固定
+# 日服「游记等级提升」写成「レベルアップ」，和角色升级一个字不差，分不清是哪一页：整块字就是它的，动手之前一律拦
+JAPANESE_ALONE = ("レベルアップ",)
 
 def now():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
@@ -154,6 +156,8 @@ def paid_screen(boxes, *, near_entry=False, size=None):
     match = PRICE.search(text) or DRAW.search(text)
     if match:
         return match.group()
+    if alone := next((name for name in names if name in JAPANESE_ALONE), None):
+        return alone
     hit = None if near_entry else next((word for word in WORDS if word in text), None)
     entry = MENU_PAID if near_entry else ()
     return hit or next((name for b, name in zip(boxes, names) if name in PAID_TITLES

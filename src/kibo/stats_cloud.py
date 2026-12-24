@@ -23,11 +23,11 @@ from src.kibo import consent, snap, stats_local as stats, swept
 from src.kibo.ai_control import write_json
 from src.kibo.records import BEIJING
 
-ADDRESS = ""                     # 收的那边的网址。空着就全停，一个请求都不发
+ADDRESS = "https://stats.kacarl.com"                     # 收的那边的网址。1.1.2 起发布时也留着；清空就全停，一个请求都不发
 KIND, SCHEMA = "upload_found", 1                    # 在 consent 里的编号；包的格式是第几版
 PATH = swept.USER / "stats_queue.json"
 UNSET = "0" * 32                # 没点头以前给人看样子时，编号先写它
-POINTS, FOUND, BODY = 5000, 200, 120_000            # 一张图最多几个刷新点、几只，一包最多多少字节。和 cloud/stats/worker.js 一样，测试会对
+POINTS, FOUND, BODY = 1000, 200, 40_000             # 一张图最多几个刷新点、几只，一包最多多少字节。和 cloud/stats/worker.js 一样，测试会对
 KEEP_DAYS = 30                  # 那边只收最近这么多天的；传过的原文也留这么多份
 SETTLE_S = 2 * 3600             # 过了凌晨 4 点再等这么久才装前一天的：跨 4 点的那趟要先跑完、核对完
 FIRST_S, MOST_S = 900, 86400    # 没传上过一刻钟再试，每次翻倍，最多隔一天
@@ -38,6 +38,8 @@ TOMORROW = ("enough", "full", "closed")             # 今天收够了、停收�
 EMPTY = {"install": "", "since": "", "queue": [], "sent": [], "erase": [], "wrong": {}, "tries": 0, "next": 0., "why": ""}
 TRUST = stats.ENOUGH            # 刷新表当成先见过这么多只。和「不到 5 只不下结论」是同一个数：看到的还没这么多时，更信表
 FAR = 3.                        # 和表里差出这么多倍，先不信
+STEPS = .0025, .005, .01, .02   # 网页的颜色在哪几个机会上换一档
+LOW = STEPS[0]                  # 一只没出过的，机会最多也低到这里，才算看够了；不然说不准
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +54,11 @@ class Stopped(Exception):
 def opened() -> bool:
     """有没有「参加统计」这回事。"""
     return bool(ADDRESS)
+
+
+def chart() -> str:
+    """给所有人看的概率图，就是那个网址的首页。网址空着是空的。由用户自己的浏览器打开，这里不去要。"""
+    return f"{ADDRESS}/" if ADDRESS else ""
 
 
 # ---- 包 ----
@@ -440,6 +447,22 @@ def edge(count, z) -> float:
     return count * max(0., 1 - 1 / (9 * count) + z / (3 * math.sqrt(count))) ** 3 if count > 0 else 0.
 
 
+def odds(looks, found) -> tuple:
+    """看一次出一只的机会，多半在哪两个数之间。和网页（cloud/stats/web/map.js 的 count）是同一个算法，测试会对。"""
+    return edge(found, -1.96) / looks, min(1., edge(found + 1, 1.96) / looks)
+
+
+def wide(low, high) -> bool:
+    """出过几只了，可少的一头和多的一头在网页上差到三档：还是说不准。和 map.js 的 doubt 是同一条。"""
+    return sum(low < step <= high for step in STEPS) > 2
+
+
+def percent(value) -> str:
+    """机会写成百分之几。和网页的 percent 写法一样。"""
+    part = value * 100
+    return "不到 0.01%" if part < .01 else f"{math.floor(part + .5) if part >= 10 else float(f'{part:.2g}'):g}%"
+
+
 def weigh(found, expect) -> tuple:
     """真正出的是表里的几倍：(少的一头, 平均, 多的一头)，95% 把握。刷新表当成先见过 TRUST 只、正好出了 TRUST 只。"""
     count, usual = TRUST + found, TRUST + expect
@@ -514,7 +537,7 @@ def mine(days):
 
 
 def read_summary(text, version):
-    """那边给的汇总。一格一格核对过才用，有一格不对就整份不要，返回 None。"""
+    """那边给的汇总。一格一格核对过才用，有一格不对就整份不要，返回 None。whole 是 (一共看过几次, 出过几只)，和网页最上面写的是同一个加法。"""
     def number(*values):
         if not all(type(value) is int and value >= 0 for value in values):
             raise ValueError("该是数的不是数")
@@ -529,8 +552,10 @@ def read_summary(text, version):
         number(got["people"])
         if got["schema"] != SCHEMA or got["version"] != version or not re.fullmatch(stats.RULES["day"], got["made"]):
             return None
-        return {"version": version, "made": got["made"], "people": got["people"],
-                "maps": {region: [row(*one) for one in rows[:]] for region, rows in got["maps"].items()}}
+        maps = {region: [row(*one) for one in rows[:]] for region, rows in got["maps"].items()}
+        areas = [row(*one) for rows in got.get("areas", {}).values() for one in rows[:]]         # 一片一片的，只拿来加总数
+        whole = areas or [one for rows in maps.values() for one in rows]
+        return {"version": version, "made": got["made"], "people": got["people"], "maps": maps, "whole": tuple(sum(one[n] for one in whole) for n in (1, 2))}
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
 

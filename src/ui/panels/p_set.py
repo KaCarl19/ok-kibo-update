@@ -17,7 +17,7 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack
+from src.kibo import consent, data_pack, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
@@ -200,40 +200,41 @@ class Ask(QFrame):
         box.setContentsMargins(12, 10, 12, 12)
         box.setSpacing(look.ROW_GAP)
         self.text = Text()
-        self.no, self.yes = small("", self.drop), small("", self._agree, "primary")
-        self.then = self.otherwise = self.back = None
+        self.no, self.other, self.yes = small("", self.drop), small("", lambda: self._agree(False)), small("", self._agree, "primary")
+        self.then = self.instead = self.otherwise = self.back = None
         self.settled = actions.Settled()                       # 一句接一句问的，两个「好」在同一个地方：双击会把没看过的下一句也点过去
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(self.no)
-        row.addWidget(self.yes)
-        row.addStretch(1)
+        holder = QWidget()
+        row = FlowLayout(holder, spacing=8)                    # 小窗里三个放不下一行，换行，不切字
+        for button in (self.no, self.other, self.yes):
+            row.addWidget(button)
         box.addWidget(self.text)
-        box.addLayout(row)
+        box.addWidget(holder)
         self.hide()
 
-    def ask(self, text: str, yes: str, no: str, then, otherwise=None, back: QWidget | None = None) -> None:
-        """点了 yes 做 then，点了 no 做 otherwise。做的是问的时候定好的那件事，不在点的时候再看一遍选着什么。
+    def ask(self, text: str, yes: str, no: str, then, otherwise=None, back: QWidget | None = None, other: str = "", instead=None) -> None:
+        """点了 yes 做 then，点了 no 做 otherwise，中间还有一个 other 的做 instead。做的是问的时候定好的那件事，不在点的时候再看一遍选着什么。
         back：问完了键盘焦点回到哪。不管的话会跳到标题旁边的「拿出去」上，再按一下回车，整块就跑出去了。"""
         self.back = back
         self.text.setText(text)
         self.yes.setText(yes)
         self.no.setText(no)
-        self.then, self.otherwise = then, otherwise
+        self.other.setText(other)
+        self.other.setVisible(bool(other))
+        self.then, self.otherwise, self.instead = then, otherwise, instead
         self.settled.show(object())
         self.show()
         self.no.setFocus()
 
-    def _agree(self) -> None:
+    def _agree(self, all_of_it: bool = True) -> None:
         if not self.settled:
             return
-        then, self.then, self.otherwise = self.then, None, None
+        then, self.then, self.instead, self.otherwise = self.then if all_of_it else self.instead, None, None, None
         self._shut()
         if then is not None:
             then()
 
     def drop(self) -> None:
-        otherwise, self.then, self.otherwise = self.otherwise, None, None
+        otherwise, self.then, self.instead, self.otherwise = self.otherwise, None, None, None
         self._shut()
         if otherwise is not None:
             otherwise()
@@ -482,11 +483,12 @@ NAMES = {"act_ai": "set.consent_ai_for", "send_ai_text": "set.consent_text", "se
 
 
 class Row(QWidget):
-    """同意过的一件事，和「收回」。"""
+    """同意过的一件事，和「收回」。other 是「收回」前面多出来的一个：(写什么, 点了做什么)。"""
 
-    def __init__(self, title: str, note: str, button: str, act):
+    def __init__(self, title: str, note: str, button: str, act, other: tuple = ()):
         super().__init__()
         self.title, self.note, self.button = Text(title), Text(note, "note", "text3"), small(button, act, name=f"{button}：{title}")
+        self.other = small(*other) if other else None
         column = QVBoxLayout()
         column.setSpacing(1)
         column.addWidget(self.title)
@@ -495,6 +497,8 @@ class Row(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
         row.addLayout(column, 1)
+        if self.other is not None:
+            row.addWidget(self.other)
         row.addWidget(self.button)
 
 
@@ -513,7 +517,7 @@ class ConsentPanel(Setting):
         self.paint_style()
 
     def _agreed(self) -> list:
-        """(叫什么, 小字, 按钮上的字, 点了做什么)。最要紧的排最前面。"""
+        """(叫什么, 小字, 按钮上的字, 点了做什么, 多一个按钮)。最要紧的排最前面，最后一样多半没有。"""
         route, ai, back = find(), find("AIControlTask"), t("set.consent_off")
         got = []
         if ai is not None and (ai.config.get(actions.PAID) is True or ai.enabled and getattr(ai, "allow_paid", False) is True):
@@ -532,20 +536,36 @@ class ConsentPanel(Setting):
         for item in items:
             if item.id != "send_phone":
                 title = t("set.consent_hunt") if (item.id, item.who) == actions.HUNTING else t(NAMES[item.id], who=item.who)
-                got.append((title, agreed_on(item.at), back,
-                            lambda item=item, title=title: self._end(item, title)))
+                got.append((title, agreed_on(item.at), back, lambda item=item, title=title: self._end(item, title),
+                            *([(t("stats.sent"), self._see_share)] if item.id == stats_cloud.KIND and stats_cloud.opened() else [])))
+        if days := self._left_there():
+            got.append((t("set.consent_left"), t("set.consent_left_note", n=days), t("set.consent_left_go"), self._see_share))
         return got
+
+    # 「统计」那一页简易里没有，停和删都得在这里找得到
+    def _left_there(self) -> int:
+        """不参加大家的统计了，以前传过的还有几天在那边。正请那边删着的不算。"""
+        from src.ui.panels import p_stats              # 它要用这里的小件，写在最上面会绕圈
+        if not stats_cloud.opened() or consent.given(stats_cloud.KIND) or not consent.ever(stats_cloud.KIND):
+            return 0
+        state = p_stats.desk().share.state()
+        return 0 if state.erasing else state.sent
+
+    def _see_share(self) -> None:
+        self.ask(Press("", "see_share"))
 
     def _end(self, item, title: str) -> None:
         """正在做的就是这件事，马上停，不等它把眼前这一个也做完。反复打奇波的，停下以前还要把世界等级调回去。"""
         facts, one, errand = self.fed.facts, (item.id, item.who), getattr(find("AIControlTask"), "errand", None)
-        doing = facts is not None and facts.phase != "idle" and (one == actions.PICKING and (facts.picking or facts.egg) or one == actions.HUNTING and facts.flown == "hunt")
+        doing = facts is not None and facts.phase != "idle" and (one == actions.PICKING and (facts.picking or facts.egg) or one == actions.HUNTING and facts.flown == "hunt"
+                                                                     or one == actions.CHESTING and (facts.flown == "chest" or facts.chest))
         if doing:
             actions.press_stop()                            # 先叫停再收回。反过来，流程自己查到没同意也会叫一次停，两次叠起来就成了「马上放手」
         elif one == actions.SENDING and errand is not None and errand.name == "home_dispatch" and errand.report is None:
             doing = errand.halt = True                      # 只叫停这一件。照上面那样停，会把给别的 AI 用的接口一起关掉，还不让它自己再开
         consent.withdraw(item.id, item.who)
-        tell(self, t("toast.risk_off") if doing else t("toast.taken_back", name=title))
+        left = item.id == stats_cloud.KIND and self._left_there()
+        tell(self, t("toast.share_left") if left else t("toast.risk_off") if doing else t("toast.taken_back", name=title))
         self.sync()
 
     def _done(self, act, title: str) -> None:
@@ -719,7 +739,8 @@ class AboutPanel(Setting):
         self.later_title, self.later = Text(t("set.later"), "panel"), Text(face="small", ink="text2")
         self.box.addWidget(self.later_title)
         self.box.addWidget(self.later)
-        self.box.addWidget(Text(t("map.credit"), "note", "text3"))
+        for key in ("map.credit", "map.thanks"):
+            self.box.addWidget(Text(t(key), "note", "text3"))
         self.box.addStretch(1)
         self.paint_style()
         self.new, self.said, self._card, self._taps, self._tapped = "", ("", "text2"), None, 0, 0.       # said：最近一次的结果，和颜色
@@ -752,9 +773,11 @@ class AboutPanel(Setting):
     def _show_data(self, shell) -> None:
         """外壳在后台看，还没看好的先不写。没有数据的、没装上的才给「再找一次」：腾出地方、别的程序放开文件以后，不用重开软件。"""
         data, finding = getattr(shell, "game_data", None), getattr(shell, "finding_data", False) is True
-        stuck = data is not None and data.kind == "old" and bool(data_pack.why())          # 新的那份带来了，没装上，缘故写在那句话里
-        self.data.say(t("set.data_hunting") if finding else "" if data is None else data.words or t("set.data_some" if data.game is None else "set.data_fits"))
-        self.data.dress(ink="warn" if data is not None and data.words and not finding else "text2")
+        torn = data_pack.torn()                                                            # 有一张图坏了：正在重装，或者没重装好
+        stuck = data is not None and data.kind == "old" and bool(data_pack.why()) or bool(torn) and not data_pack.busy()       # 新的那份带来了，没装上，缘故写在那句话里
+        words = "" if data is None else data.words + torn
+        self.data.say(t("set.data_hunting") if finding else "" if data is None else words or t("set.data_some" if data.game is None else "set.data_fits"))
+        self.data.dress(ink="warn" if words and not finding else "text2")
         self.data_again.setVisible(finding or stuck or data is not None and data.kind == "none")
         self.data_again.setEnabled(not finding)
 

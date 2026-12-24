@@ -6,11 +6,11 @@ from threading import Lock
 import time
 
 from src.kibo import kicked
-from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, canonical, detect, game_exe
+from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, SERVERS, canonical, detect, game_exe
 
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
-MONTHLY = "自动关闭每日月卡画面"
+MONTHLY = "自动关掉每日月卡和奖励画面"
 ENTER = "自动启动并进入大世界"             # 跑图设置里的开关，默认开：能不能替用户点「启动游戏」和「开始旅程」
 # 已购月卡与获得物品可能分两层显示，分别识别后关闭。出现这些词说明是购买/续费界面，一律不点。
 _PAYMENT_WORDS = (*PAID_WORDS, "付费", "付款", "扣款", "金额", "订阅")
@@ -85,7 +85,9 @@ WAITS = {
 }
 SIGN_IN = "游戏要登录。请到「后台桌面」里登录，登好以后会自己接着进大世界，最多等 10 分钟"
 DESK_SIGN_IN = "后台桌面还没登录进去。请到「后台桌面」页看看，是不是停在输密码那一步（填 Windows 的登录密码，不是 PIN）。进到桌面以后会自己接着走"
-ASKS = {SIGN_IN, DESK_SIGN_IN, *(note for note, _ in WAITS.values())}        # 要用户动手的几句。光写进日志他看不到
+DESK_LATE = "后台桌面登录好了，正在等软件的助手起来，和密码没关系。Windows 问要不要允许的，点「是」。起来以后会自己接着走"
+DESK_UNSURE = "后台桌面连上了，说不准停在哪一步。请到「后台桌面」页看一眼：停在输密码的，填 Windows 的登录密码（不是 PIN）；已经看到桌面的，点「再试一次」。弄好以后会自己接着走"
+ASKS = {SIGN_IN, DESK_SIGN_IN, DESK_LATE, DESK_UNSURE, *(note for note, _ in WAITS.values())}        # 要用户动手的几句。光写进日志他看不到
 LOOKED = (INSIDE, STRANGE, LOADING, *WAITS)      # 照场景表再认一遍才有的几种（channel/lost.py）。只看不动的地方都当「未知」
 RESOURCE_PROMPTS = ("需要更新", "需更新", "本地资源需要", "本地資源需要",
                     "发现新版本", "发现更新", "立即更新", "更新资源", "资源更新", "资源需下载",
@@ -195,6 +197,15 @@ def _paid(names: list[str], *, exempt: str = "") -> bool:
     text = "".join(names)
     return bool(PRICE.search("\n".join(names)) or PRICE.search(text)
                 or any(word != exempt and word in text for word in _PAYMENT_WORDS))
+
+
+def daily_claim(boxes) -> bool:
+    """每天头一次进游戏时领月卡的那一屏，自己会倒数过去。同一屏上还有别的付费字样、价格、「前往」的，不算。"""
+    names = _normalised_names([canonical(box.name) for box in boxes])
+    text = "".join(names)
+    return (("任意处领取今日订阅" in text or "累计订阅剩余" in text) and "前往" not in text
+            and not (PRICE.search("\n".join(names)) or PRICE.search(text))
+            and not any(word in text for word in _PAYMENT_WORDS if word not in ("订阅", "月卡")))
 
 
 def _modal(text: str) -> bool:
@@ -335,6 +346,8 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None):
     # 奖励遮罩后可能还能看到小地图，不能据此判定已回到大世界。
     reward = "获得" in text and "空白处关闭" in text
     card = "月卡" in text and any(word in text for word in ("今日奖励", "每日奖励", "空白处关闭"))
+    if daily_claim(boxes):
+        return "等待", None
     menu_count = sum(word in names for word in MENU_WORDS)
     if home_text(names) and menu_count < 4 and not any(name in entry + close for name in names):
         return "家园", None
@@ -439,12 +452,12 @@ def installed_games(read_uninstall=None):
         if icon and Path(icon.split(",")[0].strip('"')).name.lower() == LAUNCHER_NAME:
             root = Path(location) if location else Path(icon.strip('"')).parent.parent
             game = _game_in(root)
-            if game is not None:
+            if game is not None and not server_of(game):
                 official.append((game, True))
         elif uninstall:
             folder = Path(uninstall.strip('"').split('" ')[0]).parent
             game = _game_in(folder, 0)
-            if game is not None:
+            if game is not None and not server_of(game):
                 other.append((game, False))
     seen, result = set(), []
     for game, is_official in official + other:
@@ -452,6 +465,44 @@ def installed_games(read_uninstall=None):
             seen.add(str(game).lower())
             result.append((game, is_official))
     return result
+
+
+def server_of(game):
+    """看程序名是哪个外服的：ja、zh-TW，别的是空的。国服和说不准的都是空的，台服的程序名没有确证。"""
+    name = Path(game).stem.lower()
+    return next((lang for word, lang in (("jp", "ja"), ("tw", "zh-TW"), ("tc", "zh-TW"), ("hk", "zh-TW"))
+                 if re.fullmatch(rf"azurpromilia[ _-]?{word}\d*", name)), "")
+
+
+# 日服卸载信息里的名字。来自第三方资料（azur-promilia-optimizer，作者说在日服上试过），我们没有亲眼看过
+FOREIGN_NAMES = ("アズールプロミリア", "azupro", "azurpromilia", "藍色星原", "蓝色星原")
+FOREIGN_LAUNCHERS = {"ja": "Yostar公式ランチャー"}
+
+
+def foreign_games(read_uninstall=None):
+    """找日服、繁中服装在哪（只读注册表和文件名）：[(游戏 exe, 哪个服)]。只用来认服和说话，不替人开。"""
+    result = {}
+    for name, location, icon, uninstall in (read_uninstall or _read_uninstall)():
+        if not any(word in f"{name}{location}{icon}{uninstall}".lower() for word in FOREIGN_NAMES):
+            continue
+        spots = [Path(location.strip('"'))] if location else []
+        for file in (icon.split(",")[0].strip('"'), uninstall.strip('"').split('" ')[0].split(' /')[0]):
+            if file:
+                spots += [Path(file).parent, Path(file).parent.parent]
+        for folder in spots:
+            if len(folder.parts) < 2:                   # 盘符底下不整个翻
+                continue
+            game = _game_in(folder)
+            if game is not None and server_of(game):
+                result.setdefault(str(game).lower(), (game, server_of(game)))
+                break
+    return list(result.values())
+
+
+def only_abroad(game, lang):
+    launcher = FOREIGN_LAUNCHERS.get(lang)
+    return (f"这台电脑上只找到{SERVERS[lang]}的游戏（{Path(game).name}），软件不会替你开它。"
+            f"请自己用它的启动器{f'（{launcher}）' if launcher else ''}打开游戏、登录、进到大世界，再点开始。")
 
 
 def _read_uninstall():
@@ -481,7 +532,7 @@ def _read_uninstall():
     return rows
 
 
-def game_path(manager, find_installed=installed_games):
+def game_path(manager, find_installed=installed_games, find_foreign=foreign_games):
     devices = list(manager.device_dict.values())
     paths = [manager.config.get("pc_full_path"), *(d.get("full_path") for d in devices)]
     for value in paths:
@@ -498,6 +549,12 @@ def game_path(manager, find_installed=installed_games):
             return game
     if found:
         raise LaunchPaused("只找到 WeGame 版游戏：请先在 WeGame 里启动游戏并进入大世界，再开跑")
+    try:
+        abroad = find_foreign()
+    except Exception:
+        abroad = []
+    if abroad:
+        raise LaunchPaused(only_abroad(*abroad[0]))
     raise LaunchPaused("没找到游戏：请先用官方启动器打开一次游戏并进入大世界，再开跑")
 
 
@@ -511,9 +568,11 @@ def game_open():
 
 
 def note_version(game):
-    """记下游戏是哪一版，好和本机的地形数据核对。只认国服：日服、繁中服的版本号是不是同一套还没见过，记错了会一直当成对不上，贴地就再也用不了。"""
+    """记下游戏是哪一版，好和本机的地形数据核对。只认国服：日服、繁中服的版本号是不是同一套还没见过，记错了会一直当成对不上，贴地就再也用不了。
+    台服的程序名可能和国服一样，所以在画面上认出过是外服的那个程序也不记。"""
     from src.kibo import game_version
-    return game_version.note(game) if Path(game).name.lower() == GAME_EXES[0].lower() else None
+    home = Path(game).name.lower() == GAME_EXES[0].lower() and not game_version.foreign(game)
+    return game_version.note(game) if home else None
 
 
 def look_once(manager):
@@ -605,6 +664,17 @@ def on_own_desktop(game=None):
     except Exception:
         logger.warning("没看成自己的桌面上开没开着游戏", exc_info=True)
         return ""
+
+
+def only_on_own_desktop():
+    """游戏只开在用户自己的桌面上，后台桌面里没有。只看名字和会话号，不管是哪个服、装在哪。看不了的当没有。"""
+    from ok.child_session import win_api
+    try:
+        where = {session for session, _pid, name in _processes() if game_exe(name)}
+        return win_api.current_session_id() in where and win_api.child_session_id() not in where
+    except Exception:
+        logger.warning("没看成游戏开在哪边", exc_info=True)
+        return False
 
 
 def here_first(manager):

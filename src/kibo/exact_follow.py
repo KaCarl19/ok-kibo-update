@@ -15,9 +15,11 @@ from dataclasses import replace
 import numpy as np
 
 from src.kibo.altitude_ledger import ANCHOR_SIGMA_M, GAME_STEP_S, LID_SLACK_M, AltitudeLedger
+from src.kibo.climb_budget import LEAST_M, ClimbBudget
 from src.kibo.exact_ground import LOW_M, TALL_BODY_M, UNDER_M
 from src.kibo.flight_motion import ACCEL, BRAKE, REST_GAP_S, summon_rise
 from src.kibo.flight_rates import IDLE_CM
+from src.kibo.ground_doubt import GroundDoubt
 from src.kibo.still_watch import SETTLE_S
 from src.kibo.terrain_follow import UP_MARGIN, can_touch, cautious, keep_going, plan
 from src.kibo.weave import weave
@@ -63,10 +65,14 @@ LIFT_MIN_S, LIFT_MAX_S = .8, 4.
 LIFT_AGAIN_M = 30.       # 离上次抬升这么远，算换了一处，重新数次数
 LIFTS_MAX = 8            # 一个航点总共抬升这么多次还过不去，就换地方
 WALL_OVER_M = 5.         # 抬升几次后已经比身边什么都高出这么多，还是过不去：看不见的墙
+NEED_AHEAD_M = 60.       # 顶住时看前面这么远里最高的，算真要升多少
 CEILING_NEAR_M = 20.     # 升不动又离限高面这么近：到顶了
 AHEAD_CONTACT_M = 8.     # 顶住时，身前这么远之内的最高处就是撞上的东西
 AROUND_CONTACT_M = 14.   # 定位慢半拍、人又在转弯：撞上的东西在这么大一圈里
 CONTACT_SIGMAS = 3.      # 推算比圈里最高的东西还高出这么多倍误差：撞上的多半不是数据里的东西，不改高度
+LOOK_S = .9              # 原地按这么久，看镜头是不是朝着天
+RELEVEL_TRIES = 3        # 朝着天的，最多放平这么多次
+FLAT_FOR_S = 12.         # 刚看准放平、刚看见画面在动，这么久以内画面不动不算朝天：多半是站在地上、顶着头
 TRACK_DEAD_DEG = 4.      # 直飞时航迹量得很准，偏这么多就修；只有箭头可看时仍用 cruise_turn 的 14 度死区
 AIM_M = 14.              # 照挑好的走法飞时，朝着这么远处的那一点转
 SIDE_NEAR_M = 12.        # 离航点这么近就先过点，不再绕
@@ -231,13 +237,64 @@ class ExactFollow:
     exact_stood = None       # 刚才站在哪 (x, y, 高度)：捡蛋时站在蛋巢旁边，蛋巢多高是准的
     summoned = None          # 取走「刚才长按空格多少秒召唤的坐骑」，没有召唤过返回 None
     exact_leave_ground = None   # 点完地问一声：能跑能飞的坐骑已经自己落下来在地上跑了，就双击起飞，返回真；还在空中返回假
+    exact_rough = None       # 图名 → 手上的地形和游戏不是同一版（old、abroad），是同一版、没有是空的
+    exact_raise = None       # 地形真的对不上：叫一声，这一趟再飞高一点。一趟只叫一次
     exact_holds = False      # 任务会在按着升降键时每一拍调 exact_during
     _exact_drop = None       # 高度不知道、正停着往下降时：松开前进以后在哪几个地方。别的时候是 None
     _exact_slid = False      # 上一次这样降的时候，认出来在坡上滑了
     _exact_quit = False      # 这一段飞不下去了（看不见的墙、卡住按键没反应）：主循环看到就按被困处理
     exact_level_sure = None  # 镜头是不是真的放平了：没看准过返回假
+    exact_leveled = None     # 最近一次放平：(哪一次, 多少秒以前)，没放过返回 None
+    exact_rates_new = None   # 这个号还没量过镜头转得多快：推几像素转几度是照设置猜的
+    exact_sky_stop = None    # 镜头怎么也放不平：说清楚，停下这一趟（抛出去，不返回）
+    exact_parking = False    # 任务正在落点上空一点点挪（捡蛋、打群落）：镜头可能是特意压下去的，画面动不动、碰没碰到，照落地那边的规矩认
+    _exact_skyward = False   # 刚才停着升降的时候看出镜头朝着天，还没放平
+    _exact_seen = None       # 看得见画面在动的是哪一次放平、什么时候看见的
+    _exact_sky_ports = 0     # 镜头放不平，已经传送过几次
+    _exact_sky_out = False   # 这一次按被困处理，是因为镜头放不平，不是那里过不去
     _exact_dead = None       # DeadTrack：丢了定位，从最后一次认准的位置往前推
     _exact_cruise = None     # 丢了定位、照推算的位置飞：什么时候丢的、还在不在飞、照着飞过一拍没有、一共升了多少。认出位置以后是 None
+
+    @property
+    def climb_budget(self):
+        """同一处一共还能升多少（climb_budget），贴不贴着真实地形飞都用它。"""
+        return self.__dict__.setdefault("_climb_budget", ClimbBudget())
+
+    def _exact_short(self, ground, x, y):
+        """前面 60 米里最高的要求，比推算的高出多少米。要在账本被改低以前问。"""
+        z = self._exact_book().settled()
+        if z is None:
+            return 0.
+        view = self._exact_view(ground, x, y, z)
+        need = view.need[(view.s <= NEED_AHEAD_M) & np.isfinite(view.need)]
+        return max(0., float(need.max(initial=z)) - z)
+
+    def _exact_measured(self, x, y):
+        """真量出了高度：这一处还要升多少，照它重算。撞上东西推出来的不算，那只会一回回改低。"""
+        if self.climb_budget.left((x, y)) < math.inf:
+            self.climb_budget.measured((x, y), self._exact_short(self._exact(), x, y))
+
+    def _exact_ration(self, seconds, xy):
+        """停下来升以前问：同一处还能升这么久吗。返回能按几秒，这一处升够了是 0。"""
+        left = self.climb_budget.left(xy)
+        if left == math.inf:
+            return seconds
+        return 0. if left < LEAST_M else min(seconds, self.flight_rates.seconds(1, left, False, rest=self._exact_slow()))
+
+    def _exact_spent(self, x, y):
+        """这一处升够了还过不去：先退开从旁边绕一次，再来就放弃这一段，传送走。"""
+        budget = self.climb_budget
+        self._exact_note(exact_spent=[x, y])
+        if budget.rounded or not self.reverse:
+            self.log(f"真实地形：在这里升了又升还是过不去（{x:.0f}, {y:.0f}），不再升，换地方")
+            self._exact_quit = True
+            return True
+        budget.rounded = True
+        self.log(f"真实地形：在这里已经升得够多了（{x:.0f}, {y:.0f}），不再升，退开从旁边绕")
+        self.forward(False)
+        self.reverse(BACK_S)
+        self.forward(True)
+        return True
 
     def _exact(self):
         """本段的真实地面；这一段不能按真实地形飞时返回 None。"""
@@ -255,6 +312,31 @@ class ExactFollow:
             self.log("真实地形：按游戏地形和碰撞体贴地飞，升降按游戏的飞行算法推算" if ground is not None
                      else "真实地形：本机没有这张图的数据包，按原来的方式飞")
         return cached[1]
+
+    def _exact_weigh(self, gap, error, x, y):
+        """手上的地形是上一版的时候，量到的高度和推算差多少记一笔。"""
+        region = self.owner_route.region
+        if self.exact_raise is None or not (self.exact_rough and self.exact_rough(region)):
+            return
+        scale = self._exact().scale
+        level = self.exact_level_sure is None or self.exact_level_sure()
+        self.__dict__.setdefault("_ground_doubt", GroundDoubt()).feed(self.flight_keys.clock(), region, gap, error, (x * scale, y * scale), level)
+
+    def _exact_distrust(self, ground):
+        """地形真的对不上了就再飞高一点，接着贴着飞。绝不半路换回老飞法：手上是自动排好的路线，不看地形飞它正好一路顶山。"""
+        doubt = self.__dict__.get("_ground_doubt")
+        if doubt is None or self.exact_raise is None or not doubt.wrong(self.flight_keys.clock()):
+            return ground
+        higher, self.exact_raise = self.exact_raise, None
+        higher()
+        try:
+            again = self.exact_source(self.owner_route.region)
+        except Exception as error:               # 内存不够、文件正在重装：照手上这份接着飞，不能断掉这一趟
+            self.log(f"真实地形：高一点的那份没读出来，照原来的高度飞：{error}")
+            again = None
+        ground = ground if again is None else again
+        self._exact_cache = self.owner_route.region, ground
+        return ground
 
     def _exact_take_hold(self):
         hold = self.take_hold() if self.take_hold and self._exact() is not None else None
@@ -274,6 +356,7 @@ class ExactFollow:
         self._exact_dead = self._exact_cruise = None
         self._exact_roof_t = -math.inf
         self._exact_quit, self._exact_idle, self._exact_lift_at = False, 0, None
+        self._exact_sky_out = False
 
     def _exact_book(self):
         if not isinstance(getattr(self, "owner_alt", None), AltitudeLedger):
@@ -311,6 +394,7 @@ class ExactFollow:
         lifted = (lambda: summon_rise(self.flight_rates.model, held)) if held else None
         rise = lifted() if lifted else 0.
         book.anchor(height, sigma=max(ANCHOR_SIGMA_M, min(spread, 6.), SUMMON_ERROR * min(rise, SUMMON_SURE_M) + HOLD_ERROR * max(0., rise - SUMMON_SURE_M)), rest=True, lifted=lifted)
+        self._exact_measured(x, y)               # 被甩下来掉回崖脚的，还要升的又多了
         self.log(f"真实地形：从{'脚下地面' if place is None or stood is not None and place == stood[2] else '传送点'} {height:.0f} 米开始"
                  + (f"，召唤坐骑带上去 {rise:.0f} 米" if rise else ""))
 
@@ -340,6 +424,11 @@ class ExactFollow:
         if getattr(self, "owner_deferred_down", None):
             self.owner_deferred_down.clear()
         now, rates, book = self.clock(), self.flight_rates, self._exact_book()
+        if (flat := self._exact_clear_sky()) is not None:
+            if flat:
+                self.forward(True)
+                self._exact_flew_t = self.clock()
+            return True
         seen, (x, y) = (x, y), self._exact_now(x, y, scale)
         pitch = self.pitch_now() if self.pitch_now else None
         if type(pitch) in (int, float) and math.isfinite(pitch):
@@ -350,6 +439,7 @@ class ExactFollow:
         if book.value is None and not self._exact_visual(ground, x, y):
             return self._exact_touch(ground, x, y, scale, unknown=True)
         self._exact_nest(*seen, scale)
+        ground = self._exact_distrust(ground)
         low = self._exact_floor(ground, x, y)
         if low is not None:
             book.at_least(low)
@@ -361,9 +451,15 @@ class ExactFollow:
         if can_touch(ground, *self._exact_glide(x, y, scale), book.value, book.sigma) and self._exact_touch(ground, x, y, scale):
             return True
         end = book.settled()                     # 刚松过升降键的话，人还会接着升降一段
-        move = plan(self._exact_view(ground, x, y, end), cautious(end, book.sigma), rates, limit_y=ground.data.limit_y)
+        move = plan(self._exact_view(ground, x, y, end), cautious(end, book.sigma), rates, limit_y=ground.data.limit_y,
+                    still=self._exact_unsure())
         if move is None or move.hover and now - getattr(self, "_exact_roof_t", -math.inf) < ROOF_S:
             return False
+        if move.hover and move.direction > 0:
+            seconds = self._exact_ration(move.seconds, seen)
+            if not seconds:
+                return self._exact_spent(*seen)
+            move = replace(move, seconds=seconds)
         self.log(f"真实地形：{move.why}" + (f" {move.seconds:.1f} 秒" if move.hover else ""))
         self._exact_press(move.direction, move.seconds, move.hover, watch=ground)
         hold = getattr(self, "_exact_hold", None)
@@ -385,8 +481,10 @@ class ExactFollow:
         share = sigma ** 2 / (sigma ** 2 + error ** 2)
         if share < NEST_SHARE:
             return
+        self._exact_weigh(gap, math.hypot(sigma, max(NEST_ERROR_M, got[1])), x, y)
         book.anchor(height + share * gap, sigma=max(NEST_SIGMA_M, math.sqrt(share) * error))
         self._exact_note(exact_nest=round(got[0], 1), exact_nest_error=round(got[1], 1), exact_nest_gap=round(gap, 1), exact_nest_sigma=round(sigma, 1))
+        self._exact_measured(x, y)
         if abs(gap) >= NEST_TELL_M:
             self.log(f"真实地形：旁边奇波蛋的距离量出现在高 {got[0]:.0f} 米，推算差 {gap:+.1f} 米，改了 {share * gap:+.1f} 米")
 
@@ -441,12 +539,87 @@ class ExactFollow:
         return (limit is not None and z >= limit - CEILING_NEAR_M
                 or any(lo - TALL_BODY_M >= z - max(ROOF_FIT_M, book.sigma) for lo, _ in ground.overhead(*xy)))
 
+    # ---- 镜头朝哪 ----
+
+    def _exact_unsure(self):
+        """镜头放没放平没看准，或者还没量过镜头转得多快。"""
+        return bool(self.exact_level_sure and not self.exact_level_sure() or self.exact_rates_new and self.exact_rates_new())
+
+    def _exact_level_id(self):
+        return got[0] if (got := self.exact_leveled and self.exact_leveled()) else None
+
+    def _exact_sky(self, hold, direction):
+        """这一按看出镜头朝着天。不会放平的（模拟、老接法）不看；往上升、头顶有东西的也说不准：顶着了，画面也不动。"""
+        if hold.sky is not True or not getattr(self, "relevel", None) or direction > 0 and self.exact_roof_near():
+            return False
+        if self._exact_seen and self._exact_seen[0] == self._exact_level_id() and self.flight_keys.clock() - self._exact_seen[1] < FLAT_FOR_S:
+            return False
+        flat = self.exact_leveled() if self.exact_leveled else None
+        return self._exact_unsure() or flat is None or flat[1] >= FLAT_FOR_S
+
+    def _exact_look(self):
+        """原地升或降一下（两样换着来），看镜头是不是朝着天。朝天返回真，看得见画面在动返回假，说不准返回 None。"""
+        self._exact_look_up, self._exact_hold = not getattr(self, "_exact_look_up", False), None
+        self.forward(False)
+        if self.flight_rates.pauses and not self._exact_rested():
+            self.sleep(REST_GAP_S)
+        if self._exact_look_up:
+            self._climb(LOOK_S, hover=True)
+        else:
+            self._descend(LOOK_S)
+        sky = getattr(self._exact_hold, "sky", None)
+        return self._exact_skyward or None if sky else sky
+
+    def _exact_clear_sky(self):
+        """往前飞以前叫。镜头没看准的先原地看一眼，朝着天的先放平：吊挂的坐骑仰过 30 度，按前进就照镜头方向往上升，软件却按平飞算
+        （游戏代码是这样写的，没有实机试过）。返回 None：没事；真：看过了、放平了，可以往前飞；假：放不平，不许往前飞，这一段放弃。"""
+        if self._exact_sky_out:
+            self._exact_quit = True              # 已经说好要传送走，还没走成：丢着定位的时候发现的，认回来以后也不许往前飞
+            return False
+        if not getattr(self, "relevel", None) or self._exact() is None:
+            return None
+        sky = self._exact_skyward
+        if not sky:
+            if not self._exact_unsure() or self._exact_seen and self._exact_seen[0] == self._exact_level_id():
+                return None
+            sky = self._exact_look()
+            if sky is None:
+                sky = self._exact_look()         # 没看清，反过来再按一次
+        for _ in range(RELEVEL_TRIES if sky else 0):
+            self.log("真实地形：停着升降画面一点不动，镜头朝着天，先放平再往前飞")
+            self._exact_note(exact_sky=True)
+            self.forward(False)
+            self.relevel()
+            sky = self._exact_unsure() and self._exact_look()
+            if not sky:
+                break
+        self._exact_skyward, at = False, self._exact_level_id()
+        if self._exact_seen is None or self._exact_seen[0] != at:
+            self._exact_seen = at, -math.inf
+        if not sky:
+            self._exact_sky_ports = 0
+            return True
+        self.forward(False)
+        if self._exact_sky_ports and self.exact_sky_stop:
+            self.exact_sky_stop()
+        self.log("真实地形：镜头放了几次还是朝着天，传送一次，让游戏重新摆镜头")
+        self._exact_sky_ports, self._exact_sky_out, self._exact_quit = self._exact_sky_ports + 1, True, True
+        return False
+
     def _exact_after_hold(self, hold, direction):
         """升降键刚松开：没起作用的不记账；停下来升时顶到了东西，高度按碰到那一刻算（画面停稳要大半秒，那一段不算升）。"""
         if self._exact() is None:
             return
         book, name = self._exact_book(), "up" if direction > 0 else "down"
+        if hold.sky is False:
+            self._exact_seen, self._exact_sky_ports = (self._exact_level_id(), self.flight_keys.clock()), 0
+        # 镜头没看准、朝着天的，画面不动不说明碰到了东西：不拿来定高度，账本只照真按了多久算。点地自己会一降一升再认，落地自己会看字、再按一次，不归这里管
+        if not (hold.forward or self.exact_parking or getattr(self, "_exact_touching", False)) and (self._exact_unsure() or self._exact_sky(hold, direction)):
+            self._exact_skyward, self._exact_look_up = self._exact_sky(hold, direction), direction > 0       # 要再看一眼的话，换个方向
+            self._exact_hold = hold = replace(hold, blocked=False, went=None)
         self._exact_idle = getattr(self, "_exact_idle", 0) + 1 if hold.idle else 0
+        if direction > 0 or hold.blocked or not getattr(self, "_exact_touching", False):       # 点地没看出是什么时候到的，往下那一段不算
+            self.climb_budget.add(hold)
         if hold.idle:
             since = self.flight_keys.pressed(name)
             if since is not None:
@@ -472,12 +645,15 @@ class ExactFollow:
             book.bump(height, max(ROOF_SIGMA_M, book.sigma))
         self._exact_roof_t = self.clock()
 
-    def _exact_blind(self):
-        """定位刚丢：接下来三秒多凭惯性往前滑，照现在的方向滑过去要是不够高，先停下原地升够。"""
+    def _exact_blind(self, mounted=True):
+        """定位刚丢：接下来三秒多凭惯性往前滑，照现在的方向滑过去要是不够高，先停下原地升够。
+        这一处已经升得够多了的返回假：不升，也不能往前滑。mounted：人现在骑着。"""
         ground, xy, course = self._exact(), getattr(self, "_owner_xy", None), getattr(self, "_exact_course", None)
         book = self._exact_book() if ground is not None else None
         if xy is None or course is None or book is None or book.value is None:
-            return
+            return not self._exact_sky_out       # 这一段还没认出过人在哪：不原地看镜头，升降要记在哪都说不出
+        if mounted and self.last_route_position is not None and self._exact_clear_sky() is False:      # 刚放过平、没看准，就丢了定位：先看一眼再往前滑
+            return False
         tops = [ground.straight(*xy, course + side, BLIND_M).highest() for side in (-BLIND_SIDE_DEG, 0., BLIND_SIDE_DEG)]
         need = max((v for v in tops if v is not None), default=-math.inf) + BLIND_OVER_M
         if ground.data.limit_y is not None:
@@ -485,9 +661,14 @@ class ExactFollow:
         short = need - cautious(book.settled(), book.sigma)
         if short > 0:
             held = self.flight_rates.seconds(1, short, False, rest=self._exact_slow())
-            seconds = min(LIFT_MAX_S, max(LIFT_MIN_S, held))
+            self.climb_budget.begin(xy, ground.scale, short)
+            seconds = self._exact_ration(min(LIFT_MAX_S, max(LIFT_MIN_S, held)), xy)
+            if not seconds:
+                self.log("真实地形：定位丢了，前面的地不够高，可在这里已经升得够多了，停下等")
+                return False
             self.log(f"真实地形：定位丢了，前面的地还差 {short:.0f} 米才够高，先原地升 {seconds:.1f} 秒")
             self._exact_press(1, seconds, True)
+        return not self._exact_sky_out
 
     # ---- 定位丢了，照推算的位置接着沿线飞 ----
 
@@ -559,7 +740,7 @@ class ExactFollow:
             return DEAD_HELD[0]
         if state.mounted is not True:
             return "不在坐骑上"
-        if self.exact_level_sure and not self.exact_level_sure():
+        if self._exact_unsure():
             return "镜头没放平"
         if book.value is None or book.sigma > DEAD_SIGMA_M:
             return "高度没把握"
@@ -586,12 +767,20 @@ class ExactFollow:
                 why = "升不上去"
             if not short or why is not None:
                 break
-            was = book.settled()
-            self.log(f"真实地形：定位丢了，前面的地还差 {short:.0f} 米才够高，先原地升")
-            self._owner_xy, self._exact_course = (dead.x, dead.y), dead.course     # 头顶有没有东西照推算到的地方看，不是照丢的那一点
-            self._exact_lid(ground, dead.x, dead.y)
+            was, here = book.settled(), (dead.x, dead.y)
+            self.climb_budget.begin(here, dead.scale, short)
             seconds = self.flight_rates.seconds(1, short + DEAD_MORE_M, False, rest=self._exact_slow())
-            self._exact_press(1, min(LIFT_MAX_S, max(LIFT_MIN_S, seconds)), True, resume=False)
+            seconds = self._exact_ration(min(LIFT_MAX_S, max(LIFT_MIN_S, seconds)), here)
+            if not seconds:
+                why = "升不上去"
+                break
+            self.log(f"真实地形：定位丢了，前面的地还差 {short:.0f} 米才够高，先原地升")
+            self._owner_xy, self._exact_course = here, dead.course     # 头顶有没有东西照推算到的地方看，不是照丢的那一点
+            self._exact_lid(ground, dead.x, dead.y)
+            self._exact_press(1, seconds, True, resume=False)
+            if self._exact_sky_out:
+                why = "镜头没放平"
+                break
             self._exact_ahead()
             why = "高度没把握" if book.value is None else "再飞就说不准在哪了" if self.clock() - cruise["since"] > DEAD_MAX_S else None
             if why is not None:
@@ -791,6 +980,8 @@ class ExactFollow:
                 self._descend(seconds, cruise=not hover)
         finally:
             self._exact_watch = None
+        if hover and self._exact_skyward and not self.exact_parking and self._exact_clear_sky() is False:
+            return                               # 不带着仰着的镜头往前飞
         if resume:
             self.forward(True)
             self._exact_flew_t = self.clock()
@@ -885,6 +1076,8 @@ class ExactFollow:
         if self._exact() is None or not lost > 0:
             return 0.
         self._exact_book().froze(start, stop)
+        if (doubt := self.__dict__.get("_ground_doubt")) is not None:
+            doubt.froze(stop)
         self._exact_note(exact_froze=round(stop - start, 2))
         self.log(f"真实地形：游戏卡住了 {stop - start:.1f} 秒，这段时间不算升降")
         return lost if any(self.flight_keys.since(name) is not None for name in ("up", "down")) else None
@@ -943,9 +1136,12 @@ class ExactFollow:
         height, spread = found
         # 没看出是什么时候碰到的，推算早就降过头了，和地面一比没有意义
         gap = height - guess if known and (hold is None or hold.blocked) else None
+        if gap is not None:
+            self._exact_weigh(gap, sigma, x, y)
         book.land(height, sigma=max(ANCHOR_SIGMA_M, spread), stood=hold is not None and hold.last is not None and hold.last < IDLE_CM)
         self._exact_note(exact_fix=height, exact_fix_gap=gap, exact_fix_sigma=sigma if known else None, exact_fix_spread=spread,
                          exact_fix_at=[x, y])
+        self._exact_measured(x, y)
         self.log(f"真实地形：碰到地面 {height:.0f} 米" + (f"，推算差 {gap:+.1f} 米，已校准" if gap is not None else "，高度已定准")
                  + (f"（身边高低不平，误差约 {spread:.0f} 米）" if spread > 1.5 else ""))
 
@@ -962,7 +1158,7 @@ class ExactFollow:
             if not hit or hit[0][1] != 0 or ground.obstacle(x, y) is not None:
                 return False
         safe = getattr(self, "exact_touch_ok", None)
-        if safe is not None and not safe(x, y):
+        if self._exact_unsure() or safe is not None and not safe(x, y):
             self._exact_touch_s = here - TOUCH_GAP_M + TOUCH_RETRY_M
             return False
         book, rates = self._exact_book(), self.flight_rates
@@ -975,11 +1171,11 @@ class ExactFollow:
         self._exact_touch_s = here
         self.log("真实地形：高度没把握了，在平地上轻点一下校准" if height is not None
                  else "真实地形：高度未知，垂直降到地面定准")
-        self._exact_drop, self._exact_slid = [] if height is None else None, False
+        self._exact_drop, self._exact_slid, self._exact_touching = [] if height is None else None, False, True
         try:
             self._exact_press(-1, limit, True, resume=False)
         finally:
-            self._exact_drop = None
+            self._exact_drop, self._exact_touching = None, False
         hold = getattr(self, "_exact_hold", None)
         if height is None and not self._exact_slid and (hold is None or not hold.blocked):
             self._exact_touch_s = here - TOUCH_GAP_M + TOUCH_RETRY_M
@@ -997,11 +1193,11 @@ class ExactFollow:
                 self._exact_takeoffs, self.ground_seen, self.takeoff_pending = 0, self.flight.grounded, True
             return True
         landed = book.value
-        self._exact_blank_drop = blank
+        self._exact_blank_drop = self._exact_touching = blank
         try:
             self._exact_press(1, rates.seconds(1, ground.clearance, False, rest=True) + TOUCH_TURN_S, True)
         finally:
-            self._exact_blank_drop = False
+            self._exact_blank_drop = self._exact_touching = False
         if blank and (hold := self._exact_hold) is not None and hold.moved is False:
             self._exact_saw_nothing(landed, falling, sigma)
         return True
@@ -1018,7 +1214,8 @@ class ExactFollow:
         self._exact_touch_s += TOUCH_RETRY_M - TOUCH_GAP_M
         self.log("真实地形：一降一升画面都没动，镜头多半朝着天，刚才不算碰到地面，重新放平")
         if getattr(self, "relevel", None):
-            self.relevel()
+            self._exact_skyward = True
+            self._exact_clear_sky()
 
     # ---- 顶住 ----
 
@@ -1127,6 +1324,9 @@ class ExactFollow:
             self._exact_note(exact_wall=[x, y])
             self._exact_quit = True
             return True
+        self.climb_budget.begin((x, y), scale, self._exact_short(ground, x, y))
+        if not self._exact_ration(LIFT_MAX_S, (x, y)):
+            return self._exact_spent(x, y)
         self._wall_budget = (key, count + 1)
         self._exact_lift_at = (key, (x, y), lifts + 1)
         self.owner_wall_t = self.clock()
@@ -1149,7 +1349,7 @@ class ExactFollow:
             return True
         rise += 8. * count                      # 上次没翻过去：这里比数据高
         rise = max(rise, LIFT_MIN_S * self.flight_rates.cap)        # 最少升这么多米，不按秒数：骑在背上的升得慢，同样 0.8 秒只有四米
-        seconds = min(LIFT_MAX_S, rise / self.flight_rates.vertical(1, False, rest=self._exact_slow()))
+        seconds = self._exact_ration(min(LIFT_MAX_S, rise / self.flight_rates.vertical(1, False, rest=self._exact_slow())), (x, y))
         self.log(f"真实地形：顶住了，原地升 {seconds:.1f} 秒（第 {count + 1} 次）")
         self._exact_note(exact_contact=[x, y], exact_front=front, **getattr(self, "_exact_stall", {}))
         self._exact_press(1, seconds, True)

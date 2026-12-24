@@ -51,6 +51,7 @@ class Hands(Protocol):
     """任务给的眼睛和手，位置都是 0–1。每一下都可能抛 Halted。"""
     frame: object                                           # 最近看到的画面
     fresh: bool                                             # 上一次 picture() 拿到的是不是新的一张
+    monthly: bool                                           # 用户开了「自动关闭每日月卡画面」。没有这一样的当没开
 
     def look(self): ...                                     # 新的一眼，认好字（pages.Look）；画面没变、没有新截图时是 None；游戏没开时 window 是空的
     def picture(self): ...                                  # 只要画面，不认字；没有新的就还是刚才那张
@@ -112,8 +113,9 @@ def go(hands, need):
 
     tools = Tools(look=look, key=hands.key, spot=hands.spot, now=hands.now, sleep=hands.sleep, release=hands.release, job=job,
                   log=lambda row: logger.info("走路 %s", row), beijing=lambda: datetime.now(BEIJING))
-    # 没勾风险的，任务自己就不会跑到这里
-    walk = Navigator(tools, Options(consent=True, gates=frozenset(("launch",)), trust=frozenset(scenes.IN_USE)))
+    # 没勾风险的，任务自己就不会跑到这里。每天的奖励画面，他开了「自动关闭每日月卡画面」才点；说不清开没开的，当没开
+    gates = ("launch", "daily") if getattr(hands, "monthly", False) is True else ("launch",)
+    walk = Navigator(tools, Options(consent=True, gates=frozenset(gates), trust=frozenset(scenes.IN_USE)))
     result = walk.ensure(need)
     if result.scene == "unknown" and not getattr(hands, "own", False):          # 多半是刚开起来还黑着。那条路等得久，进没进大世界它也认得
         hands.open()
@@ -238,7 +240,7 @@ def settings(hands, whole=False):
     go(hands, "world")
     if changed := game_settings.changes(game_settings.load(), seen):
         logger.info("游戏设置和上次不一样：%s", "；".join(changed))
-    keep(game_settings.FILE, {"at": stamp(), "settings": seen})
+    game_settings.save(seen, account.at().tag)
     missed = game_settings.missing(seen)
     more = f"\n有 {len(missed)} 项没看清。" if missed else ""
     return Report(True, f"游戏设置看完了。{game_settings.tell(game_settings.problems(seen)) or '没有要改的。'}{more}", seen, missed)
@@ -1089,6 +1091,13 @@ def fight(hands, minutes=3):
     quick = hands.quick()                       # 没有后台桌面的输入助手就不打。先问清楚，别白白下了坐骑
     hands.say("正在看周围")
     look = hands.look()
+    for _ in range(GLANCES):                    # 还没认出是哪个服：接着看，不动手
+        if look is None or look.lang:
+            break
+        hands.sleep(STEP)
+        look = hands.look() or look
+    if look is not None and not look.lang:
+        raise Halted("还没认出游戏是不是国服，没有开打。请把游戏停在大世界，再点一次。")
     if look is not None and look.lang != "zh-CN":
         raise Halted("现在只认得准国服简体中文的画面，没有开打。")
     go(hands, (*scenes.WORLD, "battle"))        # 已经打起来了就接着打，不用先跑开再回来

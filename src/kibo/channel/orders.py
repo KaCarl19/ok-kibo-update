@@ -15,6 +15,7 @@ BOTH = "两图都跑"
 MAPS = {"新芽山谷": "新芽山谷", "弗利斯城邦": "弗利斯城邦", "新芽": "新芽山谷", "弗利斯": "弗利斯城邦", "两图都跑": BOTH, "两张图": BOTH}
 WHY = {"risk": "用户还没有勾选键鼠风险，不能开始。只能由用户自己在软件里勾。", "soon": "刚刚点过开始，等几秒再说。",
        "hotkey": "用户自己的桌面上跑图要先有能用的停止键，请用户在软件里设一个。", "owner": "别的程序正占着软件。", "none": "软件还没准备好，过几秒再试。",
+       "admin": "游戏是用管理员身份开的，软件不是，动不了它。请用户用管理员身份重开软件。",
        "update": "软件正在下载新版本，好了会自己重开。重开以后再试。",
        "first": "这件事第一次要用户自己点头：要用户先在软件里点一下同意，再用同样的参数调一次。你不能替他点。"}
 # 「去看一遍」能看的 → (作业名, 看完接着用哪个工具)
@@ -135,15 +136,18 @@ class Orders:
         return self._set_off("fetch_eggs", name) or _begun(
             f"开始捡蛋了，{'两张图' if name == BOTH else name}知道有蛋的有 {known} 处，大约 {max(1, round(known * EGG_MIN))} 分钟。{SEE}")
 
-    def hunt_species(self, name="", region="", minutes=60, **_):
+    def hunt_species(self, name="", region="", minutes=60, who=0, **_):
         if not 0 < minutes <= 24 * 60:
             return _no("最多刷多久，要在 1 分钟到 24 小时之间。", "bad_params")
+        if who not in (0, 1, 2, 3):
+            return _no("who 只能填 1、2、3，是队伍里的几号位；用户没说谁打就别填。", "bad_params")
         try:
             order = self.prey(str(name).strip(), str(region or "").strip())
         except ValueError as error:
             return _no(str(error), "not_found")
+        order |= {"who": int(who)} if who else {}
         return self._set_off("hunt", **order, hours=minutes / 60) or _begun(
-            f"开始在{order['region']}打「{name}」了，最多 {minutes:g} 分钟。{self._how_long(name)}它会先把世界等级调低，也会停下来问用户：用户再问起时，先用 get_state 看它在不在等回话。"
+            f"开始在{order['region']}打「{name}」了，{f'{who:g} 号位上场，' if who else ''}最多 {minutes:g} 分钟。{self._how_long(name)}它会先把世界等级调低，也会停下来问用户：用户再问起时，先用 get_state 看它在不在等回话。"
             "不刷了用 hunt_answer 填「收尾结束」。")
 
     def _how_long(self, name):
@@ -311,6 +315,6 @@ def trip_job(name, phase, progress="", loop=None, ended=None, asks="", boot=boot
         return Job(name, boot[0], state, more=boot[1])
     first, _, more = progress.partition("，")
     where, _, egg = first.partition(" ")
-    if name == "捡蛋" and egg:                                  # 「新芽山谷 第 3/14 个蛋」
+    if name in ("捡蛋", "捡宝箱") and egg:                                  # 「新芽山谷 第 3/14 个蛋」
         return Job(name, egg, state, more=f"在{where}")
     return Job(name, first.removeprefix("去"), state, more=more)

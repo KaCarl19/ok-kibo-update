@@ -343,7 +343,8 @@ def encode_share_code(region, strokes, **metadata):
     raise ValueError("路线太长，请用导出文件分享")
 
 
-def decode_share_code(text):
+def decode_share_route(text):
+    """分享码里完整的一份路线，名字也在。"""
     code = text.strip()
     try:
         if len(code) > SHARE_LIMIT or not code.startswith(SHARE_PREFIX):
@@ -377,10 +378,14 @@ def decode_share_code(text):
             if "id" not in stroke:
                 identity = json.dumps(stroke, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
                 stroke["id"] = uuid.uuid5(uuid.NAMESPACE_URL, SHARE_PREFIX + identity).hex
-        valid = validate_route(route)
-        return {valid["region"]: valid["strokes"]}
+        return validate_route(route)
     except (ValueError, binascii.Error, zlib.error, RecursionError) as error:
         raise ValueError("无效的路线分享码") from error
+
+
+def decode_share_code(text):
+    route = decode_share_route(text)
+    return {route["region"]: route["strokes"]}
 
 
 def merge_route_strokes(current, incoming):

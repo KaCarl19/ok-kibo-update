@@ -69,11 +69,10 @@
 pip install numpy opencv-python mss pillow
 ```
 
-源码运行需要另外准备地图素材。请到 Releases 下载 `APbetterMap-assets-*.zip`，解压到项目根目录（得到 `maps/tiles/` 和 `maps/poi/`）。**请优先使用 Releases 里的素材包**，避免给原站服务器增加负载。素材包失效时，可用应用内的「下载素材」或运行以下脚本。
+源码运行需要另外准备地图素材。请到 Releases 下载 `APbetterMap-assets-*.zip`，解压到项目根目录（得到 `maps/tiles/` 等）。**请优先使用 Releases 里的素材包**，避免给原站服务器增加负载。素材包失效时，可用应用内的「下载素材」或运行以下脚本。
 
 ```powershell
 python tools/fetch_tiles.py   # B站 Wiki 底图瓦片，约 60 MB
-python tools/fetch_poi.py     # 星原档案室 点位数据与图标，约 2 MB
 ```
 
 打开游戏，保持左上角小地图可见，然后在项目目录使用 `pythonw` 启动。
@@ -133,14 +132,15 @@ python tools/make_icon.py                      # 重新生成 assets/app.ico
 | 素材 | 来源 | 获取方式 |
 | --- | --- | --- |
 | 新芽山谷、弗利斯城邦底图瓦片 | B站 Wiki「蓝色星原：旅谣 WIKI」社区地图（wiki.biligame.com/ap；与星原档案室互动地图所用底图相同） | Releases 素材包附带；备用：`tools/fetch_tiles.py` |
-| 夏露露村底图 | 星原档案室 互动地图（promilia.wiki） | Releases 素材包附带；备用：`tools/fetch_poi.py` |
-| 互动地图点位数据、点位图标 | 星原档案室 互动地图（promilia.wiki） | Releases 素材包附带；备用：`tools/fetch_poi.py` |
-| 区域轮廓与名称 | [星原档案室区域探索数据](https://promilia.wiki/interactive-map/js/region-exploration-data.js) | Releases 素材包附带；也可在工具内下载素材 |
-| 游戏画面、地图美术、图标原画 | 《蓝色星原：旅谣》（积咪网络开发、蛮啾网络发行） | 由上述站点整理，本项目不直接提取游戏文件 |
+| 夏露露村底图 | 游戏画面，从星原档案室互动地图（promilia.wiki）下载 | 仓库里有；少了可在工具内下载素材 |
+| 区域轮廓与名称 | 游戏自己的表（ok-kibo 的 `tools/build_regions.py` 整理） | 仓库里有 |
+| 游戏画面、地图美术、图标原画 | 《蓝色星原：旅谣》（积咪网络开发、蛮啾网络发行） | 由上述站点整理；轮廓取自游戏文件 |
 
-游戏图标：素素地图 lsxy.susudesu.com（CC BY-NC 4.0；游戏图片版权归上海蛮啾）
+游戏图标：素素地图 lsxy.susudesu.com（CC BY-NC 4.0；图片转存成 PNG，画面没改；游戏图片版权归上海蛮啾）
 
-- Git 仓库不提供上述素材的数据包。README 截图和动图展示了工具内渲染的部分地图与点位。为避免每位用户都去原站重复抓取、给原站服务器带来压力，**Releases 发布包中附带了一份素材副本**，并保留来源说明（包内 `素材来源与免责声明.txt`）。本项目**未获得**上述站点或游戏官方的授权；附带素材仅供个人非商业使用，请勿二次分发或用于商业用途。
+ok-kibo 1.1.1 和更早的版本、APbetterMap 的素材包带过星原档案室／普罗米利亚星图整理的点位、分区轮廓和几个小图标。来源：<https://promilia.wiki>；许可：[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/deed.zh-hans)；数据版本：国服公测 3217420；修改说明：未修改。ok-kibo 1.1.2 起不再带，老浮动地图里只剩你自己标的点；以前自己下载过点位文件的照样读得到。
+
+- ok-kibo 的仓库和安装包里带着底图、轮廓和素素地图的图标。README 截图和动图展示了工具内渲染的部分地图与点位。为避免每位用户都去原站重复抓取、给原站服务器带来压力，**Releases 发布包中附带了一份素材副本**，并保留来源说明（包内 `素材来源与免责声明.txt`）。本项目**未获得**上述站点或游戏官方的授权；附带素材仅供个人非商业使用，请勿二次分发或用于商业用途。
 - 点位数据由社区从游戏配置中整理，**不保证准确、完整或与当前游戏版本一致**，可能包含未开放或已变更的内容。
 - 本工具仅供学习交流和个人游戏辅助，禁止用于商业用途。使用本工具产生的任何后果（包括但不限于账号风险）由使用者自行承担。本工具只读取屏幕画面，不与游戏进程交互。
 - 如果相关权利人认为本项目有不妥之处（包括发布包中附带的素材），请通过 [GitHub Issue](https://github.com/KaCarl19/APbetterMap/issues) 联系，我们会及时删除相关素材或调整获取方式。

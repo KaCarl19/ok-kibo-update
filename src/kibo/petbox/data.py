@@ -1,4 +1,4 @@
-"""奇波资料：名字、进化、推荐因子、工种评分区间、评分档。只读本机一个文件，不碰游戏，不产生键鼠输入。
+"""奇波资料：名字、进化、推荐因子、工种评分区间（世界 1 的）、评分档。只读本机一个文件，不碰游戏，不产生键鼠输入。
 
 规则和清单只认下面 Facts 这几样。以后换成 AI 通道的资料库（src/kibo/channel/knowledge.py），照着实现一份就能换。
 资料由 tools/build_petbox_data.py 从本机解包产物整理，只留本机；没有就是 NOTHING，问什么都答「不知道」，不猜。
@@ -30,7 +30,7 @@ class Species:
     element: int = 0                # 主属性
     role: int = 0                   # 战斗定位
     good: frozenset = frozenset()   # 推荐因子
-    labour: tuple = ()              # ((工种, 最低分, 最高分), …)
+    labour: tuple = ()              # ((工种, 最低分, 最高分), …)，世界 1 得到的；再高的用 work_score.span 加
 
 
 class Facts(Protocol):

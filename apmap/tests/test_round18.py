@@ -96,12 +96,12 @@ class Round18Tests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), image_bytes())
 
     def test_05_bundle_validates_each_member(self):
-        self.put("poi/icons/chest.png", b"truncated")
+        self.put("poi/icons/game/mapnode_box.png", b"truncated")
         archive = BytesIO()
         with ZipFile(archive, "w") as bundle:
-            bundle.writestr("maps/poi/icons/chest.png", image_bytes((81, 62)))
+            bundle.writestr("maps/poi/icons/game/mapnode_box.png", image_bytes((81, 62)))
             bundle.writestr("maps/tiles/xysg/0_0.png", image_bytes((32, 32)))
-            bundle.writestr("maps/poi/tc-100000.js", poi_bytes([POINT, None]))
+            bundle.writestr("maps/poi/tc-100000.js", poi_bytes([POINT]))
         content = archive.getvalue()
         release = {"assets": [{"name": "APbetterMap-assets-1.6.2.zip",
                                "url": "https://example.invalid/bundle", "size": len(content)}]}
@@ -109,7 +109,7 @@ class Round18Tests(unittest.TestCase):
                                                 opener=lambda *a, **k: BytesIO(content)), 1)
         self.assertFalse((self.root / "tiles/xysg/0_0.png").exists())
         self.assertFalse((self.root / "poi/tc-100000.js").exists())
-        self.assertEqual((self.root / "poi/icons/chest.png").read_bytes(), image_bytes((81, 62)))
+        self.assertEqual((self.root / "poi/icons/game/mapnode_box.png").read_bytes(), image_bytes((81, 62)))
 
     def test_06_malformed_pois_do_not_stop_worker(self):
         self.put("maps/poi/" + poi.FILES["xysg"], poi_bytes([POINT, None]))
@@ -125,6 +125,18 @@ class Round18Tests(unittest.TestCase):
         points = [payload for kind, payload in worker.drain() if kind == "pois"][-1]
         self.assertEqual(list(points), ["fls"])
         self.assertEqual([p.id for p in points["fls"].points], [POINT["id"]])
+        track.assert_called_once()
+
+    def test_06_no_point_files_is_normal(self):
+        """软件不再带点位文件：地图照样出来，不报错，也不提缺素材。"""
+        worker = app.LiveWorker(5, None)
+        with (patch.object(app, "ROOT", self.root), patch.object(app, "build_maps", side_effect=lambda regions: regions),
+              patch.object(app, "MapData"), patch.object(app, "Matcher"), patch.object(app, "Capture"),
+              patch.object(app, "missing_assets", return_value={"tiles": {}, "poi": {"missing": []}}),
+              patch.object(worker, "track") as track):
+            worker.run()
+        self.assertEqual({"maps", "loading"}, {kind for kind, _payload in worker.drain()})
+        self.assertIsNone(worker.map_error)
         track.assert_called_once()
 
     def test_07_route_limit_preserves_legacy_drawings(self):

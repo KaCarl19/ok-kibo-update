@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from src.kibo import helpers_alive, kicked
+from src.kibo import child_apps, helper_trail, helpers_alive, kicked
 
 bad_settings = []        # 这次打开，configs 里哪几份设置读不出来，界面上要说一声
 
@@ -217,11 +217,13 @@ def install_egg_guard(controller_type):
 
 # 连不上后台桌面时给用户看的。写法见 ui_state._spoken：怎么了。请做什么，再点开始。
 _SESSION_CHANGED = "后台桌面刚才断开又重连了，先停下。请到「后台桌面」页看一眼，看到桌面了，再点开始。"
-_SESSION_STALE = "后台桌面重新登录了，里面的助手还没起来。请到「后台桌面」页，看看是不是停在输密码那一步，看到桌面了，再点开始。"
 _SESSION_WAIT = "后台桌面还没登录进去。请到「后台桌面」页，看看是不是停在输密码那一步，填 Windows 的登录密码（不是 PIN），看到桌面了，再点开始。"
-_SESSION_MUTE = "后台桌面登录好了，里面的助手却没有回话。请到「后台桌面」页点「停止」，再点「启动」，看到桌面了，再点开始。"
+_SESSION_LATE = "后台桌面登录好了，是软件的助手没起来，和密码没关系。请到「后台桌面」页看一眼，软件会自己再起两次，还不行就点「再试一次」，等它起来了，再点开始。"
+_SESSION_MUTE = "后台桌面登录好了，软件的助手起来过，现在不回话，和密码没关系。请到「后台桌面」页看一眼，软件会自己重新接，还不行就点「再试一次」，等它接上了，再点开始。"
+_SESSION_UNSURE = "后台桌面说不准停在哪一步。请到「后台桌面」页看一眼画面，停在输密码的，填 Windows 的登录密码（不是 PIN），已经看到桌面的，点「再试一次」，再点开始。"
 _SESSION_PERMISSION = "后台桌面里面的助手，权限和你设的不一样。请到「后台桌面」页点「停止」，再点「启动」，看到桌面了，再点开始。"
 _SIGN_IN_S = 25.         # 平常十几秒就登录好。过了这么久还没有，多半停在输密码那一步，首页上说一声
+_PASSWORD_S = 120.       # 停在输密码那一步，最多替他留着这么久不起助手
 _PROBE_SLICE = 5.0
 
 
@@ -276,6 +278,7 @@ def _after_session_login(tab_type):
             tab._kibo_status_session = None
             tab._kibo_status_generation = None
             tab._kibo_agent_started = True
+            tab._kibo_launching = time.monotonic()          # 从这时起给它时间登记，没登记才由 helpers_alive 再起（_desk）
             return launch(tab)
 
     start._kibo_after_login = True
@@ -308,6 +311,10 @@ def _fallback_agent_after_status(tab, status):
         return
     session = status.get("session")
     if type(session) is not int or session <= 0:
+        return
+    # 一次登录只起一回：停在输密码时就起掉，助手进不去，等他填好就没有人再起了。等久了照旧起，万一是 Windows 说错了
+    if (child_apps.signed_in(child_apps.has_user(session), getattr(tab, "_logged_in", False) is True) is False
+            and time.monotonic() - getattr(tab, "_kibo_began", float("-inf")) < _PASSWORD_S):
         return
     try:
         from ok.child_session import win_api
@@ -344,20 +351,48 @@ def _desk(tab):
     return session if session and session != win_api.current_session_id() else None
 
 
+def _chosen(tab):
+    """选的是在后台跑。换成用自己的桌面、后台还没关的，助手没起来就算了：再起会在他玩的时候弹 Windows 的询问。"""
+    try:
+        return tab.device_manager.uses_child_session() is not False
+    except Exception:
+        return True
+
+
+def _inside(tab):
+    """确定登录进后台桌面了。说不准的不算。"""
+    from ok.child_session import win_api
+    return child_apps.signed_in(child_apps.has_user(win_api.child_session_id()), getattr(tab, "_logged_in", False) is True) is True
+
+
+def _note_user(tab):
+    """助手没回话的时候，记下 Windows 说里面有没有人登录着，ui/desk.py 读它；停在哪一步变了，日志里留一句。在界面线程里叫。"""
+    from src.ui import desk
+    session = tab._status.get("session") if isinstance(tab._status, dict) else None
+    if getattr(tab.view, "is_connected", False) is not True or tab._status.get("agent"):
+        return
+    tab._kibo_user = getattr(tab, "_launch_generation", 0), child_apps.has_user(session)
+    stage, _game = desk.stage_of(tab)
+    if (now := (tab._kibo_user, stage)) != getattr(tab, "_kibo_stage", None):
+        tab._kibo_stage = now
+        logging.getLogger("ok.kibo.ok_patches").info("后台桌面停在 %s：会话 %s（%s），Windows 说有人登录着=%s，画面控件报过登录完成=%s，助手起过=%s",
+                                                     stage, session, tab._status.get("state"), tab._kibo_user[1], getattr(tab, "_logged_in", None), getattr(tab, "_kibo_agent_started", False))
+
+
 def _watch_helpers(tab, asking):
     """「后台桌面」页每两秒叫一次，在界面线程里。问不到截图助手就请 helpers_alive 去看，断没断、起不起都归它。
     asking：上一次问的到现在还没有回话，这时页面上记着的还是更早的消息。"""
     keeper, now = helpers_alive.KEEPER, time.monotonic()
     if getattr(tab, "_kibo_keeper", None) is not keeper:
         tab._kibo_keeper, tab._kibo_asked = keeper, now
-        keeper.allow(tab.project, lambda: _desk(tab))
+        keeper.allow(tab.project, lambda: _desk(tab), lambda: _inside(tab))
     if not asking:
         tab._kibo_asked = now
         if _linked(tab):
             keeper.fine(tab._status["session"])
-        elif tab._status and not tab._status.get("agent") and _desk(tab):
+        elif tab._status and not tab._status.get("agent") and _chosen(tab) and _desk(tab):
             keeper.doubt("「后台桌面」页连不上它")
-    elif now - tab._kibo_asked > 5:
+    elif now - tab._kibo_asked > 5 and _chosen(tab):
         keeper.doubt("「后台桌面」页等了 5 秒没有回话")
     told = keeper.failed or keeper.news
     if told != getattr(tab, "_kibo_told", ""):
@@ -379,12 +414,34 @@ def _toast(tab, text, tone):
 
 
 def _helper_notice(tab):
-    """截图助手断着的时候，后台桌面页上先说这个，别的话等它接上再说。返回说没说。"""
+    """截图助手断着、没起来的时候，后台桌面页上先说这个，别的话等它接上再说。返回说没说。"""
+    from src.ui import desk
+    from src.ui.texts import t
     keeper = helpers_alive.KEEPER
-    if not keeper.broken or not _desk(tab):
+    if keeper.broken and not keeper.never and _desk(tab):
+        _child_notice(tab, keeper.failed.replace("请到「后台桌面」页", "请") or "后台桌面的助手断了，正在重新接上，不用关游戏", bool(keeper.failed))
+        return True
+    stage, _game = desk.stage_of(tab)
+    if stage not in ("late", "unsure") or not _chosen(tab):
         return False
-    _child_notice(tab, keeper.failed or "后台桌面的助手断了，正在重新接上，不用关游戏", bool(keeper.failed))
+    helper = desk.helper_of(stage)
+    if getattr(tab, "_kibo_steps", False) is True:                  # 头一次那几步摆在上面，写着同一件事，按钮也在那里
+        _child_notice(tab)
+    elif stage == "late" and not helper:                             # 还会自己再起，先不给按钮
+        _child_notice(tab, t("child.helper_wait"), False)
+    else:
+        _child_notice(tab, desk.halfway(stage, helper, here=True), helper != "starting")
     return True
+
+
+def _helper_not_in(tab, why):
+    """登录那一次框架没把助手起起来。框架会把一整句英文弹给用户，换成人话；原话框架自己写进了日志。"""
+    from src.ui.texts import t
+    refused, inside = "cancelled" in why, _inside(tab)
+    if refused:                                                     # Windows 问要不要允许，他点了「否」：等他自己点「再试一次」，不接着弹
+        helpers_alive.KEEPER.declined()
+    if not (refused and inside):                                    # 登录好了的那一种，KEEPER.failed 自己会弹出来
+        _toast(tab, t("child.helper_not_in" if inside else "child.helper_outside"), "warning")
 
 
 def _expected_child_elevated():
@@ -404,7 +461,8 @@ def _expected_child_elevated():
 
 def _wait_route_agent(controller, manager, cancelled, tell=lambda text: None):
     """Observe one child-session agent without mutating the shared client. tell(一句话)：请用户去看看登录停在哪，不用看了就是空的。"""
-    from src.kibo.game_launcher import DESK_SIGN_IN
+    from src.kibo.game_launcher import DESK_LATE, DESK_SIGN_IN, DESK_UNSURE
+    from src.ui import desk
     from ok import og
     from ok.child_session import win_api
     from ok.core.events import communicate
@@ -423,14 +481,30 @@ def _wait_route_agent(controller, manager, cancelled, tell=lambda text: None):
     requested = False
     session = None
     registration_deadline = None
-    reason = _SESSION_WAIT
+    reason, inside_at = _SESSION_WAIT, None
     log = logging.getLogger("ok.kibo.ok_patches")
 
     def reject(message):
         log.warning(
             "\u8dd1\u56fe\u542f\u52a8\u4e2d\u6b62\uff0c\u7b49\u5f85 %.1f \u79d2\uff0c%s", time.monotonic() - started, message)
+        if message in (_SESSION_LATE, _SESSION_MUTE, _SESSION_PERMISSION):
+            log.warning("助手的线索：%s", helper_trail.clues(getattr(client, "project_dir", ""), session))
         communicate.starting_emulator.emit(True, message, 0)
         return False
+
+    def standing(now):
+        """助手还没来的时候，人停在哪：(等着的时候说什么, 等不到了说什么)。没登录进去才提密码。"""
+        nonlocal inside_at
+        tab = getattr(getattr(og, "main_window", None), "child_session_tab", None)
+        if requested and tab is not None and (away := desk.turned_away(tab)):        # 还没去连的那一眼，记着的是上一次的代码
+            return away, away
+        if session is None:
+            return DESK_SIGN_IN, _SESSION_WAIT
+        inside = child_apps.signed_in(child_apps.has_user(session), getattr(tab, "_logged_in", False) is True)
+        inside_at = None if not inside else now if inside_at is None else inside_at
+        if inside:                                      # 刚填好密码的，助手进去也要一会儿
+            return "" if now - inside_at < helpers_alive.UP_S else DESK_LATE, _SESSION_LATE
+        return (DESK_SIGN_IN, _SESSION_WAIT) if inside is False else (DESK_UNSURE, _SESSION_UNSURE)
 
     def active():
         return not cancelled() and not (exit_event is not None and exit_event.is_set())
@@ -507,9 +581,9 @@ def _wait_route_agent(controller, manager, cancelled, tell=lambda text: None):
                 log.info("子会话由 %s 变为 %s，已等待 %.1f 秒，重新等待助手登记", session, current, now - started)
             session, registration_deadline = current, None
         info = client.agent_info() if session is not None else None
-        reason = _SESSION_WAIT if info is None else _SESSION_STALE
         here = isinstance(info, dict) and info.get("session") == session          # 上一次登录留下的登记不算
-        tell("" if here or now - started < _SIGN_IN_S else DESK_SIGN_IN)
+        ask, reason = ("", reason) if here else standing(now)
+        tell("" if now - started < _SIGN_IN_S and ask in (DESK_SIGN_IN, DESK_LATE, DESK_UNSURE) else ask)      # Windows 已经说了不让进的，马上说
         if info is not None:
             if (type(info) is not dict or type(info.get("session")) is not int
                     or type(info.get("pid")) is not int or info["pid"] <= 0):
@@ -596,7 +670,7 @@ def install_route_self_launch(controller_type):
                     return False
             except (OSError, ValueError, TypeError, AttributeError) as exc:
                 logging.getLogger("ok.kibo.ok_patches").warning("助手状态读取失败，%s", type(exc).__name__)
-                communicate.starting_emulator.emit(True, _SESSION_WAIT, 0)
+                communicate.starting_emulator.emit(True, _SESSION_UNSURE, 0)          # 没读成，不知道停在哪
                 return False
             finally:
                 tell("")
@@ -708,6 +782,8 @@ def use_our_agent():
     from ok.child_session import host
     ours = str((Path(__file__).resolve().parents[1] / "kibo" / "child_session" / "agent.py").resolve())
     host.agent_script = lambda: ours
+    from ok.child_session import launcher
+    helper_trail.follow(host.project_dir(), launcher)
 
 
 def apply():
@@ -799,7 +875,7 @@ def _child_notice(tab, text="", again=False):
         layout.setContentsMargins(0, 0, 0, 0)
         row.note = Label("", "body", row, word_wrap=True)
         row.retry = Button("再试一次", size="small", parent=row)
-        row.retry.setToolTip("把游戏带进大世界，再打开 AI 通道。登录、更新、付费的地方都不会替你点。")
+        row.retry.setToolTip("把刚才没做成的那一步再做一次。登录、更新、付费的地方都不会替你点。")
         row.retry.clicked.connect(lambda: _try_again(tab))
         layout.addWidget(row.note, 1)
         layout.addWidget(row.retry)
@@ -863,7 +939,8 @@ def _world_first(tab):
 def _try_again(tab):
     """用户点了「再试一次」。之前按过停止的，也不再拦着。"""
     global _ai_hold
-    if helpers_alive.KEEPER.failed:
+    from src.ui import desk
+    if helpers_alive.KEEPER.failed or desk.stage_of(tab)[0] in ("late", "unsure"):
         helpers_alive.KEEPER.again()
         _helper_notice(tab)
         return
@@ -1017,9 +1094,26 @@ def keep_ai_channel_open(executor, bound):
     thread.start()
 
 
+def _why_not_in(tab):
+    """后台桌面登录没进去：人在别的页上，也看得到为什么、下一步按什么。首页那几步摆在眼前的，外壳会收掉它。"""
+    from ok.ui.qt.kit import show_toast
+    from src.ui import desk
+    words, button, do, arg = desk.why_not(desk.read(tab))
+
+    def go():
+        if do == "desk_login" and arg != "blank":
+            return tab.start_session()
+        if arg == "blank" or tab._kibo_signin == "saved":            # 存着的那个进不去，先忘掉，不然又拿它去试
+            tab.forget_password()
+        tab.start_session(ask_password=do == "desk_password")
+    tab._clear_error_toast()
+    tab._error_toast = show_toast(tab, words, tone="warning", duration=0, action=(button, go))
+
+
 def install_child_login_items():
     from threading import Thread
     from ok.ui.qt.child_session.child_session_tab import ChildSessionTab
+    from src.ui.desk import remember
 
     _after_session_login(ChildSessionTab)
     original = ChildSessionTab._apply_status
@@ -1028,6 +1122,8 @@ def install_child_login_items():
 
     def apply_status(tab, status):
         original(tab, status)
+        remember(tab)
+        _note_user(tab)
         _fallback_agent_after_status(tab, status)
         key = tab._launch_generation, status.get("session")
         if _linked(tab) and getattr(tab, "_late_startup_checked", None) != key:
@@ -1042,14 +1138,48 @@ def install_child_login_items():
     apply_status._kibo_patched = True
     ChildSessionTab._apply_status = apply_status
 
+    def tab_live(tab):
+        return getattr(tab, "_starting", False) is True or getattr(getattr(tab, "view", None), "is_connected", False) is True
+
     if (begin := getattr(ChildSessionTab, "start_session", None)) is not None:
         def start_session(tab, *args, **more):
             """登录之前先让 Windows 准许开。点「启动」、点开始跑图、软件自己连，都从这一处过。开不了的，框架自己会说。"""
             from src.kibo.child_apps import allow_desktop
             if why := allow_desktop():
                 logging.getLogger("ok.kibo.ok_patches").warning("Windows 的子会话没有打开，开不了后台桌面：%s", {"admin": "不是管理员"}.get(why, "Windows 不让"))
-            return begin(tab, *args, **more)
+            idle = not tab_live(tab)
+            done = begin(tab, *args, **more)
+            if idle and tab_live(tab):                      # 真的去登录了。密码那个框点了取消的不算，还停在原来那一步
+                tab._kibo_began, tab._kibo_signin, tab._kibo_code = time.monotonic(), "", 0
+                helpers_alive.KEEPER.login()
+            return done
         ChildSessionTab.start_session = start_session
+    if (dropped := getattr(ChildSessionTab, "_on_disconnected", None)) is not None:
+        def on_disconnected(tab, reason):
+            """登录没进去的，记下拿没拿密码去试、Windows 给的代码（ui/desk.py 读它）。框架不管哪一种都弹一句「填密码」，换成照代码说的那句。"""
+            asked = tab._starting and not tab._logged_in
+            why = "saved" if asked and tab._used_saved_password else "password" if asked and tab._tried_passwordless else ""
+            dropped(tab, reason)
+            tab._kibo_signin, tab._kibo_code = why, int(reason)
+            if why:
+                _why_not_in(tab)
+        ChildSessionTab._on_disconnected = on_disconnected
+    if hasattr(ChildSessionTab, "_on_agent_launch_failed"):
+        def on_agent_launch_failed(tab, why):
+            if not tab._disposed:
+                _helper_not_in(tab, why)
+        ChildSessionTab._on_agent_launch_failed = on_agent_launch_failed
+    if (opened := getattr(ChildSessionTab, "_maybe_auto_start", None)) is not None:
+        def maybe_auto_start(tab):
+            """软件打开时自己连后台桌面，只给选了在后台跑的人。按过「上一步」、又退回「还没选」的，这一次打开就不再自己连：
+            等他选了后台再连，就成了没点「登录」自己去登录。跑过图的不拦，首页认他在哪跑，照的也是这一条（ui_state 的 Facts.where）。"""
+            from src.ui import actions, mode
+            if not getattr(tab, "_auto_start_checked", True):
+                setup = (mode._prefs or mode.Prefs(mode.PATH)).data.get("setup")
+                if isinstance(setup, dict) and "where" in setup and not setup["where"] and not actions.run_index().ran_before:
+                    tab._auto_start_checked = True
+            opened(tab)
+        ChildSessionTab._maybe_auto_start = maybe_auto_start
     if (ask := getattr(ChildSessionTab, "refresh", None)) is None:
         return
 

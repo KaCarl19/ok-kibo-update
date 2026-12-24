@@ -11,7 +11,7 @@ BUSY = (QAbstractButton, QAbstractSlider, QAbstractSpinBox, QComboBox, QLineEdit
 
 
 class Toasts(QObject):
-    """一个窗口一个。先放底下正中，压住按钮就换右下、左下、状态条下面，再不行从下往上找。都压，就挑压得最少的。
+    """一个窗口一个。先放底下正中，压住按钮就换右下、左下、状态条下面，再不行从下往上找，中间、右边、左边各一遍。都压，就挑压得最少的。
     窗口上换了样子要再叫一次 layout()。放好了就不动，压住东西才挪：手正要去点它上面的「撤销」。点它一下就收。"""
 
     def __init__(self, window: QWidget, top: QWidget):
@@ -26,6 +26,9 @@ class Toasts(QObject):
         self.host.__dict__.pop("layout", None)
 
     def layout(self) -> None:
+        for owner in (self.top, self.top.parentWidget()):          # 刚收起一条提醒、刚翻了页，上面那一片多高还没排好：照着没排好的量，会压住按钮
+            if owner is not None and (box := owner.layout()) is not None:
+                box.activate()
         self.host.toasts = toasts = [toast for toast in self.host.toasts if isValid(toast) and not toast.isHidden()]       # 主窗口收着时弹的也留着，露面再摆
         taken, size, before, self.placed = self._buttons(toasts) if toasts else [], self.host.window.size(), self.placed, {}
         for toast in toasts:
@@ -62,7 +65,7 @@ class Toasts(QObject):
         right, low = window.width() - size.width() - EDGE, window.height() - size.height() - EDGE
         middle, high = (window.width() - size.width()) // 2, self.top.mapTo(window, QPoint(0, self.top.height())).y() + 8
         best, least = None, None
-        for x, y in ((middle, low), (right, low), (EDGE, low), (middle, high), *((middle, y) for y in range(low - STEP, high, -STEP))):
+        for x, y in ((middle, low), (right, low), (EDGE, low), (middle, high), *((x, y) for x in (middle, right, EDGE) for y in range(low - STEP, high, -STEP))):
             rect = QRect(QPoint(x, y), size)
             cover = sum(part.width() * part.height() for one in taken if not (part := rect & one).isEmpty())
             if least is None or cover < least:

@@ -45,6 +45,11 @@ def near(region, x, y) -> str:
     return f"{name}传送点{WAYS[round(atan2(y - py, x - px) / (pi / 4)) % 8]}边 {length(metres)}"
 
 
+def beside(region, x, y) -> str:
+    """最近的传送点叫什么，没有是空的。"""
+    return min(portals().get(region, ()), key=lambda row: hypot(x - row[1], y - row[2]), default=("",))[0]
+
+
 def full(region, x, y) -> str:
     """「新芽山谷，唤雷遗迹传送点东边 120 米」。"""
     return "，".join(filter(None, (MAPS.get(region), near(region, x, y))))

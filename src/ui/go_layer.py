@@ -9,14 +9,16 @@ from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout
 
-from src.kibo import goto
+from src.kibo import goto, world_chests
 from src.kibo.place_text import MAPS, UNKNOWN, near
 from src.ui import actions
-from src.ui.line_layer import DOORS
+from src.ui.chest_layer import words
+from src.ui.line_layer import DOORS, check_first
 from src.ui.swept_layer import spot
+from src.ui.texts import t
 
 SAYS = {"transfer": "{}传送点", "boss": "首领{}", "kiboHabitat": "{}的刷新点"}         # 和 goto.places 一样的叫法。首领两个字不能省，停在哪要看它
-STAY = "飞过去停在那里的上空，不落地，也不捡东西。"
+STAY = "软件会动鼠标键盘，飞过去停在上空，不落地，也不捡东西。"
 TIP = "自动传送、飞过去，停在那里的上空。会动鼠标键盘；只借这一趟，平时选的路线和高度原样不动"
 GO, GO_MS = "好，马上出发。想停就点「停止」。", 5000
 COUNT = "好，数几秒就出发，先别碰鼠标键盘。想停就按停止键。"          # 用自己的桌面：先数几秒，让人把手拿开
@@ -29,6 +31,7 @@ REFUSED = {                   # actions.go_to 没开始成的原因 → 说什�
     "busy": ("软件正忙着，先停下才能去。", ""),
     "update": ("软件正在下载新版本，好了会自己重开。重开以后再去。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能去。", ""),
+    "admin": ("游戏是用管理员身份开的，软件不是，飞不了。用管理员身份重开软件，再回来点「去这里」。", "admin"),
     "none": ("软件还没准备好，等几秒再点。", "")}
 PIN, DULL = "#E5484D", "#7C8794"                 # 能去的、去不了的。底图不跟主题，颜色也不跟
 WIDE, EDGE = 440, 12                             # 这一条多宽、离边多远
@@ -60,42 +63,75 @@ def way_out(region, x, y, point=None, points=()) -> str:
 class GoBar(Card):
     """点了哪一处、停在哪、「去这里」。压在地图下边：另占一行的话地图会跳一下，刚点的那一处就不在鼠标底下了。
 
+    点的是宝箱（world_chests.of）时多几样：怎么开、要留意什么、「开过了」。飞不过去的图、离线看图时也出来，只是没有「去这里」。
+    点的是每天换地方的那种（day）时，多一句今天怎么样，也一样出来。
+
     它是在鼠标边上冒出来的，所以刚冒出来、刚换了字的那一会儿点了不算（actions.Settled）：多半是双击地图的第二下。"""
 
     def __init__(self, canvas, open_door=lambda which: None):
         super().__init__(canvas)
         self.canvas, self.open_door, self.goal, self.able, self.door = canvas, open_door, None, False, ""
         self.up, self.settled = None, actions.Settled()                     # up：贴在上边还是下边，点的时候才定
+        self.day = None                                                     # 点的是哪一处每日宝箱（chest_book.Spot）
+        self.chest, self.could, self.fresh = None, False, actions.Settled() # 点的是哪一处宝箱；点的时候飞不飞得了；「开过了」自己的一个：飞不了时上面那个一直是空的
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)         # 点在这一条上，不算又点了地图
         self.name, self.note = Label("", "strong", word_wrap=True), Label("", "caption", word_wrap=True)
         self.go = Button("去这里", variant="primary", size="small")
         self.go.clicked.connect(self.press)
+        self.how, self.care = Label("", word_wrap=True), Label("", "caption", word_wrap=True)
+        self.did = Button(size="small", variant="tonal")
+        self.did.clicked.connect(self.mark)
         self.shut = Button(icon="x", size="small", variant="subtle")
         self.shut.setAccessibleName("不去了")
         self.shut.setToolTip("不去了")
         self.shut.clicked.connect(self.drop)
-        words, row = QVBoxLayout(), QHBoxLayout(self)
-        words.setSpacing(2)
-        words.addWidget(self.name)
-        words.addWidget(self.note)
-        row.setContentsMargins(14, 10, 10, 10)
+        self._all, self._beside, row = QVBoxLayout(self), QVBoxLayout(), QHBoxLayout()
+        self._beside.setSpacing(2)
+        self._beside.addWidget(self.name)
+        self._beside.addWidget(self.note)
+        self._all.setContentsMargins(14, 10, 10, 10)
+        self._all.setSpacing(4)
+        self._all.addWidget(self.how)
+        self._all.addWidget(self.care)
+        self._all.addLayout(row)
         row.setSpacing(8)
-        row.addLayout(words, 1)
+        row.addWidget(self.did)
+        row.addLayout(self._beside, 1)
         row.addWidget(self.go)
         row.addWidget(self.shut)
+        self._tale()
+        if canvas.chests is not None:
+            canvas.chests.changed.connect(self._marked)
+        if canvas.day_chests is not None:
+            canvas.day_chests.changed.connect(self._marked)
         self._left = QTimer(self)
         self._left.setSingleShot(True)
-        self._left.timeout.connect(self.drop)
+        self._left.timeout.connect(self._gone)
         self.hide()
 
     # ---- 点了哪 ----
-    def pick(self, region, x, y, point=None, name="") -> None:
+    @property
+    def telling(self) -> bool:
+        """点的是宝箱，有话要说：去不了也出来。"""
+        return self.chest is not None or self.day is not None
+
+    def pick(self, region, x, y, point=None, name="", day=None) -> None:
         """图上点了一处。能去的亮出「去这里」，去不了的当场写为什么。"""
-        if not self.allowed() or region not in goto.REGIONS:
+        chests = self.canvas.chests
+        self.chest = world_chests.of(point) if chests is not None else None
+        self.day = day
+        self.could = region in goto.REGIONS and self.allowed()
+        if not (self.readable() if self.telling else self.could):
             return self.drop()
+        if chests is not None:
+            chests.pick(self.chest)
+        if self.canvas.day_chests is not None:
+            self.canvas.day_chests.pick(day.id if day is not None else None)
         points = getattr(self.canvas.data, "points", ())
         goal = goal_of(region, x, y, point, points)
-        goal, why = goto.Goal(region, goal.x, goal.y, name or goal.name), way_out(region, goal.x, goal.y, point, points)
+        goal = goto.Goal(region, goal.x, goal.y, name or goal.name)
+        why = (way_out(region, goal.x, goal.y, point, points) if self.could else
+               t("chest.no_village") if region not in goto.REGIONS else t("chest.no_offline"))
         if not why:
             try:
                 goal = goto.settle(goal, self._here())
@@ -105,8 +141,10 @@ class GoBar(Card):
                 why = str(error)
         self._left.stop()
         self.settled.show(None)                                             # 每点一处都重新计时：同一处再双击一回，字和地方都没变
+        self.fresh.show(None)
         self.goal, self.able, self.up = goal, not why, None
         self.name.setText(goal.name)
+        self._tale()
         self._say(why) if why else self._tell()
         self.canvas.update()
 
@@ -118,15 +156,25 @@ class GoBar(Card):
     def drop(self) -> None:
         """不去了。"""
         self._left.stop()
-        self.goal, self.able, self.door = None, False, ""
+        self.goal, self.able, self.door, self.chest, self.day = None, False, "", None, None
         self.settled.show(None)
+        self.fresh.show(None)
+        if self.canvas.chests is not None:
+            self.canvas.chests.pick(None)
+        if self.canvas.day_chests is not None:
+            self.canvas.day_chests.pick(None)
         self.hide()
         self.canvas.update()
 
     def keep(self) -> None:
-        """换了图、开始画线、看立体地图、预览路线、离线看图：点的那一处收掉。"""
-        if self.goal is not None and (not self.allowed() or self.goal.region != self.canvas.region):
+        """换了图、开始画线、看立体地图、预览路线、离线看图：点的那一处收掉。是宝箱的，离线看图时怎么开照样看得了，留着。"""
+        if self.goal is None:
+            return
+        if self.goal.region != self.canvas.region or not (self.readable() if self.telling else self.allowed()):
             self.drop()
+        elif self.could != self.allowed():
+            at = self.day or self.goal
+            self.pick(self.goal.region, at.x, at.y, self.chest.point if self.chest is not None else None, day=self.day)
 
     def look(self) -> None:
         """跟着大地图的定时器走：勾打上了、停止键定好了，不管是不是点带路的按钮去的，那句提醒都收掉，换回「去这里」。"""
@@ -134,8 +182,12 @@ class GoBar(Card):
             self._tell()
 
     def allowed(self) -> bool:
+        return self.canvas.region in goto.REGIONS and not self.canvas.public and self.readable()
+
+    def readable(self) -> bool:
+        """没在画线、预览、看立体地图。"""
         canvas = self.canvas
-        return canvas.region in goto.REGIONS and not (canvas.public or canvas.drawing or canvas.previewing or canvas.relief is not None and canvas.relief.isVisible())
+        return not (canvas.drawing or canvas.previewing or canvas.relief is not None and canvas.relief.isVisible())
 
     def _here(self):
         now = self.canvas.service.state()
@@ -151,16 +203,61 @@ class GoBar(Card):
             return self.open_door(door)
         if self.goal is None or not self.able:
             return
+        self._off(self.goal)
+
+    def _off(self, goal, ask=True) -> None:
         try:
-            refused = actions.go_to(self.goal, self.window())
+            refused = actions.go_to(goal, self.window(), ask=ask)
         except OSError:                                                     # 硬盘满了，或者单子正被别的程序占着
             return self._say(UNSAVED)
+        if refused == "tested":
+            return check_first(self, lambda: self._off(goal, ask=False))
         if refused:
             return self._say(*REFUSED.get(refused, REFUSED["none"]))
         self.able = False                                                   # 再点就是再开一趟
         self._say(COUNT if actions.counting() else GO)
         self.shut.hide()                                                    # 它停不了已经出发的，留着会以为点了就取消了
         self._left.start(GO_MS)
+
+    def _gone(self) -> None:
+        """出发有一会儿了。飞到哪了首页和状态条会说；是宝箱的留着，飞到了正要看怎么开、点「开过了」。"""
+        if self.chest is None:
+            return self.drop()
+        self.able = True
+        self._tell()
+
+    # ---- 点的是宝箱 ----
+    def mark(self) -> None:
+        """「开过了」和「改回没开」来回换。"""
+        if self.chest is None or not self.fresh:
+            return
+        layer = self.canvas.chests
+        if not layer.mark([self.chest], not layer.is_open(self.chest)):
+            self.care.setText(t("chest.unsaved"))
+            self.care.show()
+            self.place()
+
+    def _marked(self) -> None:
+        """在这里点的、在清单里打的勾、撤销、换了号，都从图层那边知道。每日宝箱不画了、换了图，点着的那一处也收掉。"""
+        if self.day is not None and not (self.canvas.day_chests.on and self.canvas.region == self.goal.region):
+            return self.drop()
+        if self.telling:
+            self._tale()
+            self.place()
+            self.fresh.show(self.did.text() if self.chest is not None else None)
+
+    def _tale(self) -> None:
+        """宝箱才有的那几样照现在的样子摆。字长，名字挪到最上面；别的时候名字在按钮左边。"""
+        chest, (how, care) = self.chest, words(self.chest) if self.chest is not None else (self.canvas.day_chests.words(self.day.id) if self.day is not None else "", "")
+        (self._all if self.telling else self._beside).insertWidget(0, self.name)
+        for label, text in ((self.how, how), (self.care, care)):
+            label.setText(text)
+            label.setVisible(bool(text))
+        self.did.setVisible(chest is not None)
+        if chest is not None:
+            self.did.setText(t("chest.undone" if self.canvas.chests.is_open(chest) else "chest.done"))
+        for say in (self.shut.setAccessibleName, self.shut.setToolTip):
+            say(t("chest.shut") if self.telling else "不去了")
 
     def _tell(self) -> None:
         self._say(self.goal.note + "。" if self.goal.note else STAY)
@@ -176,8 +273,13 @@ class GoBar(Card):
         self.raise_()
         self.place()
         self.settled.show(self.go.text() if self.able else None)
+        self.fresh.show(self.did.text() if self.chest is not None else None)
 
     # ---- 摆哪、画哪 ----
+    def spare(self) -> int:
+        """贴在下边时，它上面还空着多高。"""
+        return self.canvas.height() - self.height() - EDGE
+
     def place(self) -> None:
         """贴着地图下边，居中；会把他点的那一处压住的，改贴上边。地图变大变小时再叫一次。"""
         if self.goal is None:
@@ -197,8 +299,8 @@ class GoBar(Card):
         return self.canvas._screen(*(self.goal.aim or (self.goal.x, self.goal.y)))
 
     def paint(self, painter) -> None:
-        """点的那一处插个针。"""
-        if self.goal is None or self.goal.region != self.canvas.region:
+        """点的那一处插个针。宝箱不插：图层那边圈出来了，针会压住它。"""
+        if self.goal is None or self.telling or self.goal.region != self.canvas.region:
             return
         at = self._at()
         shape = QPainterPath(at)

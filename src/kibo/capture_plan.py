@@ -24,9 +24,12 @@ from secrets import token_hex
 import cv2
 import numpy as np
 
-from . import game_data
+from . import account, catch_cards, catch_skips, game_data
 from .capture_cards import BLUE, GOLD, KINDS, RAINBOW, TINTS, WHITE, forbidden_card
+from .catch_cards import Picks
+from .catch_skips import Skips
 from .records import BEIJING, RESET_HOUR_BEIJING, game_day
+from .species_index import SPECIES
 
 logger = logging.getLogger(__name__)
 PATH = game_data.ROOT.parent / "capture_log.jsonl"
@@ -36,6 +39,7 @@ NEAR = .03                                          # 两张卡的把握只差�
 WORTH_HITTING = .15                                 # 把血打低能多出这么多把握，才值得先打
 CAP, PER_DAY, EACH = "自动星结最高用到", "自动星结每天最多几张", "自动星结每只最多几张"      # 设置名，登记在任务的设置里
 MOST_DAY, MOST_EACH = 50, 10                        # 用户把张数往上调，也到这里为止
+TAKEN_BACK = "你刚去掉或者换过给它指定的卡，新的还没在清单上给你看过，这一趟不投它。"
 RESULTS = ("caught", "escaped", "back", "fled", "unknown")      # 成了；投中没成；没碰到，卡退回来了；没成，它跑了；没看清
 
 
@@ -230,15 +234,23 @@ class Choice:
     total: float = 0.           # 都投完，成一次的机会
 
 
-def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None):
+def ran_out(key):
+    return f"你给它指定的「{KINDS[key].name}」用完了，没有用别的卡顶替。"
+
+
+def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None, only=""):
     """从低到高，用把握够用的里面最便宜的一张；都不够就用许可的里面最好的；太渺茫就不投。看一眼画面、再问一次，直到说 throw 或者不投。
 
     left 是还许用几张；line 是血低到几成才能星结，一般的奇波是 1；softer 是把血打低以后，许可的卡里最好的能有多大把握。
-    特殊奇波不管怎样都不会叫人去打它。"""
+    特殊奇波不管怎样都不会叫人去打它。only 是用户给它指定的那种卡：只看这一种，不管最高用到哪种，没有了、没把握都不换别的。"""
+    if only:
+        stocks, rules = [s for s in stocks if s.key == only], replace(rules, cap=max(rules.cap, KINDS[only].tint))
     mine = sorted((s for s in stocks if s.count > 0 and s.key in KINDS), key=lambda s: KINDS[s.key].power)
     usable = [s for s in mine if KINDS[s.key].tint <= rules.cap]
     if left <= 0:
         return Choice("leave", "许用的张数用完了，不再投。")
+    if only and not usable:
+        return Choice("leave", ran_out(only))
     if not usable:
         return Choice("leave", f"只剩比{TINTS[rules.cap]}更好的卡，设置里没让用。" if mine else "没有能自动用的星结卡。幻彩卡从来不自动用。")
     if line < 1. and (hp is None or hp > line):
@@ -254,9 +266,11 @@ def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None):
             break
     if best is None:
         top = max(s.odds for s in usable)
-        best, why = next(s for s in usable if s.odds >= top - NEAR), "许可的卡里没有更有把握的了。"
+        best, why = next(s for s in usable if s.odds >= top - NEAR), "你给它指定的就是这种卡。" if only else "许可的卡里没有更有把握的了。"
         if not special and softer is not None and softer - top >= WORTH_HITTING:
             return Choice("weaken", f"现在最多只有 {top:.0%} 的把握，把血打低能到 {softer:.0%} 左右，先打几下。")
+        if top < rules.least and only:
+            return Choice("leave", f"你给它指定的「{KINDS[only].name}」只有 {top:.0%} 的把握，不值得投，也没有用别的卡顶替。")
         if top < rules.least:
             better = next((s for s in mine if KINDS[s.key].tint > rules.cap and (s.odds or 0) >= rules.least), None)
             return Choice("leave", f"许可的卡里最好的也只有 {top:.0%} 的把握，不值得投。"
@@ -269,18 +283,18 @@ def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None):
     return Choice("throw", f"用{name}，一张有 {best.odds:.0%} 的把握{several}。{why}", best.key, best.odds, most, total)
 
 
-def by_tier(facts, code, levels, region, rules, plus=Plus()):
-    """{第几档: 许用的卡里最好的一张有多大把握}，按满血算。levels 是群落资料里的 [[档, 等级], …]。
+def by_tier(facts, code, levels, region, rules, plus=Plus(), only=""):
+    """{第几档: 许用的卡里最好的一张有多大把握}，按满血算。levels 是群落资料里的 [[档, 等级], …]。only 是用户给它指定的那种卡，见 choose()。
     调高大世界档位，奇波的等级跟着涨，连结力不涨：高出 16 级，什么卡都抓不住。所以调之前先看这个。"""
-    usable = [key for key, kind in KINDS.items() if kind.tint <= rules.cap]
+    usable = [only] if only else [key for key, kind in KINDS.items() if kind.tint <= rules.cap]
     odds = {tier: [chance(facts, key, code, level, 1., replace(plus, region=region, tier=tier)) for key in usable] for tier, level in levels}
     return {tier: max(row) for tier, row in odds.items() if None not in row}
 
 
-def weigh(facts, code, tiers, region, rules, now, high, plus=Plus()):
+def weigh(facts, code, tiers, region, rules, now, high, plus=Plus(), only=""):
     """就在第 now 档抓，还是调到第 high 档再抓：(调高以后把握还够不够, 两边的好处坏处，一句话给用户看)。默认不调高，够了也要用户自己选。
     tiers 是各档的 no、name、high（怪多少级）、potential（潜能最高到哪），channel/knowledge.world_tier 给的就是这样。"""
-    rows, odds = {row["no"]: row for row in tiers}, by_tier(facts, code, [[row["no"], row["high"]] for row in tiers], region, rules, plus)
+    rows, odds = {row["no"]: row for row in tiers}, by_tier(facts, code, [[row["no"], row["high"]] for row in tiers], region, rules, plus, only)
     if now not in rows or high not in rows:
         return False, ""
 
@@ -389,11 +403,19 @@ class Offer:
     most: int                   # 这一回一共最多几张
     odds: tuple = ()            # 和 cards 对着：一张大约多大把握，不知道是 None
     minutes: float = 30.        # 点了头以后，过这么久没开始就作废
+    skips: Skips = Skips()      # 点头时看到的不抓的名单
+    picks: Picks = Picks()      # 点头时看到的、指定用哪种卡的那几条。不并进 cards：那样别的奇波也能用上他只肯给这一种的好卡
+
+    @property
+    def listed(self):
+        """清单上写到的每一种卡，许用的加上指定的：手上有几张都要数，都选得上。哪一只能用哪种，投之前 Purse.spend() 照那一只查。"""
+        return (*self.cards, *dict.fromkeys(row.card for row in self.picks.rows if row.card not in self.cards))
 
     def text(self):
+        picks = f"{said}\n" if (said := self.picks.words()) else ""
         cards = "、".join(f"「{KINDS[key].name}」" + (f"（一张大约 {p:.0%}）" if p is not None else "") for key, p in zip(self.cards, self.odds))
         return (f"打算抓：{self.who}。\n用的卡：{cards}。从便宜的用起，够用就不用更好的。\n"
-                f"每只最多 {self.each} 张，这一回一共最多 {self.most} 张。\n星结卡用掉就没了，不能撤回。幻彩卡不会用。")
+                f"每只最多 {self.each} 张，这一回一共最多 {self.most} 张。\n{picks}{self.skips.words()}\n星结卡用掉就没了，不能撤回。幻彩卡不会用。")
 
 
 @dataclass(frozen=True)
@@ -411,9 +433,14 @@ def _recognisable():
         raise Refused("本机没有星结卡的图样，分不清哪张是幻彩卡，软件投不了，出了特殊奇波只能叫你来抓。")
 
 
-def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30.):
-    """列清单。stocks 填 None 是还没看过手上有什么卡。没有能用的卡、今天的用完了、分不清幻彩卡，抛 Refused，写着为什么。"""
+def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30., skips=None, picks=None):
+    """列清单。stocks 填 None 是还没看过手上有什么卡。没有能用的卡、今天的用完了、分不清幻彩卡、两张单子有一张读不出来，抛 Refused，写着为什么。
+    skips 是不抓的名单，picks 是指定用哪种卡的单子，不给就现读。"""
     _recognisable()
+    if (skips := catch_skips.load() if skips is None else skips).broken:
+        raise Refused(catch_skips.UNREAD)
+    if (picks := catch_cards.load() if picks is None else picks).broken:
+        raise Refused(catch_cards.UNREAD)
     stocks = [Stock(key, MOST_DAY) for key in KINDS] if stocks is None else stocks
     mine = sorted((s for s in stocks if s.count > 0 and s.key in KINDS), key=lambda s: KINDS[s.key].power)
     usable = [s for s in mine if KINDS[s.key].tint <= rules.cap]
@@ -423,7 +450,7 @@ def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30.):
     most = min(rules.each * kibos, left, sum(s.count for s in usable))
     if most <= 0:
         raise Refused(_spent(rules) if left <= 0 else "设置里每只最多用 0 张，等于不用。")
-    return Offer(who, tuple(codes), tuple(s.key for s in usable), min(rules.each, most), most, tuple(s.odds for s in usable), minutes)
+    return Offer(who, tuple(codes), tuple(s.key for s in usable), min(rules.each, most), most, tuple(s.odds for s in usable), minutes, skips, picks)
 
 
 def _today(book):
@@ -439,9 +466,11 @@ def _how(result, wrong):
     return "wrong" if wrong else result
 
 
-def _on(target, rows):
+def _on(target, rows, whole=False):
     """在它身上用掉几张。rows 照先后排好，一张一个 (用在谁身上, 结果, (几级, 哪一种特殊的))。抓到了、跑没了以后再出来的是另一只，从头数。
-    同一处能有两只，编号一样：等级、种类对不上的那几张是用在另一只身上的，不跟着清。"""
+    同一处能有两只，编号一样：等级、种类对不上的那几张是用在另一只身上的，不跟着清。whole 是这条标记名下的几种都加起来。"""
+    if whole:
+        return sum(_on(who, rows) for who in {who for who, *_ in rows if _is_it(who, target)})
     count = defaultdict(int)
     for who, result, which in rows:
         if who == target:
@@ -458,7 +487,7 @@ def _spent(rules):
     return f"到了每天 {rules.per_day} 张的上限，今天不再投。"
 
 
-_tickets, _guard = {}, threading.Lock()             # 凭证 → (清单, 到什么时候作废)，用掉的清单是 None。只放在内存里：软件重开过，就重新问
+_tickets, _guard = {}, threading.Lock()             # 凭证 → (清单, 到什么时候作废, 哪个游戏号)，用掉的清单是 None。只放在内存里：软件重开过，就重新问
 
 
 def agree(offer, clock=time.time):
@@ -466,18 +495,20 @@ def agree(offer, clock=time.time):
     _only_the_interface()
     ticket = token_hex(8)
     with _guard:
-        _tickets[ticket] = offer, clock() + 60 * offer.minutes
+        _tickets[ticket] = offer, clock() + 60 * offer.minutes, account.at().tag
     return ticket
 
 
 def _good(ticket, clock):
     if ticket not in _tickets:
         raise Refused("你还没看过这一回的用卡清单，先不投。")
-    offer, until = _tickets[ticket]
+    offer, until, who = _tickets[ticket]
     if offer is None:
         raise Refused("上次点的头已经用掉了，请重新看一遍用卡清单。")
     if clock() > until:
         raise Refused("清单是太久以前点的头，情况可能变了，请重新看一遍。")
+    if who and account.at().tag != who:                 # 点头时还没认出过号的，不算换过
+        raise Refused("清单是另一个游戏号的，先不投。请重新看一遍。")
     return offer
 
 
@@ -504,15 +535,19 @@ def _only_the_interface():
 class Purse:
     """这一回的卡包，拿凭证换，一张凭证换一次。任务里投卡之前一律问它。"""
 
-    def __init__(self, ticket, rules, book=None, clock=time.time):
-        """rules 是个函数，每投一张都重新问：用户中途调低了，马上算数；调高了，也不超过清单上写的。"""
+    def __init__(self, ticket, rules, book=None, clock=time.time, skips=catch_skips.load, picks=catch_cards.load):
+        """rules 是个函数，每投一张都重新问：用户中途调低了，马上算数；调高了，也不超过清单上写的。
+        skips 也是，读不抓的名单：中途多点一种马上算数；去掉的，点头时在名单上的这一回照样不抓。
+        picks 也是，读指定用哪种卡的单子，见 named()。"""
         with _guard:
             self.offer = _good(ticket, clock)
-            _tickets[ticket] = None, 0.
-        self.rules, self.book, self.spent = rules, book or Book(), {}       # spent：这一回用掉的，编号 → (用在谁身上, 结果, (几级, 哪一种特殊的))
+            _tickets[ticket] = None, 0., ""
+        self.rules, self.skips, self.picks, self.book, self.spent = rules, skips, picks, book or Book(), {}       # spent：这一回用掉的，编号 → (用在谁身上, 结果, (几级, 哪一种特殊的))
+        self.held = None                            # 上次在星结界面里亲眼看到手上有哪几种卡，还没看过是 None
 
-    def left(self, target):
+    def left(self, target, whole=False):
         """在这一只身上还能用几张。返回 (张数, 用完了是因为哪一条)。今天的、它身上的都照账数，重开过也不会忘。
+        whole：还没飞过去、不知道它是哪一种的，这条标记名下的都算。
         账到凌晨 4 点换日，它身上用过几张却不能清零，所以和这一回自己记的比，取多的。"""
         rules = self.rules()
         each = min(self.offer.each, rules.each)
@@ -520,24 +555,67 @@ class Purse:
             today = _today(self.book)
         except Refused as error:
             return 0, str(error)
-        on_it = max(_on(target, [(row.get("target"), row.get("result"), (row.get("level"), row.get("special"))) for row in today]), _on(target, self.spent.values()))
+        on_it = max(_on(target, [(row.get("target"), row.get("result"), (row.get("level"), row.get("special"))) for row in today], whole), _on(target, self.spent.values(), whole))
         n, why = min((rules.per_day - len(today), _spent(rules)), (each - on_it, f"在它身上已经用了 {on_it} 张，每只最多 {each} 张。"),
                      (self.offer.most - len(self.spent), f"这一回说好最多 {self.offer.most} 张，用完了。"), key=lambda limit: limit[0])
         return max(0, n), "" if n > 0 else why
 
-    def spend(self, key, target, shown, **facts):
-        """许不许投这一张。许就先记账，返回这一张的编号；不许就抛 Refused。facts 是一起记下来的：算出来多少、几级、剩几成血。"""
-        rules, why = self.rules(), ""
+    def spared(self, code, kinds=()) -> str:
+        """用户点过名不抓的，返回为什么，没点过是空串。kinds 是它可能是哪几种（catch_skips.could_be），看不清的不给。"""
+        return (self.offer.skips | self.skips()).why(code, kinds)
+
+    def named(self, code, kinds=()):
+        """用户给它指定的是哪种卡：(卡, 为什么先不能投)。两样都空的是没有指定，照平常的规矩挑。
+        只认点头时看过的那几条：后来加的、换上的没给他看过，不算。去掉的、换掉的马上不用了，也不退回去用别的卡：说不准他想怎样，留给他。"""
+        now = self.picks()
+        if now.broken:
+            return "", catch_cards.UNREAD
+        rows = self.offer.picks.rows_for(code, kinds)
+        if any(row and row not in now.rows for row in rows):
+            return "", TAKEN_BACK
+        cards = {row.card if row else "" for row in rows}
+        if len(cards) > 1:
+            return "", f"没看清它是哪一种{'特殊' if code in SPECIES else ''}奇波，不知道该用你指定的哪种卡，没有投。"
+        return cards.pop(), ""
+
+    def saw(self, stock):
+        """手上各有几张，亲眼看过、数过的：{卡: 张数}。"""
+        self.held = {key for key, n in stock.items() if n}
+
+    def hopeless(self, code) -> str:
+        """还没飞过去就知道投不了的，返回为什么。code 空的是不知道那里住着谁。有一种可能还投得了、说不准的，都是空串：去看了才知道。"""
+        now, cap = self.picks(), self.rules().cap
+        if now.broken:
+            return catch_cards.UNREAD
+
+        def why(row):
+            if row and row not in now.rows:
+                return TAKEN_BACK
+            if self.held is None or (row.card in self.held if row else any(key in self.held and KINDS[key].tint <= cap for key in self.offer.cards)):
+                return ""
+            return ran_out(row.card) if row else "许用的星结卡都用完了。"
+        whys = {why(row) for row in self.offer.picks.rows_for(code)}
+        return "" if "" in whys else whys.pop() if len(whys) == 1 else "它能用的星结卡，手上都没有了。"
+
+    def spend(self, key, target, shown, *, kinds=(), seems=None, **facts):
+        """许不许投这一张。许就先记账，返回这一张的编号；不许就抛 Refused。facts 是一起记下来的：算出来多少、几级、剩几成血。
+        kinds 是它可能是哪几种，拿来比不抓的名单；seems 是挑指定的卡时当它是哪几种，可以比 kinds 认得宽，不给就照 kinds。"""
+        rules, why, (named, vague) = self.rules(), "", self.named(target.code, kinds if seems is None else seems) if target.special else ("", "")
+        cards = (named,) if named else self.offer.listed if vague else self.offer.cards             # vague：该用哪种说不准，下面另说
         if key not in KINDS or forbidden_card(key):
             why = "认不出这是什么卡，或者它是幻彩卡，不投。"
-        elif key not in self.offer.cards or self.offer.codes and target.code not in self.offer.codes:
+        elif key not in cards or self.offer.codes and target.code not in self.offer.codes:
             why = "这张卡或者这只奇波不在你点过头的清单上，不投。"
-        elif not WHITE <= KINDS[key].tint <= min(rules.cap, GOLD):
+        elif not (named or vague) and not WHITE <= KINDS[key].tint <= min(rules.cap, GOLD):
             why = f"设置里最高只让用到{TINTS[rules.cap]}，不投。"
         elif type(shown) not in (int, float) or not 0 <= shown <= 1:
             why = "没看清成功率，不投。"
-        if why := why or self.left(target.id)[1]:
+        if not target.special and self.picks().broken:          # 界面上说的是「一张都不投」，普通的也算
+            why = catch_cards.UNREAD
+        if why := why or self.left(target.id)[1] or target.special and self.spared(target.code, kinds) or vague:
             raise Refused(why)
+        if kinds:
+            facts["kinds"] = list(kinds)
         try:
             id = self.book.begin(key, target=target.id, code=target.code, kibo=target.name, special=target.special, shown=shown, **facts)
         except OSError as error:

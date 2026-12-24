@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING
 from ctypes import wintypes
 
+from src.kibo import helper_trail
 from src.kibo.camera_agent import VERSION
 
 if TYPE_CHECKING:
@@ -328,11 +329,13 @@ def _boot_connection(shared, session):
                 reply, payload = super().request(cmd, **kwargs)
             except AgentError as exc:
                 if cmd == "launch":
+                    launch.logger.warning("启动器没开成，助手说：%s", helper_trail.plain(exc, project))
                     raise launch.LaunchPaused(launch.LAUNCH_UNCLEAR) from exc
                 raise
             if cmd in ("configure", "launch"):
                 if type(reply) is not dict or reply.get("ok") is not True:
                     if cmd == "launch":
+                        launch.logger.warning("启动器开没开成说不清，助手回的是：%s", helper_trail.plain(reply, project))
                         raise launch.LaunchPaused(launch.LAUNCH_UNCLEAR)
                     raise AgentError("启动窗口选择未确认")
                 if cmd == "configure" and kwargs.get("window") == launch.GAME_WINDOW:
@@ -357,6 +360,7 @@ def _boot_connection(shared, session):
 
 
 HELPER_TURNS = 3        # 助手断了从头走，一共走几遍
+CLAIM_S = 40            # 领月卡的那一屏自己会倒数过去，最多等这么多秒，还在就请用户自己点
 
 
 def _helper_broke(error):
@@ -428,20 +432,31 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
     def language():
         return getattr(task, "_game_lang", None)
 
+    def placed(frame, boxes):
+        """还没认出是哪个服的（黑屏、加载）照国服的开法走，和以前一样；认出是外服的，下面当场交还用户。"""
+        look = look_at(task, frame, boxes)
+        return look if look.lang else replace(look, lang="zh-CN")
+
     def read_text(frame):
         h, w = frame.shape[:2]
         # 使用 ok 的 OCR 后端，待机时不等待任务执行器解除暂停。构造文本框时已调用任务自己的 fix_texts。
         boxes, _ = task.ocr_fun("default")(relative_box(w, h, 0, 0, 1, 1), frame, None, 1, task.ocr_default_threshold, "default")
         return boxes or ()
 
+    claiming = {}                       # 领月卡的那一屏从什么时候起
+
     def inspect(frame):
         boxes, circle = read_text(frame), detect_minimap(frame) is not None
         world = circle and (detect_mount_state(frame) is not None or launch.world_text([b.name for b in boxes]))
         state, box = launch.decision(boxes, world, close_monthly=monthly and language() == "zh-CN", lang=language())
+        if state != "等待" or not launch.daily_claim(boxes):
+            claiming.clear()
+        elif launch.time.monotonic() - claiming.setdefault("since", launch.time.monotonic()) > CLAIM_S:
+            state = "请手动关闭每日奖励画面"
         if seen is not None:
             seen(frame, boxes, circle, state)
         if state not in ("就绪", "点击"):                    # 号被退出来的，哪个服都要说得出
-            last[:] = frame, look_at(task, frame, boxes)
+            last[:] = frame, placed(frame, boxes)
             if out := signed_out(last[1]):
                 hands_off = paying(last[1]) or language() in game_locale.SERVERS
                 return launch.OUT, replace(out, at=()) if hands_off else out          # 不给位置，就不会去点 ×
@@ -508,7 +523,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
                     raise _NotInGame()
                 if (frame := agent.frame()) is None:
                     return None
-                last[:] = frame, look_at(task, frame, read_text(frame))
+                last[:] = frame, placed(frame, read_text(frame))
             else:
                 ready.clear()
             if out := signed_out(last[1]):

@@ -173,7 +173,7 @@ class Sight:
         self.view, self.always, self.cells = [[0] * sky.size ** 2 for _ in range(WAYS)], [0] * sky.size ** 2, []
         for k in range(len(self.spots)):
             (cells, rooms), margin = self.window(k), margin_m
-            free = reached[cells]
+            free = reached[cells] & (not walled_off(sky.region, self.spots[k].x, self.spots[k].y))      # 隔着空气墙飞过，账上不算看过
             while True:
                 seen = [free & (r >= margin) for r in rooms]
                 some, every = np.logical_or.reduce(seen), np.logical_and.reduce(seen)
@@ -949,7 +949,7 @@ def in_order(blocks, scale):
 
 def why_not(sky, spot, reached):
     """这个站位为什么扫不到。reached：每格飞不飞得到。"""
-    near = float(np.hypot(sky.x - spot.x * sky.scale, sky.y - spot.y * sky.scale)[reached].min(initial=math.inf))
     if walled_off(sky.region, spot.x, spot.y):
-        return f"在空气墙围住的地方里，外面能飞到的地方离它最近也有 {near:.0f} 米"
+        return "在空气墙围住的地方里，从外面看不到"
+    near = float(np.hypot(sky.x - spot.x * sky.scale, sky.y - spot.y * sky.scale)[reached].min(initial=math.inf))
     return f"能飞到的地方离它最近 {near:.0f} 米，加上高度差就超出扫描范围"

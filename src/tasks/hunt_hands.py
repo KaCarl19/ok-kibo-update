@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-from functools import partial
+from functools import partial, wraps
 from math import dist
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import cv2
 from ok.task.exceptions import CaptureBusyException, CaptureException, FinishedException, TaskDisabledException, WaitFailedException
 
-from src.kibo import capture_plan, consent, hunt_plan
+from src.kibo import capture_plan, catch_skips, consent, hunt_plan
 from src.kibo.battle import data as battle_data
 from src.kibo.battle import play
 from src.kibo.battle.heads import Names
@@ -32,7 +32,8 @@ from src.kibo.channel import tier, work
 from src.kibo.channel.pages import recognise
 from src.kibo.channel.scenes import TIER_NAMES, WORLD
 from src.kibo.game_launcher import LaunchPaused, try_again
-from src.kibo.hunt_loop import SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
+from src.kibo.game_locale import only_runs
+from src.kibo.hunt_loop import BROKEN, CHASED, HANDS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
 from src.kibo.records import BEIJING
 from src.kibo.route import Waypoint, angle_diff, bearing
 from src.kibo.run_summary import BackfillEnd
@@ -66,6 +67,7 @@ ENOUGH = TaskDisabledException, FinishedException, LaunchPaused, BackfillEnd    
 # 下面这些是猜的，第一次实机照记录改
 BESIDE_M = 30.          # 站在地上、离最近的站位这么近，就算已经在旁边，不用再飞
 STROLL_M = 45.          # 一路上没有别的奇波的，这么远也走过去
+WIDE_M = 40.            # 只叫用户来抓的，特殊奇波旁边 25 米内没有平地，就放远到这里再找
 CLOSE_M = 20.           # 离特殊奇波要更近：21 米以外看不清它旁边有没有挨着普通的，不投（capture_hands.py）
 LEASH_M = 50.           # 追着打，离最近的站位这么远就不追了
 FOLLOW_M = 15.          # 跟着飞得太高的走、闪着跑，最多离最近的站位这么远
@@ -86,6 +88,24 @@ LIMITS = Limits(beat=.05, watch=45.)        # 打的时候两段之间几乎不�
 MANY = 3000             # 图存到这么多张（约一百兆），以后十张只留一张
 
 
+def beside_the_point(act):
+    """记东西、存图、写卡片这类旁枝：做不成只写进日志，接着做正事，返回 None。同一种毛病只写一次完整的，一秒几十眼，不能把日志冲掉。
+    任务停了、号被退出来这些（ENOUGH）不是旁枝，照样往外抛。"""
+    told = set()
+
+    @wraps(act)
+    def tried(*args, **kwargs):
+        try:
+            return act(*args, **kwargs)
+        except ENOUGH:
+            raise
+        except Exception as error:
+            if (key := (id(args[0]) if args else 0, repr(error))) not in told:
+                told.add(key)
+                logger.warning("打群落的 %s 没做成，不耽误，接着往下做", act.__name__, exc_info=True)
+    return tried
+
+
 # ---- 单子 ----
 
 @dataclass(frozen=True)
@@ -99,11 +119,12 @@ class Order:
     high: int | None = None         # 出了特殊奇波以后调到第几档；None 是原来那一档
     hours: float = 2.
     special: str = "remind"         # remind 只提醒；capture 自己抓，要有 ticket
-    after: str = "stop"             # 处理完一只以后：stop 停，continue 接着刷
+    after: str = "continue"         # 处理完一只以后：stop 停，continue 接着刷
     anyway: bool = False            # 今天没扫过图、还有没抓的，也照样开始，不再问
     ticket: str = ""                # 自己抓要的凭证：本人在界面上看过用卡的清单、点了同意才有，只能用一次（capture_plan.agree）
     raise_first: bool = False       # 出了特殊奇波先调高再抓。多半更难抓，所以默认就在打的那一档抓（docs/spec/capture.md）
     tiers: bool = True              # 要不要调大世界等级。新号地图左上角还没有那个按钮的写假：不读也不调
+    who: int = 0                    # 几号位上场打，1 到 3；0 是到了那里谁在场就谁打
 
     @property
     def kinds(self):
@@ -112,6 +133,7 @@ class Order:
 
     def text(self):
         names, then = "、".join(line.full for line in self.lines), "自己抓" if self.special == "capture" else "叫你来"
+        names += f"，{self.who} 号位上场" if self.who else ""
         if not self.tiers:
             return (f"打{names}，在{REGIONS[self.region]}{'的' + '、'.join(self.sites) if self.sites else ''}，不动大世界等级，出了特殊奇波{then}，"
                     f"最多 {self.hours:g} 小时，处理完一只以后{'停下' if self.after == 'stop' else '接着打'}")
@@ -190,7 +212,8 @@ def _checked(row):
                             ("most", lambda v: type(v) is int, "轮着去几处，要写个数"),
                             ("lines", lambda v: all(words((one.name, *one.codes)) and one.codes for one in v), "打哪几种，要写奇波的名字"),
                             ("sites", words, "只去哪几群，要写成「群落12」这样"), ("ticket", lambda v: isinstance(v, str), "用卡的凭证要写成字"),
-                            ("raise_first", lambda v: type(v) is bool, "先不先调高，要写要或者不要")):
+                            ("raise_first", lambda v: type(v) is bool, "先不先调高，要写要或者不要"),
+                            ("who", lambda v: type(v) is int and 0 <= v <= 3, "谁上场打，只能写 1、2、3 号位，或者 0：现在在场的")):
         if not fits(getattr(order, name)):
             raise ValueError(why)
     for bad, why in ((not order.lines, "还没选打哪种奇波"), (order.region not in REGIONS, f"「{order.region}」去不了，只能是{'、'.join(REGIONS.values())}"),
@@ -240,11 +263,31 @@ class Land:
     ground: object = None           # ExactGround，算要爬多高；没有就当平地
 
 
+def _bosses(task, region, data):
+    """首领的领地：(横, 竖, 半径)，世界米。"""
+    from src.kibo import boss_territory
+    from src.tasks.KiboRouteTask import TERRITORY_FILE
+    table = boss_territory.load(TERRITORY_FILE)
+    return [(*data.world(*xy), boss_territory.radius(table, region, xy)) for xy in task._boss_points(region)]
+
+
+def no_landing(task, region, data, spare=0.):
+    """哪里不许落。返回 where(横, 竖)，世界米：为什么不许，能落的是空串。首领领地外面再多留 spare 米。"""
+    from src.kibo import no_go
+    from src.kibo.boundary import inside
+    areas, bosses = no_go.zones(region, data.scale), _bosses(task, region, data)
+
+    def where(x, z):
+        at = data.pixel(x, z)
+        return ("那里在地图边界外面，过不去。" if not inside(region, *at, data.scale) else "那里被空气墙围着，飞不进去。" if no_go.walled_off(region, *at) else
+                "那里在城里，或者在不能飞的地方，不落。" if any(zone.contains(at) for zone in areas) else
+                "那里在首领的地盘里，过去会把首领惹过来，没有去。" if any(dist((x, z), boss[:2]) <= boss[2] + spare for boss in bosses) else "")
+    return where
+
+
 def plan_for(task, order, nav, state):
     """单子 → (计划, 这张图上往哪落)。缺资料、一处都不能去时抛 ValueError。"""
-    from src.kibo import boss_territory, no_go, snap, susu, teleport
-    from src.kibo.boundary import inside
-    from src.tasks.KiboRouteTask import TERRITORY_FILE
+    from src.kibo import snap, susu, teleport
     region = order.region
     source, book, rates = getattr(nav, "exact_source", None), hunt_plan.load(region), hunt_plan.load_rates()
     ground = source(region) if source else None         # 没开贴地飞行的时候连问法都没有
@@ -255,13 +298,7 @@ def plan_for(task, order, nav, state):
     if rates is None:
         raise ValueError("本机没有特殊奇波的概率资料，算不出打哪里划算。")
     data = ground.data
-    table, areas = boss_territory.load(TERRITORY_FILE), no_go.zones(region, data.scale)
-    bosses = [(*data.world(*xy), boss_territory.radius(table, region, xy)) for xy in task._boss_points(region)]
-
-    def shut(x, z):
-        at = data.pixel(x, z)
-        return (not inside(region, *at, data.scale) or no_go.walled_off(region, *at) or any(zone.contains(at) for zone in areas)
-                or any(dist((x, z), boss[:2]) <= boss[2] for boss in bosses))
+    bosses, shut = _bosses(task, region, data), no_landing(task, region, data)
     level = team_level() if order.low is None else None        # 用户自己选了档位的，不为多出几只往高调
     whole = hunt_plan.with_stands(book.spots, snap.table_for(region), data)
     where = [(at, _codes(s) - set(order.kinds)) for s in whole for at in s.stands or ((s.x, s.z, None),)]
@@ -375,9 +412,11 @@ def run(task, order, nav, state, fly):
         rounds = loop.run["rounds"]
         while (wait := loop.step()) is not None:
             task._stall.beat()
+            if why := only_runs(getattr(task, "_game_lang", None)):       # 开头没认出来、半路才认出是外服：读等级、开打都过不去，别再飞了
+                raise BackfillEnd(why)
             if loop.run["rounds"] > rounds:
                 rounds = loop.run["rounds"]
-                record.say(f"转完 {rounds} 圈。{loop.lap_text()}。{loop.status()}")
+                port.lap_done(rounds)
             if not consent.given(*HUNTING):
                 if loop.question is not None and loop.question.key == "keep":       # 收尾时问的「调不调回去」：收回了同意，就不再等他答，也不再替他动
                     loop.let_go(TAKEN_BACK)
@@ -390,12 +429,18 @@ def run(task, order, nav, state, fly):
             task.sleep(wait)
             if time.monotonic() - shown >= 5.:
                 shown = time.monotonic()
-                task.info_set("进度", loop.status())
+                port.progress()
     except ENOUGH as error:
         port.enough(error)
         loop.step()
+    except Exception as error:                      # 流程自己的错它自己接得住，这是外面这一圈断的。扔给框架的话，玩家看到的是一句英文，不知道还有一只特殊奇波在等他（2026-12-24）
+        loop.crash(error)
+        return f"{BROKEN}，停下了"
     finally:
-        port.close()
+        try:
+            port.close()
+        except Exception:                           # 助手断了，键松没松说不准，助手自己隔一会儿没消息也会松。后面的还得收拾完
+            logger.exception("打群落收场的时候，快手没收好")
         record.close()
         task.hunt = None
         task._run_summary.maps.clear()              # 路上看到的已经记进记录簿了；留着的话，收尾会当成跑图没跑完来说
@@ -441,14 +486,17 @@ class Record(play.Diary):
     def t(self):
         return round(self.clock() - self.began, 2)
 
+    @beside_the_point
     def row(self, **fields):
         super().row(**{"t": self.t(), **fields})
 
+    @beside_the_point
     def picture(self, frame, t):
         self.pictures += 1
         if self.pictures <= MANY or self.pictures % 10 == 0:
             super().picture(frame, t)
 
+    @beside_the_point
     def say(self, text):
         self.row(say=text)
         self._put(partial(self._tell, f"{datetime.now(BEIJING):%H:%M:%S} {text}\n"))
@@ -457,6 +505,7 @@ class Record(play.Diary):
         with (self.folder / "hunt.md").open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(line)
 
+    @beside_the_point
     def look(self, phase, look, frame):
         """每一眼看到什么，变了才写；图也是，最多两秒一张，一直没变的十秒一张。"""
         t = self.t()
@@ -565,6 +614,7 @@ class RouteHands(_Hands):
 
 class HuntPort:
     """hunt_loop.Port 的每一样，写在 docs/spec/hunt.md 的表里。看不清的一律填「?」或 None，绝不能填成没有。"""
+    ring = hunt_plan.LAND_NEAR_M, hunt_plan.LAND_FAR_M           # 落在离它们多近到多远
 
     def __init__(self, task, nav, state, fly, plan, land, *, order, record, told=lambda: False, level=None, hands=None, wings=None,
                  senses=None, marks=None, clock=time.perf_counter, purse=None, arms=None):
@@ -587,8 +637,10 @@ class HuntPort:
         self.seen_t = self.ui_at = self.got_at = -math.inf
         self.eyes, self.sentry = self.senses.reader(), self.senses.watch(told, keep=False)
         self.known = {mark["id"] for mark in self._today() or ()}   # 开刷之前就标过的
+        self.hinted = set()                                         # 打的时候弹过提示的是哪几种话，一趟一种只弹一次
         self.said, self.passed = [], []                             # 告诉过流程的特殊奇波都在哪；为它掉过一次头的，飞着的时候不再拦
         self.edge, self.fresh, self.edge_at, self.waiting = 0, None, -math.inf, False
+        self.apart = False                                          # 这一回只能停在特殊奇波几十米外
         self.off_at = self.blow_at = -math.inf                      # 上一次自己下坐骑、挥最后一刀是几时
         self.aim = self.stood = None                                # 还没转过的时候镜头朝哪边；落地时人在哪
         self.aim_at = -math.inf                                     # 上面那个方向是什么时候记的
@@ -605,6 +657,18 @@ class HuntPort:
             self.enough(error)
             return self._blur()
         except work.Halted:                         # 认字的时候被叫停了，任务自己马上会停
+            return self._blur()
+
+    def peek(self):
+        """停着等用户的时候看一眼：只看，不碰键鼠，那一问也照样挂着。整个软件暂停着的时候取画面会一直卡到继续，停止都听不见，所以不看。"""
+        if _paused(self.task):
+            return None
+        try:
+            return self._glance()[0]
+        except ENOUGH as error:
+            self.enough(error)
+            return self._blur()
+        except work.Halted:
             return self._blur()
 
     def enough(self, error):
@@ -630,7 +694,7 @@ class HuntPort:
         keen = self.loop.phase in ("watch", "fight") or self.quick is not None and self.loop.phase in ("leave", "clean")
         if self.waiting:
             self.waiting = False
-            self.task.info_set("等你回答", "")
+            self._card("等你回答", "")
             self.afresh()
         mine = self.loop.run["special"]
         if mine and mine["place"] and not mine.get("guess") and not self._heard(dict(zip("xz", mine["place"]))):
@@ -670,7 +734,47 @@ class HuntPort:
     def notify(self, text):
         self.record.say(text)
         loud = self.loop.run["special"] or self.loop.held or self.loop.phase == "done"     # 跳过一处、调好了档，只写进日志
-        self.task.log_info(f"打群落：{text}", notify=bool(loud))
+        self._log(f"打群落：{text}", bool(loud))
+
+    @beside_the_point
+    def _log(self, text, notify):
+        self.task.log_info(text, notify=notify)
+
+    @beside_the_point
+    def _hint(self, key, text):
+        """打的时候要让用户知道的一句。down 单子上写的那一位倒下了，weak 血太少，absent 叫了没上来，doubt 没敢换：每一处都记，提示一种只弹头一次；slow 打得太慢：一趟只说一次。"""
+        if (again := key in self.hinted) and key == "slow":
+            return
+        self.hinted.add(key)
+        self.record.say(text)
+        self._log(f"打群落：{text}", not again)
+
+    @beside_the_point
+    def _card(self, key, text):
+        self.task.info_set(key, text)
+
+    @beside_the_point
+    def progress(self):
+        self.task.info_set("进度", self.loop.status())
+
+    @beside_the_point
+    def lap_done(self, rounds):
+        self.record.say(f"转完 {rounds} 圈。{self.loop.lap_text()}。{self.loop.status()}")
+
+    @beside_the_point
+    def _told_him(self):
+        """问到这一只了，就算说过了：他答完「抓到了」，标记还新着，不能又当成刚冒出来的再问一遍、多数一只。
+        还说不出它在哪的，看眼前是不是正好只有一个新标记：是就先把真位置告诉流程，照那里封，再记成说过；有两个的分不清是哪只，都留着。"""
+        if (mine := self.loop.run["special"]) is None:
+            return
+        if mine["place"] and not mine.get("guess"):
+            self.said.append(tuple(mine["place"]))
+            return
+        now, here = self.marks.clock(), self._at()
+        near = [(mark["x"], mark["z"]) for mark in self._new() if now - mark["last"] <= SEEN_S and here is not None and dist(here, (mark["x"], mark["z"])) <= SEEN_M]
+        if len(near) == 1:
+            self.loop.placed(near[0])
+            self.said += near
 
     def ask(self, question):
         self._put_down()
@@ -679,16 +783,17 @@ class HuntPort:
             return
         text = f"{question.text}（{' / '.join(question.options)}）"
         self.waiting = True
+        self._told_him()
         self.record.say(f"等用户回答：{text}")
-        self.task.info_set("等你回答", text)
-        self.task.log_info(f"打群落：{text}", notify=True)
+        self._card("等你回答", text)
+        self._log(f"打群落：{text}", True)
 
     def save(self, doc):
         Store(STATE).save(doc)
 
     def close(self):
         self._put_down()
-        self.task.info_set("等你回答", "")
+        self._card("等你回答", "")
 
     def cross(self):
         """人在另一张图：世界等级是各图各调的，得先过去再读。到了、路上看到了特殊奇波、用户叫停，都返回空串，由流程接着办。"""
@@ -732,11 +837,12 @@ class HuntPort:
     def _go(self, place, spot=""):
         """去一群旁边，或者一只特殊奇波旁边：飞过去、落下来、下坐骑、站稳，自己的奇波收好。已经站在旁边就不飞。"""
         why = self._beside(place, spot) or ("" if self._kibo_in() else KIBO_OUT)
-        return Result(not why, note=why)
+        return Result(not why, "far" if self.apart and not why else None, why)
 
     def _beside(self, place, spot):
-        """到了旁边返回空串，没到返回为什么。"""
+        """到了旁边返回空串，没到返回为什么。旁边没有平地、只能停在远处的，记在 apart。"""
         self._put_down()
+        self.apart = False
         group = next((s for s in self.plan.spots if s.key == spot), None)
         stands = self._stands(group) if group else ((*place[:2], None),)
         here = self._here()
@@ -744,8 +850,11 @@ class HuntPort:
             return ""
         if group is None:
             place, _ = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd)
+            if place is None and self.order.special != "capture":        # 只是停在旁边叫人来，不用走到它跟前：远一点也比把人丢在几百米外强。自己抓的要走过去，照旧交给用户
+                place, _ = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, far=WIDE_M, walk=False)
+                self.apart = place is not None and dist(place, stands[0][:2]) > hunt_plan.LAND_FAR_M
             if place is None:
-                return "它旁边没有能落脚的平地"
+                return "它旁边没有能落脚的平地，请你自己过去"
         self.sentry = self.senses.watch(self.told, keep=False)
         why = self._fly(place, "第 {}/{} 处「{}」".format(*self.loop.at, group.name) if group else "特殊奇波旁边")
         return why or self._land(place, stands)
@@ -769,8 +878,24 @@ class HuntPort:
             return Result(True)                     # 骑着就没有人在追
         self.task._recall_kibo()                    # 收不回来也照样跑开
         if self.quick is None and (why := self._take_up()):
-            return Result(False, note=why)
-        return Result(self.fight.retreat())
+            return Result(False, HANDS, why)
+        gone, seen = self.fight.retreat(), self.fight.lookout.sure
+        if gone:
+            return Result(True, seen=seen)
+        if why := self.quick.stopped():             # 跑到一半手被收走了：付费的字、游戏不在最前面。不是跑不开
+            return Result(False, HANDS, why, seen)
+        return Result(False, self.fight.pinned, seen=seen)
+
+    def _escape(self, place):
+        """跑不开，或者说不准甩开没有：先传送，再飞到那里上空，骑着停住。打着的时候大地图照样打得开、传得走（12-19 实机，首领战里两回）。
+        传走了、没飞到的也算走成了。"""
+        self._put_down()
+        self.task._hold_forward(False)
+        before, self.task._backfill_relocate = self._at(), True
+        why = self._fly(place, "先离开这里")
+        here = self._at()
+        away = not why or self.state().mounted is True and not self._afoot() and self.wings().riding() is not False or before and here and dist(before, here) > LEASH_M
+        return Result(bool(away), note=why)
 
     def _locate(self):
         """大地图上不标远处的特殊奇波（special-kibo.md），所以拿定位线程今天标过的，去掉已经告诉过流程的。"""
@@ -789,23 +914,38 @@ class HuntPort:
             return Result(False, "untouched", str(halt))
         if _paused(self.task):                      # 界面上的「暂停」停的是任务，流程还不知道：替它记上，继续以后接着抓这一只
             self.loop.pause()
+        if end.how in ("caught", "gone"):
+            self._tell_mark(place, end.how, end.why or "软件用星结卡抓过它。")
         over = not self.task.enabled or kicked.held() is not None
         return Result(True, {**asdict(end), "over": over}, end.why)          # 点了停止的、号被退出来的，也先把账交回去：用掉几张、抓到没有都在里面。下一眼就整趟停下
 
-    def over(self, target):
-        """用户自己把它抓到了：用卡的账上，同一处以后再出来的从头数。"""
-        if self.purse is not None:
+    def over(self, target, place):
+        """用户自己把它抓到了：用卡的账上，同一处以后再出来的从头数；它那条标记也写明。没用过卡的 target 空着，不知道在哪的 place 是空的。"""
+        self._tell_mark(place, "caught")
+        if self.purse is not None and target:
             self.purse.over(target)
+
+    def _tell_mark(self, place, how, text=""):
+        """世界米 place 那里的一只怎么样了，写在它的标记上，「发现」里就看得到。text 空着是用户说的。15 米和 capture_hands.for_hunt 认同一只的一样。"""
+        try:
+            far, id = min(((dist((mark["x"], mark["z"]), place), mark["id"]) for mark in self._today()), default=(math.inf, "")) if place else (math.inf, "")
+            if far <= 15.:
+                self.marks.note_catch(id, how, text) if text else self.marks.say(id, how)
+        except TROUBLE:                             # 存档一时写不进去，账和流程照走
+            logger.warning("这一只怎么样了，没记到标记上", exc_info=True)
 
     def weigh(self, high):
         """调到第 high 档再抓，把握还够不够，加上两边的好处坏处一句话。缺资料就当不够，也没有话。"""
         from src.kibo.channel import knowledge
-        spot = min(self.plan.spots, key=lambda spot: dist(spot.where, self.loop.run["special"]["place"]))        # 它是在哪一群旁边冒出来的
-        code = next((code for code, _ in spot.members if code in self.order.kinds), "")
         try:
+            spot = min(self.plan.spots, key=lambda spot: dist(spot.where, self.loop.run["special"]["place"]))        # 它是在哪一群旁边冒出来的
+            code = next((code for code, _ in spot.members if code in self.order.kinds), "")
+            only, vague = self.purse.named(code, catch_skips.could_be(self.loop.run["special"].get("kind"))) if self.purse is not None else ("", "")
+            if vague:                               # 该用他指定的哪种卡还说不准，算不出把握
+                return False, ""
             tiers = (knowledge.world_tier(self.plan.region, 0, spot.site).get("data") or {}).get("tiers") or ()
-            return capture_plan.weigh(capture_plan.load(), code, tiers, self.plan.region, capture_plan.rules(self.task.config), self.loop.tier, high)
-        except TROUBLE:
+            return capture_plan.weigh(capture_plan.load(), code, tiers, self.plan.region, capture_plan.rules(self.task.config), self.loop.tier, high, only=only)
+        except Exception:                           # 只是一句好处坏处，算不出来就不调高
             logger.warning("算不出调高以后好不好抓", exc_info=True)
             return False, ""
 
@@ -836,15 +976,17 @@ class HuntPort:
             on_foot = SimpleNamespace(region=here.region, located=True, x=here.x, y=here.y, mounted=False)      # 刚下来的时候定位那边还说骑着
             task._mark_teleport_ground(on_foot, scan=False)     # 站在地上，不管刚才走了多远：高度从脚下的地面算起
         vars(task).pop("_backfill_blocked", None)   # 补飞受阻过的地方那一套不再去。这里同一处要来很多回，每回都重新试
-        x, y = self.data.pixel(*place)
         t, since = self.record.t(), self.clock() - self.blow_at
         task._face_first = (at := self._here()) is None or hunt_plan.flat(self.data, at)       # 打的时候、传送以后，镜头和身子都不在一个方向。坐骑一出来朝的是身子那边，小地图箭头也是，起飞前照它转向会兜个大弯（12-23 实机，最多白飞四十多米）：召之前先对齐
-        if direct := self._direct(place):
-            self._spring(place)
+        way, direct = self._way(place)
+        direct = direct and not vars(task).get("_backfill_relocate")          # 说死了先传送的，从这里起飞要升多高就不算数了
+        if direct:
+            first = way[0] if isinstance(way, list) else way
+            self._spring(self.data.world(first.x, first.y))             # 中间有拐弯的，先往拐弯那里去
         self.off_at = -math.inf                     # 这就骑上去了，不能再当站着
         with self._watching() as cut:
             try:
-                ok, why = self.fly(self.plan.region, Waypoint(x, y, mount=True), label, direct)
+                ok, why = self.fly(self.plan.region, way, label, direct)
             except LaunchPaused as hold:
                 if "饱腹" not in str(hold):
                     raise
@@ -880,6 +1022,10 @@ class HuntPort:
         """人就在大世界里，没有开着付费画面。起飞前的检查只看整屏有没有那些字，分不出是任务栏里的。"""
         frame = self.task._new_frame(.6)
         return frame is not None and self.senses.scene(self.hands, frame) == "world"
+
+    def _way(self, place):
+        """(飞的那边要的航点, 是不是从这里直接飞)。"""
+        return Waypoint(*self.data.pixel(*place), mount=True), self._direct(place)
 
     def _direct(self, place):
         """从这里直接飞，还是先传送：哪样快选哪样。认不出位置、看不出骑没骑的先传送，落地以后重新定高度。"""
@@ -955,6 +1101,7 @@ class HuntPort:
         base = self.data.surface.at(*place)
         way = Approach(self.data.pixel(*place), base + HOVER_M, self.data.scale, wings.seconds, REACH_M)
         yaw, last, lost, climbs, bumped = wings.yaw(), None, 0, 0, False
+        wings.gave_up()                             # 路上留下的不算
         for _ in range(STEPS):
             self._go_on()
             self.aim = yaw
@@ -1001,12 +1148,14 @@ class HuntPort:
                     if (on := wings.touched()):             # 高度认错一层的，照推算还差十几米，人早就踩在地上了
                         return True
                     bumped = bool(hit) and on is False
+                if wings.gave_up():                     # 导航说了「人卡住了，换地方」。飞的时候主循环会听，这里不听的话，每两秒再试一次，走完步数才停
+                    raise work.Halted("按了升降键，人没动，没有落下去")
             wings.sleep(CALM_S)
         raise work.Halted("绕来绕去，没停到落点上空")
 
     def _fits(self, here, stands):
         """就在这里落行不行：和挑落点时一样的规矩，脚下还要更平一点（定位会差一两米）。"""
-        spot, rough = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, here=here)
+        spot, rough = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, here=here, near=self.ring[0], far=self.ring[1])
         return spot is not None and rough <= hunt_plan.FLAT_M + .5
 
     def _lower(self, wings, bumped=False):
@@ -1084,16 +1233,23 @@ class HuntPort:
             new, here = self._new(), self._at()
             self.fresh = self._near(new)
             self.edge = sum(here is None or dist(here, (mark["x"], mark["z"])) > SEEN_M for mark in new)
-        except TROUBLE:
+        except ENOUGH:
+            raise
+        except Exception:                           # 说不准有没有新的，都填看不清：那就不打
             logger.warning("今天的标记读不出来", exc_info=True)
             self.edge = self.fresh = None
 
+    @beside_the_point
     def _note_special(self):
-        """看准了一只：记进记录簿。"""
-        try:
-            self.task._check_kibo(self.state(), SimpleNamespace(name="反复打一种奇波"))
-        except TROUBLE:
-            logger.warning("这只特殊奇波没记进记录簿", exc_info=True)
+        """看准了一只：记进记录簿。记不进去也不耽误停手、叫人。"""
+        self.task._check_kibo(self.state(), SimpleNamespace(name="反复打一种奇波"))
+
+    @beside_the_point
+    def _which(self, fresh):
+        """看到的是哪一只：(在哪, 是不是今天开刷以前就标过的)。标记读不出来也还是看到了，只是说不出在哪。"""
+        marks = self._today()
+        place = fresh or self._near(marks)
+        return place, any(mark["id"] in self.known and (mark["x"], mark["z"]) == place for mark in marks)
 
     # ---- 平常的一眼 ----
 
@@ -1131,9 +1287,7 @@ class HuntPort:
         place, old, fresh = None, False, self.fresh if self.fresh is not None and not self._heard(dict(zip("xz", self.fresh))) else None
         if says == play.FOUND or fresh is not None:
             icon = far = SOME
-            marks = self._today()
-            place = fresh or self._near(marks)
-            old = any(mark["id"] in self.known and (mark["x"], mark["z"]) == place for mark in marks)
+            place, old = self._which(fresh) or (fresh, False)
         elif says != play.NONE:
             icon = far = UNSURE
         else:
@@ -1189,7 +1343,7 @@ class HuntPort:
                                count=count, exact=len(spot.stands) == count,          # 刷新点有几个就是几只，不会多出来
                                goals=[partial(self._ahead, post, sure=True) for post in posts], clear=self._clear, post=self._post,
                                homes=[partial(self._ahead, at[:2]) for at in self._stands(spot)],
-                               badges=[self.badges[name] for name in ours] or None, arms=self.arms,
+                               badges=[self.badges[name] for name in ours] or None, arms=None if self.order.who else self.arms, who=self.order.who, tell=self._hint,
                                tall={SPECIES[code][0]: metres for code, metres in self.tall.items() if code in SPECIES})
         self.ui_at = self.clock()
         return ""
@@ -1251,7 +1405,7 @@ class HuntPort:
                 fight.release()
             finally:
                 quick.__exit__(None, None, None)
-            self.task.info_set("正在做", "")            # 快手写着「正在打」，收起来就不是了
+            self._card("正在做", "")                    # 快手写着「正在打」，收起来就不是了
             if fight.struck_at is not None:
                 self.blow_at = fight.blow[0]
                 self.record.say(f"第 {self.number} 场「{self.name}」：一共看到 {fight.most} 只，数出来打倒 {min(fight.tally.kills, self.room)} 只，"

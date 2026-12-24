@@ -166,7 +166,7 @@ def _paid(v):
     fine += ("￥", "¥") if any(map(v.match, s.SCENES["kibo_new"].marks)) else ()                         # 奇波介绍页上的小图标偶尔认成它，单独一块、没带数字
     names = [name for name in v.priced if name not in fine]
     text = "".join(names)
-    card = (_any(s.CLAIM_HINT, text) or "月卡" in text and _any(("今日奖励", "每日奖励", "空白处关闭"), text)) and "前往" not in text
+    card = (_any(s.CLAIM_PAGE, text) or "月卡" in text and _any(("今日奖励", "每日奖励", "空白处关闭"), text)) and "前往" not in text
     free = ("月卡", "订阅", "飞信订约") if card else ()         # 每天领取的那一屏，不是购买
     hits = [word for word in s.PAID if word not in free and word in text]
     if PRICE.search("\n".join(names)) or PRICE.search(text):    # 价格可能被拆成「6」「元」两个框

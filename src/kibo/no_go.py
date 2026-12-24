@@ -50,10 +50,52 @@ def definitions(region):
     return [*areas, *outer_buildings(region), *_air_walls(AIR_WALLS).get(region, ())]
 
 
+@lru_cache(maxsize=2)
+def _pockets(path):
+    """{图: [(一圈围墙, 左, 上, 右, 下)]}：跑图每一拍都要问，先换算好。"""
+    rings = {region: [np.array(area["polygon"], np.float32) for area in areas] for region, areas in _air_walls(path).items()}
+    return {region: [(ring, *ring.min(0).tolist(), *ring.max(0).tolist()) for ring in found] for region, found in rings.items()}
+
+
+def pocket(region, x, y):
+    """这一点在哪一块空气墙围住的地方里：从 1 数，哪一块都不在是 0。"""
+    for k, (ring, left, top, right, bottom) in enumerate(_pockets(AIR_WALLS).get(region, ()), 1):
+        if left <= x <= right and top <= y <= bottom and cv2.pointPolygonTest(ring, (float(x), float(y)), False) >= 0:
+            return k
+    return 0
+
+
+def pockets(region, wanted, xs, ys):
+    """一格一格问：xs 列、ys 行的每一点在 wanted 里的哪一块，都不在是 0。"""
+    out = np.zeros((len(ys), len(xs)), np.uint8)
+    for k in wanted:
+        _, left, top, right, bottom = _pockets(AIR_WALLS)[region][k - 1]
+        for j in np.flatnonzero((ys >= top) & (ys <= bottom)):
+            for i in np.flatnonzero((xs >= left) & (xs <= right)):
+                if pocket(region, xs[i], ys[j]) == k:
+                    out[j, i] = k
+    return out
+
+
+def hidden(there, here):
+    """围墙里的地方，人不在同一块里就不算看过：隔着石头，小地图画不画图标没核实过。there、here 是 pocket 给的，there 可以是一整个数组。
+    扫没扫到（swept.py、coverage.py）、是不是看错了（kibo_marks.judge）、从哪看得到（teleport.lookout）都照这一条。"""
+    return (there != 0) & (there != here)
+
+
+def within(region, start, goal):
+    """从 start 往 goal 走，最远到哪还在 start 那一块围墙里。"""
+    here = pocket(region, *start)
+    for share in np.linspace(1., 0., 41).tolist():
+        at = start[0] + (goal[0] - start[0]) * share, start[1] + (goal[1] - start[1]) * share
+        if pocket(region, *at) == here:
+            return at
+    return start
+
+
 def walled_off(region, x, y):
     """这一点是不是在空气墙围住、飞不进去的地方里。"""
-    return any(cv2.pointPolygonTest(np.array(area["polygon"], np.float32), (float(x), float(y)), False) >= 0
-               for area in _air_walls(AIR_WALLS).get(region, ()))
+    return pocket(region, x, y) > 0
 
 
 def outer_buildings(region):

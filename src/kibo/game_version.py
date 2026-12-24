@@ -11,7 +11,8 @@ import re
 import time
 from pathlib import Path
 
-STORE = Path(__file__).resolve().parents[2] / "user_data" / "game_version.json"
+STORE = Path(__file__).resolve().parents[2] / "user_data" / "game_version.json"      # 只记国服的
+SERVER = STORE.with_name("game_server.json")            # 上回在画面上认出是哪个服、哪几个程序是外服的。一直是国服的不写
 PACKAGE = "raw_streaming_package"      # 地形、碰撞、配置表都在这个包里
 _NAME = re.compile(rf"^\d+_{PACKAGE}_(\d+)\.bytes$")
 # 游戏小更新，地图没动：新版本号 → 我们的数据是照哪一版做的。逐个文件比过地形、碰撞、导航和配置表才许写进来
@@ -45,6 +46,43 @@ def note(game_exe, store=None):
         return version
     except Exception:
         return None
+
+
+def _servers():
+    try:
+        data = json.loads(SERVER.read_text(encoding="utf-8"))
+        return data["lang"], {str(one) for one in data["foreign"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, set()
+
+
+def server():
+    """上回在画面上认出来的是哪个服：ja、zh-TW、zh-CN。没碰到过外服的是 None。"""
+    return _servers()[0]
+
+
+def foreign(game_exe):
+    """这个程序在画面上认出过是外服的。台服的程序名可能和国服一样，光看名字分不开。"""
+    return str(game_exe).lower() in _servers()[1]
+
+
+def met(lang, game_exe=""):
+    """在画面上认出了是哪个服。认错过、刚才把外服的版本号当成国服的记下了，一并去掉。出任何问题都不影响跑图。"""
+    try:
+        was, known = _servers()
+        path, home = str(game_exe).lower(), lang == "zh-CN"
+        same = Path(path).name == "azurpromilia.exe"        # 程序名和国服一样的才会记错。日服有自己的名字，这时拿到的多半是另外装着的国服
+        now = known - {path} if home else known | {path} if lang == "zh-TW" and same else known
+        if (lang, now) == (was, known) or home and was is None and not known:
+            return
+        SERVER.parent.mkdir(parents=True, exist_ok=True)
+        temp = SERVER.with_name(SERVER.name + ".tmp")
+        temp.write_text(json.dumps({"lang": lang, "foreign": sorted(now)}, ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, SERVER)
+        if path in now - known:             # 记下来的那一条多半就是它的；国服另外装着的话，下一眼会补记
+            STORE.unlink(missing_ok=True)
+    except Exception:
+        return
 
 
 def same(version):

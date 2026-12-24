@@ -77,6 +77,15 @@ class GamePinTests(unittest.TestCase):
         with Image.open(BytesIO(lan.pin_png(key, window.pin_style()))) as image:
             self.assertEqual(image.tobytes(), render.pin("宝箱").tobytes())
 
+    def test_done_still_looks_done_without_the_pin_files(self):
+        """小图标不随软件带了。自己标的点打完勾，画出来还得是勾，不能和没打勾的一个样。"""
+        white = lambda image: {(x, y) for x in range(21) for y in range(21) if min(image.getpixel((x, y))[:3]) > 235}
+        with patch.object(render, "ICONS", self.root / "没有"):
+            render.pin.cache_clear()
+            self.addCleanup(render.pin.cache_clear)
+            todo, done = (white(render.pin("自定义标记", one, "legacy")) for one in (False, True))
+        self.assertTrue(done - todo and todo - done)
+
     def test_bundle_member_and_image_validation(self):
         prefix = "maps/poi/icons/game/"
         for name in ("mapnode_playable_01.png", "build_hud_repair.png"):

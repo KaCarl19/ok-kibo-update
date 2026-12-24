@@ -76,6 +76,7 @@ class Head:
     reads: int = 0
     read_at: float = -math.inf
     asked: int = 0                  # 为它按过几次锁定
+    asked_at: float = math.inf      # 旁边有单子外的，从什么时候起等着认准它的名字再锁
     out: bool = False               # 够不着、字一直认不出来：不去管它了
     puzzled: float = 0.             # 对着它、字还没认出来，一共花了多久；上一次是什么时候
     puzzled_at: float = -math.inf
@@ -389,6 +390,8 @@ class Heads:
         for k, (tag, way) in enumerate(zip(tags, ways)):
             x = tag.x + 22 * tag.size
             if (head := whose.get(k)) is not None:
+                if t - head.seen > .5 or head.seen < self.at and math.dist((head.x, head.y), (x, tag.y)) > 160:         # 不见了一阵，或者漏看一眼、再露出来已经挪了一大截：可能是另一只正好在这里冒出来，上面写没写 SPECIAL 从头看
+                    head.clean = 0
                 head.way, head.x, head.y, head.seen, head.pan = way, x, tag.y, t, pan
             else:
                 kept.append(head := Head(way, x, tag.y, t, t, pan))

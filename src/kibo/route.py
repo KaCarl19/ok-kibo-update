@@ -16,8 +16,10 @@ from statistics import mean, median, quantiles, stdev
 from dataclasses import dataclass, field
 from pathlib import Path
 from apmap.bsm.locator import TRACK_SCORE
+from src.kibo.climb_budget import LEAST_M
 from src.kibo.coverage import HeightBound
 from src.kibo.exact_follow import ExactFollow
+from src.kibo.flight_rates import Hold
 
 
 @dataclass
@@ -740,7 +742,8 @@ class TouchProbe:
                 if key in book.scanned:
                     continue
                 x, y = x-a[0], y-a[1]
-                if 0 <= x*dx+y*dy <= limit and abs(x*dy-y*dx)*sample.m_per_px <= width:
+                if (0 <= x*dx+y*dy <= limit and abs(x*dy-y*dx)*sample.m_per_px <= width
+                        and not book.behind(key, (sample.x, sample.y))):       # 隔着空气墙的，降下去、点了地也看不到
                     return True
         return False
 
@@ -800,6 +803,12 @@ def measured_hold(nav):
     return take() if take is not None else None
 
 
+def count_height(nav, metres):
+    """不照真实地形飞的升降，也记进「同一处一共升了多少」；落地探测等替身对象不记。"""
+    if (budget := getattr(nav, "climb_budget", None)) is not None:
+        budget.add(Hold(metres, False, None))
+
+
 def hover_gain(nav):
     """停下原地爬升相对设置速度的倍数：贴地档回放按实测 1.5，其余不变（审查 2026-12-22：补飞是普通跑图，
     起飞秒数按设置速度算，不能按 1.5 倍记账）。只读属性，落地探测等替身对象也能用。"""
@@ -830,6 +839,8 @@ OWNER_BOSS_PAYBACK_S = 1.5  # 离开首领范围后最多补回的下降秒数
 OWNER_WALL_LIFTS = 3       # 同一航点最多抬几次
 OWNER_LOST_RESTART_S = 12.  # 回放丢定位这么久才重启定位线程
 OWNER_LOST_SECONDS = 40.   # 回放丢定位这么久才按被困处理
+LOST_BEAT_S, LOST_BUSY_S = 3., 10.      # 丢着定位时，一拍超过这么久就是画面停住了；这一拍自己放平镜头、原地升过的，按长的算
+LOST_FROZE_S = 150.        # 画面停住的时间不算迷路，一次丢定位最多扣这么多，再久照样按被困处理
 OWNER_SETTLE_YIELD_DOWN_S = 1.5  # 前方 60 米内有这么长的主人下降，偏高修正让路（交给主人的下降）
 OWNER_LOST_LIFT_S = 7.     # 重新定位前先悬停，画面刷新且上次抬升确有回应才可再试
 OWNER_REPRESS_S = .3       # 重按前进的松键时间计入首次顶住等待
@@ -1951,6 +1962,7 @@ class Navigator(ExactFollow):
         self.avoidance = avoidance
         self.marker = marker
         self.flight, self.descend, self.status = flight, descend, status
+        self.stand = lambda key="": None  # 停在原地等的每一拍说一声在等什么（standing.WHY），又飞起来了传空的
         self.initial_denial = False
         self.leave_city = leave_city
         self.wall_sample = wall_sample
@@ -2023,6 +2035,7 @@ class Navigator(ExactFollow):
             self._hit_spots = dict.fromkeys(self._hit_spots, True)
             self.cloud_hold_until = -math.inf
             self.cloud_seconds = 0.
+            self.climb_budget.clear()
         self.climb_grace = -math.inf
         # 有录制升降操作的路线：高度完全按主人的按键回放，自动测高/下探/地形爬升都关掉。
         self.owner_replay = bool(route.actions) or bool(getattr(route, "replay", False))  # GPT：续跑切片可能没有按键，仍需沿用原路线的回放导航。
@@ -2113,7 +2126,8 @@ class Navigator(ExactFollow):
                             self.log("回放：连续受阻且测高偏高，跳过额外 30 米爬升")
                         elif self.climb and self.state().mounted is True:
                             self.log("连续两个航点受阻，爬高约 30 米后重试")
-                            self._climb(30 / ((self.flight.up if self.flight else 8.) * hover_gain(self)), hover=True)
+                            if seconds := self._climb_ration(30 / ((self.flight.up if self.flight else 8.) * hover_gain(self))):
+                                self._climb(seconds, hover=True)
                             # 重试穿越障碍时保留爬升余量；云层紧急下降仍由 _point 处理。
                             self.descent_ready = self.clock() + 15
                             result = self._point(route, point, following, False, visit)
@@ -2183,6 +2197,7 @@ class Navigator(ExactFollow):
             track.descended(held, rate=CRUISE_DESCENT_MPS if cruise else None)
             self._owner_moved_t = self.clock()
         if self.flight and self.flight.grounded == grounded:
+            count_height(self, -held * (CRUISE_DESCENT_MPS if cruise else self.flight.down))
             booked = max(0., held - DESCENT_LAG) if lagged else held
             self.flight.terrain_credit = max(0., self.flight.terrain_credit - booked * self.flight.down)
             self.flight.integrate(-booked)
@@ -2216,6 +2231,8 @@ class Navigator(ExactFollow):
                     self.flight.shift(hold.metres)
                     self.last_climb_m = max(0., hold.metres)
                 return rose and held >= .9*duration
+            if airborne:
+                count_height(self, held * (self.flight.up if self.flight else 8.) * (hover_gain(self) if hover else FORWARD_CLIMB_GAIN))
             if track is not None and airborne and rose:
                 # 按住前进时爬升约是原地的 1.5 倍（FORWARD_CLIMB_GAIN）；按 1 倍记，一段下来推算比画面低六七十米（实跑 2026-12-22）
                 track.climbed(held * (hover_gain(self) if hover else FORWARD_CLIMB_GAIN))
@@ -2232,6 +2249,29 @@ class Navigator(ExactFollow):
             self.climb_grace = self.last_climb_end + 2
             self.route_event("climb_end", *self.last_route_position)
 
+    def _climb_ration(self, seconds, xy=None, hover=True, fresh=True):
+        """顶住了、看见前面有崖，升以前问：同一处还能按几秒（climb_budget），这一处升够了是 0。
+        fresh：没开过头的，从这里开头；假的只问以前开过的。"""
+        ground, scale = self._exact(), getattr(self, "owner_scale", None)
+        if xy is None:
+            last = getattr(self, "_owner_xy" if ground is not None else "last_route_position", None)
+            xy = last and last[-2:]
+        if not xy or not scale:
+            return seconds
+        if fresh:
+            self.climb_budget.begin(xy, scale, None if ground is None else self._exact_short(ground, *xy))
+        left = self.climb_budget.left(xy)
+        if left == math.inf:
+            return seconds
+        if ground is not None and hover:
+            most = self._exact_ration(seconds, xy)
+        else:
+            most = 0. if left < LEAST_M else left / ((self.flight.up if self.flight else 8.) * (hover_gain(self) if hover else FORWARD_CLIMB_GAIN))
+        if not most and not self.climb_budget.told:
+            self.climb_budget.told = True
+            self.log(f"在这里已经升得够多了（{xy[0]:.0f}, {xy[1]:.0f}），不再升，换个走法")
+        return min(seconds, most)
+
     def _hold_hit_floor(self, region, xy, scale):
         flight = self.flight
         for spot, armed in self._hit_spots.items():
@@ -2246,6 +2286,9 @@ class Navigator(ExactFollow):
 
     def _recovery_climb(self, region, duration=1.5):
         # 原有的 1.5 秒悬停爬升同时用于观察上方净空，仍按原方式记账。
+        duration = self._climb_ration(duration)
+        if not duration:
+            return
         before = climb_view(self.frame()) if self.frame else None
         completed = self._climb(duration, hover=True)
         added = 0
@@ -2254,7 +2297,8 @@ class Navigator(ExactFollow):
                 fix = self.state()
                 if not fix.located or fix.region != region or fix.mounted is not True:
                     break
-                if not self._climb(5. / (self.flight.up if self.flight else 8.), hover=True, check_rise=True):
+                more = 5. / (self.flight.up if self.flight else 8.)
+                if self._climb_ration(more) < more or not self._climb(more, hover=True, check_rise=True):
                     break
                 added += 5
         self._detour_event("退出加高", extra_climb_m=added)
@@ -2403,12 +2447,37 @@ class Navigator(ExactFollow):
         pressed_static_since = None
         frozen, last_raw = 0, None
         straight = False
-        while self.clock() < deadline_hard and (self.clock() - started < 180 or self.clock() - self.last_restart < 18):
+        beat, usual, spare = entered, LOST_BEAT_S, 0.            # 上一眼的时刻、到这一眼最多该多久、画面停住的时间还能扣多少
+
+        def thawed():
+            """丢着定位时游戏自己停了一阵：人没动，也没有画面可认。这一段从每个「多久了」里扣掉，不然画面一回来就当成困住了、或者马上盲升。"""
+            nonlocal beat, usual, spare, lost, started, deadline_hard, blind_forward, pin, heading_wait, detour_until
+            now = self.clock()
+            froze, beat, usual = min(now - beat - usual, spare), now, LOST_BEAT_S
+            if lost is None or froze <= 0:
+                return
+            if spare == LOST_FROZE_S:
+                self.log(f"停了一阵，这 {froze:.0f} 秒不算迷路")
+            spare -= froze
+            lost += froze
+            started += froze
+            deadline_hard += froze
+            if blind_forward is not None:
+                blind_forward = min(now, blind_forward + froze)      # 刚丢的那一拍停住的话，它是停完以后才记的
+            if pin is not None:
+                pin = (pin[0] + froze, *pin[1:])
+            if heading_wait is not None:
+                heading_wait += froze
+            if detour_until is not None:
+                detour_until += froze
+
+        while thawed() or self.clock() < deadline_hard and (self.clock() - started < 180 or self.clock() - self.last_restart < 18):
             previous_straight, straight = straight, False
             was_cruising, vmg_interval = vmg_interval, False
             state = self._exact_believe(self.state())
             self._exact_fix, self._exact_age = state, self.fix_age(state) if self.fix_age else None
             now = self.clock()
+            thawed()                                             # 问位置的时候也会卡住
             valid = (state.located and state.region == route.region and
                      state.m_per_px is not None and state.m_per_px > 0)
             if valid:
@@ -2514,7 +2583,7 @@ class Navigator(ExactFollow):
                 anchor = window = None
                 self.unmounted_since = None
                 if lost is None:
-                    lost = now
+                    lost, spare, usual = now, LOST_FROZE_S, LOST_BUSY_S
                     lost_frames.clear()
                     restarted = now - self.last_restart < 18
                     # 冷启动引发的丢失等地图加载；丢失中途重启仍只避让 6 秒。
@@ -2531,7 +2600,7 @@ class Navigator(ExactFollow):
                         if self._exact_cruise is not None:
                             lost, blind_glide = self._exact_cruise["since"], cruising     # 过了航点还没认出来的，从丢的那一刻算
                         elif blind_glide:
-                            self._exact_blind()
+                            blind_glide = self._exact_blind(state.mounted is True) is not False
                         self.forward(blind_glide)
                         blind_forward = self.clock() if blind_glide else None
                         if stalled:
@@ -2545,6 +2614,7 @@ class Navigator(ExactFollow):
                                      all((f == lost_frames[0]).all() for f in lost_frames)))
                     if cruising:
                         went = self._exact_cruise_on(now, state, point, following, dead_picture)
+                        usual = LOST_BUSY_S                      # 前面不够高的，这一拍里自己升过
                         if went == "过点":
                             return False
                         if went == "飞":
@@ -2552,8 +2622,8 @@ class Navigator(ExactFollow):
                             continue
                         cruising, blind_glide, blind_forward = False, went == "照旧", self.clock()
                         if blind_glide:
-                            self._exact_blind()
-                            self.forward(True)
+                            blind_glide = self._exact_blind(state.mounted is True) is not False
+                            self.forward(blind_glide)
                     if blind_glide and (now - lost >= OWNER_LOST_GLIDE_S or dead_picture):
                         self.forward(False)
                         blind_glide = False
@@ -2568,7 +2638,7 @@ class Navigator(ExactFollow):
                 restart_ready = now >= max(cold_until, self.last_restart + 6)
                 if (self.owner_replay and not flat_attempted and nudge is None and self.camera_flat
                         and 3 <= now - lost < lost_limit and restart_ready):
-                    flat_attempted = True
+                    flat_attempted, usual = True, LOST_BUSY_S
                     flattened = self.camera_flat() is not False
                     if flattened:
                         pitch_reusable = state.mounted is True
@@ -2585,7 +2655,7 @@ class Navigator(ExactFollow):
                             and all((a != b).any() for a, b in zip(lost_frames, list(lost_frames)[1:]))
                             and now - getattr(self, "owner_wall_t", -1e9) >= OWNER_LOST_LIFT_S
                             and self._owner_wall_lift(self.owner_scale, blind=True, xy=None)):
-                        blind_lifted += 1
+                        blind_lifted, usual = blind_lifted + 1, LOST_BUSY_S
                         lost_frames.clear()
                         if not self.last_blind_rise:
                             blind_forward = None
@@ -2597,10 +2667,12 @@ class Navigator(ExactFollow):
                     # 还是没定位：按被困处理，由任务传送到后面的点重新开始（不再直接停止跑图）
                     self.log(f"超过 {lost_limit:.0f} 秒没有定位，按被困处理")
                     return "stuck"
+                self.stand("lost")
                 self.sleep(0.3)
                 continue
             if lost is not None:
                 lost = None
+                self.stand()
                 if self.owner_replay:
                     self._interrupt_obstacle_learning(now)
                 if self.owner_lost_debt:
@@ -2772,6 +2844,7 @@ class Navigator(ExactFollow):
                             self.log("回放：侧绕前缺少朝向，等待定位恢复")
                         if now - heading_wait >= 5 and self._restart_locator(now):
                             self.log("回放：已重启定位，等待朝向")
+                        self.stand("lost")
                         self.sleep(.5)
                         continue
                     else:
@@ -2808,6 +2881,7 @@ class Navigator(ExactFollow):
                         self.forward(True)
                     if pin is None:
                         pin = (now, x, y)
+                    self.stand("frozen")
                     self.sleep(.3)
                     continue
                 waiting_for_fix = True
@@ -2833,6 +2907,7 @@ class Navigator(ExactFollow):
                     self.denied = (now, *self.denied[1:])
                 started = now
                 self.unmounted_since = None
+                self.stand("frozen")
                 if not in_flight:
                     self.forward(False)
                 history.clear()
@@ -2898,8 +2973,10 @@ class Navigator(ExactFollow):
                     self.flight.takeoff_escape = False
                     self._retreat(route, state, "起飞失败，沿来路退出再起飞", event=None)
                     pin = None
+                self.stand("takeoff")
                 self.sleep(self.tick)
                 continue
+            self.stand()
             riding = self.climb is not None and now >= self.ground_until and self.denied is None
             if riding and state.mounted is False:
                 if self.unmounted_since is None:
@@ -2918,6 +2995,8 @@ class Navigator(ExactFollow):
                     if self.marker and state.mounted is True:
                         self.marker(state, grid, self.flight)
                 self.status(self._owner_floor_text(x, y) or f"离地约 {self.flight.cruise_height:.0f} 米（估）")
+            else:
+                self.status("没骑坐骑，不量离地多高")
             if self.flight:
                 from src.kibo.terrain import canopy_extra
                 self.flight.canopy = canopy_extra(route.region, x, y)
@@ -3017,6 +3096,8 @@ class Navigator(ExactFollow):
                             rose = self._climb((pulse-hover) / FORWARD_CLIMB_GAIN)
                     else:
                         rose = self._climb(pulse, hover=bool(self.flight), check_rise=verify)
+                    if self.owner_replay:
+                        self._exact_clear_sky()          # 起飞那一升就看得出镜头朝没朝着天
                     if self.exact_gave_up():
                         self.route_event("takeoff_end", route.region, x, y)
                         self.forward(False)
@@ -3310,7 +3391,8 @@ class Navigator(ExactFollow):
                               if radius is not None else None)
                     duration = 3 + 1.5 * failures if failures == 2 else 1.5
                     if radius is None:
-                        self._climb(duration, hover=True)
+                        if duration := self._climb_ration(duration):
+                            self._climb(duration, hover=True)
                     else:
                         self._recovery_climb(route.region, duration)
                     if self.flight:
@@ -3403,17 +3485,18 @@ class Navigator(ExactFollow):
                         duration = (self.flight.correction(rise, obstacles) if self.flight else
                                     min(.8, .25 + .15 * rise + .2 * bool(obstacles)))
                         if ((rise >= (3 if self.flight else 1) or obstacles) and duration > 0 and not probing and not cloud_hold
-                                and (not self.flight or state.mounted is True and now >= self.climb_grace)):
+                                and (not self.flight or state.mounted is True and now >= self.climb_grace)
+                                and (seconds := self._climb_ration(3.5 if self.flight and wall else min(duration, .7), (x, y), bool(self.flight and wall)))):
                             hover = bool(self.flight and wall)
                             self.forward(not hover)
                             self.route_event("terrain", route.region, x, y)
                             before = self.flight.height if self.flight else 0.
                             if hover:
-                                if self._climb(3.5, hover=True):
+                                if self._climb(seconds, hover=True) and (more := self._climb_ration(1.5, (x, y), False)):
                                     self.forward(True)
-                                    self._climb(1.5)
+                                    self._climb(more)
                             else:
-                                self._climb(min(duration, .7))
+                                self._climb(seconds)
                             if self.flight:
                                 gained = max(0., self.flight.height - before)
                                 self.flight.terrain_credit = min(24., self.flight.terrain_credit + gained)
@@ -3477,7 +3560,8 @@ class Navigator(ExactFollow):
                     vertical_move = True
                     hover = self.flight.desired - self.flight.cruise_height > 20
                     self.forward(not hover)
-                    self._climb(correction, hover=hover)
+                    if correction := self._climb_ration(correction, (x, y), hover, fresh=False):
+                        self._climb(correction, hover=hover)
                 elif (correction < 0 and not descent_blocked and self.descend and not blocked and now >= self.descent_ready
                       and checked_terrain and now - self.last_climb_end >= 10 and self._height_trusted()):
                     vertical_move = True
@@ -4752,12 +4836,14 @@ class Navigator(ExactFollow):
             self.forward(False)
             self.log("回放：连续测高偏高，不叠加爬升，等待定位或侧绕")
             return False
+        duration = self._climb_ration(4. if getattr(self, "owner_rejoining", False) and not blind else OWNER_WALL_LIFT_S, xy, hover=blind)
+        if not duration:
+            return False
         self.forward(False)
         if not blind:
             self.sleep(OWNER_REPRESS_S)
             self.forward(True)
         self.owner_motion = None
-        duration = 4. if getattr(self, "owner_rejoining", False) and not blind else OWNER_WALL_LIFT_S
         self._wall_budget = (key, count + 1)
         if not blind:
             previous, lifts = getattr(self, "owner_wall_lifts", (None, 0))
@@ -5447,6 +5533,7 @@ def fit_climb_pair(samples):
 
 LAG_BAD_MS = 800     # 左下角延迟到这么高（或显示「--ms」）算网络卡顿（主人 2026-12-11：网络卡顿时左下角能看到延迟）
 LAG_OK_MS = 500
+LAG_MAX_MS = 9999    # 比这还大的，是把旁边的数字粘在一起认了，当没读到
 
 
 def parse_latency(text):
@@ -5455,7 +5542,7 @@ def parse_latency(text):
     t = "".join(str(text).split()).lower()
     m = re.search(r"(\d{2,5})ms", t)
     if m:
-        return int(m.group(1))
+        return int(m.group(1)) if int(m.group(1)) <= LAG_MAX_MS else None
     if re.search(r"[-—_~]{1,3}ms", t):
         return float("inf")
     return None

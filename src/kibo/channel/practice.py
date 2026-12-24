@@ -42,7 +42,7 @@ SHUT = ("dialogue",)            # 剧情它不会替用户看，只会等：等�
 STORY_S, (ASKING, STORY) = 190, WAITS["正在放剧情"]       # 等多久；等着的时候怎么说，停下来时怎么说
 STOPPED_S = 30.                 # 停好了以后，过这么久就不再提那一趟（同 ui_state.STOPPED_S）
 TROUBLE = {                     # 出了什么事 → (软件自己折腾几秒, 停下来时首页怎么说, 任务自己的原话)；怎么说是空的，它应付得来，接着飞
-    "stuck": (180, "角色半天没动", "长时间没有进展，已自动停止"), "dropped": (400, "游戏掉线了", "本趟已用完游戏重开次数，停止自动恢复，请手动检查游戏"),
+    "stuck": (180, "角色半天没动", "长时间没有进展，已自动停止"), "dropped": (400, "游戏掉线了", "本趟已达到游戏重开上限，请手动检查游戏"),
     "hungry": (10, "坐骑饿了", "坐骑食物或饱腹不足，已暂停跑图"),
     "lost": (120, "认不出你在哪", "自动定位失败：请确认游戏在大世界画面（不在菜单、对话或过场里），左上角小地图没被遮挡，然后重试"),
     "manual": (180, "游戏没能自己打开", "等待游戏进入大世界超时，请在小地图可见后再点开始"), "popup": (60, "游戏里有个窗口要你点", "需要人工确认弹窗"),
@@ -383,7 +383,7 @@ class World(Orders):
         trip = Trip(_maps(name), kind=EGGS)
         return trip, self._pick_all(trip)
 
-    def _new_hunt(self, kinds, region, sites=(), hours=1.):
+    def _new_hunt(self, kinds, region, sites=(), hours=1., who=0):
         trip = Trip(_maps(region), kind=HUNT)
         return trip, self._hunt_through(trip, kinds, sites, hours)
 

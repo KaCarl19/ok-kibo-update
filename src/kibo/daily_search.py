@@ -53,7 +53,7 @@ def _mark_number(value: object) -> TypeGuard[int | float]:
 
 def daily_mark_summary(marks: Sequence[Mapping[str, object]], *, region: str | None = None,
                        now: float | None = None) -> DailyMarkSummary:
-    """汇总 KiboMarks.marks(include_suspect=True) 的单次快照，不取帧、读档或写档。
+    """汇总 KiboMarks 的 marks() 加 likely()，不取帧、读档或写档。
 
     由上层在取得快照后传入同一来源的当前墙钟。仅按原标记编号去重，
     每次从头计算，以便删除、换日或复核结果变化时不会保留旧计数。

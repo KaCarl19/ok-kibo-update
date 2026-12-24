@@ -247,7 +247,10 @@ KEEP_S = 12.             # 合起来算的读数最多隔这么久
 LOOK_S = .15             # 位置每秒更新七八次，看得比这勤也没有新东西
 NEED, SPAN_S = 3, 1.5    # 至少这么多个读数说得通、前后隔了这么久才给（挤在一起的读数几乎是同一个），而且说不通的不超过三成
 DRIFT = .15              # 斜着升降时账本每走 1 米约差这么多：隔着升降的旧读数按这个放宽
-OFF_M, STEP_M = 45., .25         # 在推算上下这么大的范围里找
+OFF_M, STEP_M = 150., .25        # 在推算上下这么大的范围里找。原来 45 米：镜头没放平那一趟差了 45 到 70 米，一直找不着
+FAR_M, SAME_M = 25., 10.         # 一下子要改这么多：再等一眼不同的读数，两次说的差不到 10 米才给
+LOWER_M = 45.                    # ……说人比推算的低、差不到这么多的不等：正往山上撞，顶住了读数又不变，等不来第二眼
+HOME_MOST, LEAN_MOST = 8., 16.   # 往推算那边靠，最多靠这么多分：差得再远，读数说得清时照样信读数
 CAP = 9.                 # 一个读数最多扣这么多分：离谱的读数不会把结果带偏
 FIT = 4.                 # 扣分在这以内（差不到两倍误差）算说得通
 RIVAL = 8.               # 另一个高度也说得通、总分差不到这么多：说不清是哪个，不给
@@ -258,7 +261,7 @@ BASE_M, LEAN_M = .7, .5  # 误差的底数：图标比蛋点高一截、距离�
 WORST_M = 6.             # 误差比这大就不给
 CLIMB_MPS, SLACK_M = 12., 2.     # 推算变得比这还快：中途被重新定准过
 _OFFS = np.arange(-OFF_M, OFF_M + STEP_M / 2, STEP_M)
-_HOME = 2 * np.log1p((_OFFS / USUAL_M) ** 2)     # 人和蛋点差不多高时，一大段高度都说得通：往账本那边靠一点。读数说得清时几乎不起作用
+_HOME = np.minimum(2 * np.log1p((_OFFS / USUAL_M) ** 2), HOME_MOST)     # 人和蛋点差不多高时，一大段高度都说得通：往账本那边靠一点。读数说得清时几乎不起作用
 
 
 def load_spots(data):
@@ -299,6 +302,7 @@ class NestGauge:
         self._reads = deque()
         self._last = None            # 上一拍的 (时刻, 推算高度, 误差)
         self._travel, self._looked = 0., -math.inf
+        self._far = None             # 上一眼说差得很远：(读到的米数, 差多少)
         if len(rows):
             _words(1.)               # 先备好，免得飞着的时候卡 0.3 秒
 
@@ -327,12 +331,27 @@ class NestGauge:
         if not found:
             return None
         self.note = {"eggs": found}
-        return self._solve(x, y, guess, sigma)
+        got = self._solve(x, y, guess, sigma)
+        return got and self._sure(found, got, got[0] - guess)
+
+    def _sure(self, found, got, off):
+        """差得很远的，要两眼不同的读数都这么说：找的范围大，偶尔会凑巧对上。"""
+        if -LOWER_M <= off < FAR_M:
+            self._far = None
+            return got
+        before = self._far
+        if before is None or abs(off - before[1]) > SAME_M:
+            self._far = found, off
+        elif sorted(before[0]) != sorted(found):
+            self._far = None
+            return got
+        return self._no("差得太远，再看一眼")
 
     def _check_ledger(self, t, guess, sigma):
         before, self._last = self._last, (t, guess, sigma)
         if before is None or sigma < before[2] - .05 or abs(guess - before[1]) > CLIMB_MPS * (t - before[0]) + SLACK_M:
             self._reads.clear()
+            self._far = None
         else:
             self._travel += abs(guess - before[1])
         while self._reads and t - self._reads[0].t > KEEP_S:
@@ -376,7 +395,7 @@ class NestGauge:
         floor = self.data.ground.at(*self.data.world(x, y))
         if floor is not None:
             total[guess + _OFFS < floor - UNDER_M] = math.inf
-        ranked = total + (_OFFS / max(USUAL_M, sigma)) ** 2
+        ranked = total + np.minimum((_OFFS / max(USUAL_M, sigma)) ** 2, LEAN_MOST)
         low = np.zeros(len(total), bool)
         low[1:-1] = (total[1:-1] <= total[:-2]) & (total[1:-1] <= total[2:]) & np.isfinite(total[1:-1])
         if not low.any():

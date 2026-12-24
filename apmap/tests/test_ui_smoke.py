@@ -310,6 +310,17 @@ class UISmokeTests(unittest.TestCase):
         self.emit(("frame", (self.win.generation, FIX, "已定位", 4, 5, 90)))
         self.assertEqual(self.win.fix, FIX)
 
+    def test_points_note_only_when_there_are_points(self):
+        """不再自带点位：图上一个点都没有，底下就不写「点位含未开放内容」。以前自己下过点位的才写。"""
+        note, = self.pills(self.root, "点位含未开放内容")
+        self.assertFalse(note.winfo_manager())
+        self.emit(("pois", {}))
+        self.assertFalse(note.winfo_manager())
+        self.load_point()
+        self.assertTrue(note.winfo_manager())
+        self.emit(("pois", {REGION: POIIndex([])}))
+        self.assertFalse(note.winfo_manager())
+
     def test_auto_done_event_and_layer_toggle(self):
         window = self.win
         self.locate()

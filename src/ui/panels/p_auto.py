@@ -40,10 +40,13 @@ CHECK = "开跑前核对游戏设置"                                    # 就�
 GO_KEY, SWAP_KEYS, TURN_ONLY = "前进键", "切人键", "仅校准转向"
 AVOID = ("启用避障", "画面预判撞墙", "地势提示(试验)", "智能三维落点校验", "智能三维脱困选路", HILLS)
 LOWEST, TREES, HIGHEST = 5, 15, 80                             # 贴地能选几米到几米，低于几米提醒会擦到树
+ROUGH_M = 20                                                   # 地形和游戏不是同一版时至少飞这么高，同任务的 ROUGH_CLEARANCE_M
 CRUISE_FROM, CRUISE_TO = 15, 55                                # 任务只认 10 到 55，超出开跑就停（route.FlightHeight）
 MOUNTS = tuple((value, f"auto.m_{name}") for value, name in (
     ("自动", "auto"), ("不切换", "none"), ("上", "up"), ("右上", "right_up"), ("右", "right"), ("右下", "right_down"),
     ("下", "down"), ("左下", "left_down"), ("左", "left"), ("左上", "left_up")))
+RIDE = "骑乘方式"
+RIDES = (("长按空格", "auto.ride_hold"), ("连续跳跃", "auto.ride_hop"), ("不骑乘", "auto.ride_none"))
 MEASURED = "转向校准完成"                                      # 量成了，任务会说这一句
 # 量的时候才有的几种不成：原话里的几个字 → 怎么说。别的交给 run_index 认。原话在 camera_rate.py 和 KiboRouteTask._calibrate_only；叫不出坐骑的在地上量，是前三句
 WHY = (("尚未定位", "auto.c_lost"), ("未读到角色箭头", "auto.c_lost"), ("需要至少 20°", "auto.c_still"), ("四周景物太少", "auto.c_poor"),
@@ -192,12 +195,27 @@ def _tell_route(get) -> str:
     if code == "recorded":
         return t("auto.r_rec_is", name=line_name(get(RECORDING)))
     if code == "auto":
-        return t("auto.r_plan_is", n=get(MINUTES))
+        return t("auto.r_plan_is", laps=get(LAPS), n=get(MINUTES))
     return t("auto.r_default") if code == "default" else t("auto.r_trial_is")
 
 
+def _own(get) -> bool:
+    """自己画的、软件规划的：没有录过高度。贴着地面飞就照地形走，不贴着只能按一个大约的高度飞，看见山再升。"""
+    return route_of(get) in ("mine", "auto")
+
+
+def _old_ground() -> bool:
+    """地形数据和游戏不是同一版：照样贴着飞，任务会飞高一点（ROUGH_CLEARANCE_M）。外壳在后台看，还没看好的先不算。"""
+    return getattr(getattr(getattr(_window(), "_kibo_shell", None), "game_data", None), "kind", "") in ("old", "ahead")
+
+
+def _by_guess(get) -> bool:
+    """这趟会按大约的高度飞：没选贴着地面飞，或者地形数据用不上。和任务开跑时接地形（_attach_terrain）是同一套条件。"""
+    return _own(get) and (get(FOLLOW) is not True or get(LIFT) is False or no_ground())
+
+
 def _tell_height(get) -> str:
-    if route_of(get) in ("mine", "auto"):
+    if _by_guess(get):
         return t("auto.h_cruise_is", n=round(get(CRUISE) or 0))
     if get(FOLLOW) is True:
         return t("auto.h_low_is", n=round(get(CLEARANCE) or 0))
@@ -205,11 +223,11 @@ def _tell_height(get) -> str:
 
 
 def _height_differs(get) -> bool:
-    if route_of(get) in ("mine", "auto"):
-        return get(CRUISE) != plan().default(CRUISE)
     old = plan().default
     if (get(FOLLOW) is True, get(LIFT) is not False) != (old(FOLLOW) is True, old(LIFT) is not False):
         return True
+    if _by_guess(get):
+        return get(CRUISE) != old(CRUISE)
     return get(FOLLOW) is True and get(CLEARANCE) != old(CLEARANCE)
 
 
@@ -225,6 +243,7 @@ CONTROLS = (
     Control("auto.route", (SOURCE, FILE, LAPS, RECORDING, MINUTES), _tell_route, lambda get: route_of(get) != "default"),
     Control("auto.height", (FOLLOW, LIFT, CLEARANCE, CRUISE), _tell_height, _height_differs),
     Control("auto.mount", (MOUNT,), lambda get: t(dict(MOUNTS).get(get(MOUNT), "auto.m_auto")), lambda get: get(MOUNT) != plan().default(MOUNT)),
+    Control("auto.ride", (RIDE,), lambda get: t(dict(RIDES).get(get(RIDE), "auto.ride_hold")), lambda get: get(RIDE) != plan().default(RIDE)),
     Control("auto.backfill", (FILL,), lambda get: t("auto.backfill_max", n=round(get(FILL))) if get(FILL) else t("auto.off"),
             lambda get: get(FILL) != plan().default(FILL)),
     Control("auto.avoid", AVOID, lambda get: t({len(AVOID): "auto.on", 0: "auto.off"}.get(_dodging(get), "auto.avoid_some")).rstrip("。"),
@@ -264,34 +283,48 @@ def _data() -> Path:
 
 
 def maps_of(get) -> tuple:
-    """要跑哪几张图。"""
+    """要跑哪几张图。画的线看它画在哪张上，软件规划的看人站在哪张上，不知道的两张都算。"""
+    if _own(get):
+        region = _region(get(FILE)) if route_of(get) == "mine" else getattr(getattr(_state(), "facts", None), "region", None)
+        return (region,) if region else FULL_ORDER
     return CHOICES.get(get(actions.MAP)) or FULL_ORDER
 
 
 def terrain_missing() -> tuple:
-    """要跑的图里，哪几张没有地形数据，写的是图名。只看文件在不在，不打开。"""
+    """要跑的图里，哪几张没有地形数据，写的是图名。只看文件在不在，不打开。老的那份地形（terrain_local）只有照录制飞的用得上。"""
     from src.kibo import game_data
     from src.kibo.patrol_mesh.apc_local import FILES, VERSION
     from src.kibo.place_text import MAPS
-    mesh = _data() / "terrain_local" / VERSION
-    return tuple(MAPS[region] for region in maps_of(plan().get) if not all((mesh / name).is_file() for name in FILES[region])
+    mesh, own = _data() / "terrain_local" / VERSION, _own(plan().get)
+    return tuple(MAPS.get(region, region) for region in maps_of(plan().get) if (own or not all((mesh / name).is_file() for name in FILES[region]))
                  and not any(game_data.ROOT.glob(f"*/{region}-ground.npy")))
 
 
+def no_ground() -> bool:
+    """要跑的图一张都没有地形数据。"""
+    return len(terrain_missing()) >= len(maps_of(plan().get))
+
+
 @lru_cache(maxsize=64)
-def _written(path: str, _at: int) -> str:
-    """路线文件里写的名字。文件没变就不重读：每一拍都会问。"""
+def _written(path: str, _at: int) -> tuple:
+    """路线文件里写的 (名字, 哪张图)。文件没变就不重读：每一拍都会问。"""
     try:
         data = json.loads(Path(path).read_text("utf-8"))
     except (OSError, ValueError):
-        return ""
-    return str(data.get("name") or "") if isinstance(data, dict) else ""
+        return "", ""
+    return (str(data.get("name") or ""), str(data.get("region") or "")) if isinstance(data, dict) else ("", "")
+
+
+def _region(path) -> str:
+    """这条线画在哪张图上，读不出来是空的。"""
+    path = Path(str(path or ""))
+    return _written(str(path), path.stat().st_mtime_ns)[1] if path.is_file() else ""
 
 
 def line_name(path) -> str:
     """这条线叫什么。文件没了的只剩文件名，画的线那是一长串编号，不拿给人看。"""
     path = Path(str(path or ""))
-    name = _written(str(path), path.stat().st_mtime_ns) if path.is_file() else ""
+    name = _written(str(path), path.stat().st_mtime_ns)[0] if path.is_file() else ""
     return name or (t("auto.r_old") if path.name.startswith("drawn-") or not path.name else path.stem)
 
 
@@ -518,15 +551,16 @@ class RoutePanel(Setting):
             ("default", "auto.r_default", False), ("mine", "auto.r_mine", False), ("recorded", "auto.r_rec", True), ("auto", "auto.r_plan", True))}
         self.picks, self.route = picks, {SOURCES[code]: pick.radio for code, pick in picks.items()}
         self.mine, self.recorded = choose((), self._pick_mine), choose((), self._pick_recorded)
-        self.laps = number(1, 1, 20, 1, lambda n: plan().put({LAPS: int(n)}))
-        self.minutes = number(5, 5, 60, 5, lambda n: plan().put({MINUTES: int(n)}))
+        self.laps, self.plan_laps = (number(1, 1, 20, 1, lambda n: plan().put({LAPS: int(n)})) for _ in range(2))      # 是同一项，摆在两种路线下面
+        self.minutes = number(20, 5, 60, 5, lambda n: plan().put({MINUTES: int(n)}))
         self.go_draw = small(t("auto.r_draw"), lambda: self.pressed.emit(Press("", "see_page", "map")))
         self.mine_line = Line(t("auto.r_which"), self.mine, t("auto.r_check"), fill=True)
         self.recorded_line = Line(t("auto.r_which"), self.recorded, fill=True)
         self.none_line = Line(t("auto.r_none"), self.go_draw)
         self.laps_line, self.minutes_line = Line(t("auto.r_laps"), self.laps), Line(t("auto.r_minutes"), self.minutes)
+        self.plan_laps_line = Line(t("auto.r_laps"), self.plan_laps)
         self.trial = Text(t("auto.r_trial"), "small", "text2")
-        after = {"mine": (self.none_line, self.mine_line, self.laps_line), "recorded": (self.recorded_line,), "auto": (self.minutes_line,)}
+        after = {"mine": (self.none_line, self.mine_line, self.laps_line), "recorded": (self.recorded_line,), "auto": (self.minutes_line, self.plan_laps_line)}
         for code, pick in picks.items():
             self.group.addButton(pick.radio)
             column.addWidget(pick)
@@ -537,6 +571,10 @@ class RoutePanel(Setting):
         self.mount = choose([t(name) for _value, name in MOUNTS], lambda i: plan().put({MOUNT: MOUNTS[i][0]}))
         self.mount_line = Line(t("auto.mount"), self.mount)
         column.addWidget(self.mount_line)
+        self._rides = ()                                       # 现在列着哪几种
+        self.ride = choose((), lambda i: plan().put({RIDE: self._rides[i]}))
+        self.ride_line = Line(t("auto.ride"), self.ride)
+        column.addWidget(self.ride_line)
         # 飞多高
         column.addSpacing(6)
         column.addWidget(Text(t("auto.height"), "panel"))
@@ -641,13 +679,26 @@ class RoutePanel(Setting):
         self.recorded_line.tell("" if Path(str(get(RECORDING) or "")).is_file() else t("auto.r_pick"), "warn")
         self._fill_combo(self.recorded, [name for name, _path in self._recorded],
                          next((i for i, (_name, path) in enumerate(self._recorded) if Path(path) == Path(str(get(RECORDING) or ""))), -1))
-        self.minutes_line.setVisible(picked == "auto")
-        show_number(self.minutes, get(MINUTES) or 5)
-        show_number(self.laps, get(LAPS) or 1)
+        for line in (self.minutes_line, self.plan_laps_line):
+            line.setVisible(picked == "auto")
+        minutes, laps = get(MINUTES) or plan().default(MINUTES) or 20, get(LAPS) or 1
+        show_number(self.minutes, minutes)
+        self.minutes_line.tell(t("auto.r_part", n=minutes * laps))
+        for box in (self.laps, self.plan_laps):
+            show_number(box, laps)
         self.mount_line.setVisible(route in ("mine", "auto"))
         put(self.mount, next((i for i, (value, _name) in enumerate(MOUNTS) if value == get(MOUNT)), 0))
+        self._show_ride(get(RIDE), route)
         self._show_height(get, route)
         self._show_fill(get)
+
+    def _show_ride(self, now, route: str) -> None:
+        """「不骑乘」只有自己画的线、试验路线会照做，别的开跑时任务会改回来（KiboRouteTask._ride_to_fly）。连着跳没有量准过，哪种路线都会改回来，正选着它的才列出来。"""
+        hold, hop, walk = (value for value, _name in RIDES)
+        self._rides = tuple(value for value, _name in RIDES if value != hop or now == hop)
+        self._fill_combo(self.ride, [t(name) for value, name in RIDES if value in self._rides], self._rides.index(now) if now in self._rides else 0)
+        note = {hop: "auto.ride_hop_note", walk: "auto.ride_walk" if route in ("mine", "trial") else "auto.ride_fix"}.get(now)
+        self.ride_line.tell(t(note) if note else "", "text2" if note == "auto.ride_walk" else "warn")
 
     def _show_mine(self, get, here: bool) -> None:
         file = str(get(FILE) or "").strip()
@@ -672,21 +723,25 @@ class RoutePanel(Setting):
         put(combo, at)
 
     def _show_height(self, get, route: str) -> None:
-        own, low = route in ("mine", "auto"), get(FOLLOW) is True      # own：没有录过高度的路线
-        missing, height = () if own else terrain_missing(), getattr(actions.run_index().last(), "height", None) or ()
+        own, guess = _own(get), _by_guess(get)                          # own：没有录过高度的路线
+        low = get(FOLLOW) is True and not (own and get(LIFT) is False)
+        missing, height = terrain_missing(), getattr(actions.run_index().last(), "height", None) or ()
         none = bool(missing) and len(missing) >= len(maps_of(get))
-        for pick in (self.recorded_pick, self.low_pick):
-            pick.setVisible(not own)
+        self.recorded_height.setText(t("auto.h_own" if own else "auto.h_rec"))
         put(self.low_height if low else self.recorded_height, True)
         self.low_height.setEnabled(low or not none)
-        self.low_slide.setVisible(low and not own)
+        self.low_slide.setVisible(low and not guess)
         self.low_slide.show_value(get(CLEARANCE))
-        self.cruise_slide.setVisible(own)
-        self.cruise_note.setVisible(own)
+        self.cruise_slide.setVisible(guess)
+        self.cruise_note.setVisible(guess)
         self.cruise_slide.show_value(get(CRUISE))
-        self.trees.setVisible(low and not own and (get(CLEARANCE) or 0) < TREES)
+        self.trees.setVisible(low and not guess and (get(CLEARANCE) or 0) < TREES)
         self.last.say(t("auto.h_half", n=round(height[1])) if low and not own and len(height) == 2 else "")
-        self.no_terrain.say(t("auto.h_none") + data_pack.why() if none else t("auto.h_part", maps="、".join(missing)) if missing and low else "")
+        self.no_terrain.dress(ink="warn" if own else "text2")
+        self.no_terrain.say(t("auto.h_high_none" if own else "auto.h_none") + data_pack.why() if none else
+                            (t("auto.h_high") if own and not low else "")
+                            + (t("auto.h_high_part" if own else "auto.h_part", maps="、".join(missing)) if missing and (own or low) else "")
+                            + (t("auto.h_old", n=ROUGH_M) if low and _old_ground() else ""))
 
     def _show_fill(self, get) -> None:
         minutes, why = int(get(FILL) or 0), why_no_fill(get)
@@ -855,7 +910,7 @@ class Watch(QObject):
         self._quiet, self._since, self._mine = None, datetime.now(BEIJING), None
         task.config[TURN_ONLY] = True                  # 倒数的时候也开着：数完就开始，中间没有别的地方可以摆
         follow(self, self.tick)
-        refused = actions.start_run(window)
+        refused = actions.start_run(window, ticket="", asked=True)          # 只量不跑，用不着看用卡的清单，选的是哪条路线也不要紧
         self._mine = actions._run.started_at           # 认得出后来的开始是不是这一次
         if refused:
             self._end(refused=True)

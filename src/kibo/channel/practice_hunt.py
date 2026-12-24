@@ -17,7 +17,7 @@ from src.kibo.species_index import SPECIES
 
 BEAT = 1.                       # 打的时候一下抵几秒。真软件是一眨眼一下，这里图快
 AGAIN_S, BESIDE_M, SEEN_M = 600., 15., 50.       # 打光以后多久重生；离群落多近才打得到；多近看得到特殊的
-SECONDS = {"read_tier": 5., "set_tier": 6., "retreat": 3., "locate": 5., "revive": 10., "reconnect": 60., "dismiss": 2., "home": 3.}
+SECONDS = {"read_tier": 5., "set_tier": 6., "retreat": 3., "escape": 40., "locate": 5., "revive": 10., "reconnect": 60., "dismiss": 2., "home": 3.}
 PACE = hunt_plan.Pace(10., 12., 30., 3., 8., 10.)                        # 练习场里自己的快慢。真软件的照实机改，这里不跟着变：手写的答卷是照这个写的
 CODES = {row[0]: code for code, row in reversed(SPECIES.items()) if attackable(code)}          # 名字 → 能打的编号。群落资料里写的是编号
 
@@ -157,6 +157,9 @@ class Port:
             return Result(True, [world.land.atlas.world(one.region, one.x, one.y) for one in world.found if one.region == self.plan.region and one not in self.said])
         self.fighting = False
         return Result(True)
+
+    def over(self, target, place):
+        pass
 
     def weigh(self, high):
         return True, ""                                     # 练习里考的是「先问要不要调高」那一问，不比两档的把握

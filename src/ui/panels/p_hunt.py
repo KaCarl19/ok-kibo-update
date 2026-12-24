@@ -16,19 +16,20 @@ from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QBoxLayout, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QScrollArea, QVBoxLayout, QWidget
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import consent, data_pack, game_data
+from src.kibo import account, consent, data_pack, game_data, tested
 from src.kibo.place_text import MAPS
 from src.ui import actions, hunting, look
-from src.ui.panels import Button, Link, Text
+from src.ui.panels import Button, Link, Text, p_auto
 from src.ui.panels.p_auto import Pick as Radio
 from src.ui.panels.p_box import Behind, changed_at, row_of
 from src.ui.panels.p_found import List, ROWS, _Paint
-from src.ui.panels.p_home import BigButton, StartPanel
+from src.ui.panels.p_home import BigButton, DeskLeft, StartPanel
 from src.ui.panels.p_set import Ask, Line, Setting, find, flip, going, put, small
 from src.ui.texts import t
 from src.ui.ui_state import Button as Press, FULL_ORDER
 
 HOURS, SIDE = (1, 2, 4, 8, 12), 44     # 能选打几小时；小图多大
+WHO = (0, 1, 2, 3)                     # 几号位上场打，0 是现在在场的
 WIDE = 760                             # 这一块有这么宽，单子和「大概会怎样」左右排
 SHOW = 6                               # 选奇波的列表露几行
 LOOK_S = 5.                            # 本机资料变没变，隔这么久看一眼
@@ -55,23 +56,25 @@ class Draft:
     region: str = FULL_ORDER[0]
     wants: tuple = ()
     hours: int = 2
-    after: str = "stop"                # 处理完一只以后：stop 停下，continue 接着打
+    after: str = "continue"            # 处理完一只以后：stop 停下，continue 接着打。主人 2026-12-24 定的默认
     tiers: bool = True                 # 先把世界等级调到最低再打。新号大地图左上角还没有那个按钮，就是 False，流程当它在最低那一档
+    who: int = 0                       # 几号位上场打，WHO 里的
 
     @classmethod
     def of(cls, saved) -> "Draft":
         """存过的样子变回单子。哪一项不对就当没填，别的照旧。"""
         saved, plain = saved if isinstance(saved, dict) else {}, cls()
+        saved = {**saved, "after": saved["then"] if "then" in saved else "continue"}         # 1.1.1 以前存在 after 里，没动过也写着停下，分不出是不是他选的
         rows = saved.get("wants")
         wants = [Want(one[0], one[1]) for one in (rows if isinstance(rows, (list, tuple)) else ()) if isinstance(one, (list, tuple)) and len(one) == 2
                  and isinstance(one[0], str) and _fair(one[0]) and isinstance(one[1], bool)]
         fits = {"region": lambda v: v in FULL_ORDER, "hours": lambda v: type(v) is int and v in HOURS,
-                "after": lambda v: v in ("stop", "continue"), "tiers": lambda v: isinstance(v, bool)}
+                "after": lambda v: v in ("stop", "continue"), "tiers": lambda v: isinstance(v, bool), "who": lambda v: type(v) is int and v in WHO}
         return cls(wants=tuple({one.code: one for one in wants}.values()),
                    **{key: saved[key] if key in saved and ok(saved[key]) else getattr(plain, key) for key, ok in fits.items()})
 
     def row(self) -> dict:
-        return {"region": self.region, "wants": [[one.code, one.family] for one in self.wants], "hours": self.hours, "after": self.after, "tiers": self.tiers}
+        return {"region": self.region, "wants": [[one.code, one.family] for one in self.wants], "hours": self.hours, "then": self.after, "tiers": self.tiers, "who": self.who}
 
 
 def _name(code: str) -> str:
@@ -123,6 +126,19 @@ def barred(region: str, facts, bad: dict) -> tuple:
         return data_pack.why() or t("hunt.no_ground", map=MAPS[region]), False
     if facts.where != "back":
         return (t("hunt.back_only" if facts.where == "desk" else "hunt.back_pick"), True) if facts.can_back else (t("hunt.no_back"), False)
+    return "", False
+
+
+def unfit(catches: bool) -> tuple:
+    """按键对不上，打不了：(写什么, 是不是改好了还得软件再看一遍才知道)。打起来只按 W 往前走。
+    catches：让软件自己抓的，还要按「星结奇波」，看的是这个号上次读到的；他说改好了的先放过去，任务开跑前自己会再看一遍。"""
+    if str(p_auto.plan().get(p_auto.GO_KEY) or "w").upper() != "W":
+        return tested.STOPS["s.go"], False
+    if catches and not tested.notes().again:
+        from src.kibo import game_settings as gs
+        _at, who, seen = gs.last()
+        if who and who == account.at().tag and (row := next((row for row in tested.compare(gs.as_tested(seen, (tested.CATCH,)), (tested.CATCH,)) if row.id == "g.link"), None)):
+            return t("hunt.link", now=row.now, want=row.tested), True
     return "", False
 
 
@@ -259,7 +275,7 @@ def order_of(draft: Draft, told: Guess) -> dict:
     进了游戏不用再问一遍，那时候人可能走开了，没人答它就一直干等。"""
     here = [want for want in draft.wants if (told.of(want) or {}).get(draft.region, (0,))[0]]
     return dict(kinds=[(want.code, want.family) for want in here], region=draft.region, hours=float(draft.hours),
-                after=draft.after, tiers=draft.tiers, most=_round(), anyway=True)
+                after=draft.after, tiers=draft.tiers, who=draft.who, most=_round(), anyway=True)
 
 
 def past_four(now, hours: int) -> bool:
@@ -392,6 +408,7 @@ class HuntPanel(Setting):
         self.files, self.files_at = ((), {}), float("-inf")    # 本机资料的样子：(哪几版, 哪几张图的地形用不了)，和几时看的
         self.now = StartPanel()                                # 跑起来以后整个换成它
         self.now.shrinks = False                               # 它在这一块里，不是一个小窗：缩成小条的话，问的话、能选的都看不见了
+        self.now.asks_where = False                            # 打奇波只能在后台跑，这里不给换
         self.now.pressed.connect(self.pressed)
         self.box.addWidget(self.now, 1)
         self.parts = Text(face="small", ink="text2")           # 正打着的时候：一圈多久；不止一种的，再一种一句。放在它自己会滚的中间那一截里，种类再多也挤不走大按钮
@@ -431,6 +448,11 @@ class HuntPanel(Setting):
         form.addWidget(self.go)
         form.addWidget(self.why)
         form.addWidget(self.back)
+        self.fixed = Link(t("hunt.link_fixed"))
+        self.fixed.clicked.connect(lambda: (tested.notes().look_again(True), self.sync()))
+        form.addWidget(self.fixed)
+        self.desk_row = DeskLeft(self.pressed.emit)            # 换成在后台跑以后，后台桌面还没弄好的，这里也要说
+        form.addWidget(self.desk_row)
         self.paint_style()
 
     def _make_kinds(self, column) -> None:
@@ -481,6 +503,12 @@ class HuntPanel(Setting):
             self.hours.add_tab(str(n), t("hunt.hours_n", n=n)).setAccessibleName(t("hunt.hours_n", n=n))
         self.hours.current_changed.connect(lambda n: self._set(hours=int(n)))
         column.addWidget(Line(t("hunt.hours"), self.hours, under=True))
+        self.who = TabStrip()
+        for n in WHO:
+            word = t("hunt.who_n", n=n) if n else t("hunt.who_0")
+            self.who.add_tab(str(n), word).setAccessibleName(word)
+        self.who.current_changed.connect(lambda n: self._set(who=int(n)))
+        column.addWidget(Line(t("hunt.who"), self.who, t("hunt.who_note"), under=True))
         column.addWidget(Text(t("hunt.special"), "panel"))
         self.call, self.catch = Radio(t("hunt.call"), lambda: None), Radio(t("hunt.catch"), lambda: None)
         self.call.radio.setChecked(True)
@@ -634,17 +662,17 @@ class HuntPanel(Setting):
             return t("hunt.reading"), False
         if self.draft.region not in land.books:
             return data_pack.why() or t("hunt.no_data"), False
+        if (bar := barred(self.draft.region, facts, self.files[1]))[0]:          # 排在「先加一种」前面：用自己桌面的人，头一眼就知道打不了
+            return bar
         if not self.draft.wants:
             return t("hunt.need_one"), False
         if self.told.why:
             return self.told.why, False
-        if (bar := barred(self.draft.region, facts, self.files[1]))[0]:
-            return bar
         if facts.phase != "idle" or facts.chore is not None and facts.chore.ok is None or going(find()):      # 正看着家园、背包的，一开始打就把它挤掉了
             return t("hunt.busy"), False
         if not facts.risk:
             return t("first.risk_wait"), False
-        return "", False
+        return unfit(self.catch.radio.isChecked())[0], False
 
     def _go(self) -> None:
         if self.settled and self.told.fits(self.draft) and not self._trouble()[0]:         # 单子刚改过、还没算完的，去不去得了还不知道
@@ -768,6 +796,7 @@ class HuntPanel(Setting):
         self.last.dress(ink="warn" if over and facts.hunt and facts.hunt.tier else "text2")        # 世界等级没调回去，得他自己动手
         put(self.region, draft.region)
         put(self.hours, str(draft.hours))
+        put(self.who, str(draft.who))
         put(self.after, draft.after)
         put(self.tiers, not draft.tiers)
         self._sync_rows()
@@ -793,6 +822,9 @@ class HuntPanel(Setting):
         self.why.say("" if asking else why or self.refused or ahead + t("hunt.go_note"))
         self.why.dress(ink="bad" if self.refused and not why else "text2")
         self.back.setVisible(back and not asking)
+        self.fixed.setText(t("hunt.link_fixed_off" if p_auto.plan().get(p_auto.CHECK) is False else "hunt.link_fixed"))        # 关了开跑前核对的，任务不会再看
+        self.fixed.setVisible(bool(why) and not asking and unfit(self.catch.radio.isChecked()) == (why, True))
+        self.desk_row.show_left(facts, not asking and facts is not None and facts.where == "back")
 
     def _sync_rows(self) -> None:
         draft, land = self.draft, self.land or Land()

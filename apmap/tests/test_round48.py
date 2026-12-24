@@ -234,12 +234,12 @@ class Round48Tests(unittest.TestCase):
         window.refresh_move_info.assert_not_called()
         window.sweep.record.assert_not_called()
 
-    def test_a1_boundary_only_failure_is_reported(self):
+    def test_a1_village_map_only_failure_is_reported(self):
         with (TemporaryDirectory() as folder, patch.object(assets, "_fetch", side_effect=OSError("offline")),
               self.assertLogs(level="WARNING")):
             failure = Mock()
             result = assets.download_all(Mock(), Event(), root=Path(folder), regions=(),
-                                         include_poi=False, include_regions=True, report_failures=failure)
+                                         report_failures=failure)
         self.assertEqual(result, 0)
         failure.assert_called_once_with(1)
 

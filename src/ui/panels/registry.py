@@ -9,17 +9,22 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from src.kibo import stats_cloud
+from src.kibo import catch_skips, stats_cloud
+from src.ui import newbie
 from src.ui.panels.p_ai import CostPanel, DoorPanel, MinePanel, NodPanel, SentPanel
 from src.ui.panels.p_auto import CalibPanel, HabitsPanel, RoutePanel
 from src.ui.panels.p_box import BoxesPanel, HomeworkPanel
+from src.ui.panels.p_catch import CatchPanel
+from src.ui.panels.p_daily import DailyHome, DailyPanel
 from src.ui.panels.p_found import DiskPanel, HistoryPanel, OnePanel, RunsPanel
-from src.ui.panels.p_help import CheckPanel, GuidePanel, KeysPanel, TroublePanel
+from src.ui.panels.p_help import CheckPanel, GuidePanel, KeysPanel, MorePanel, TroublePanel
 from src.ui.panels.p_home import LastPanel, StartPanel, TodayPanel, WatchPanel
 from src.ui.panels.p_hunt import HuntPanel
+from src.ui.panels.p_newbie import NewbiePanel
 from src.ui.panels.p_raise import BagPanel, PlanPanel, TeamPanel, TodoPanel, at_home, ready
 from src.ui.panels.p_set import AboutPanel, ConsentPanel, HotkeyPanel, LookPanel, NotifyPanel, SoftwarePanel
 from src.ui.panels.p_stats import SharePanel, TallyPanel
+from src.ui.panels.p_tools import ChestFinder
 
 ADVANCED = frozenset({"advanced"})
 BOTH = ADVANCED | {"simple"}
@@ -81,27 +86,39 @@ def _old(id: str, old: str, name: str, icon: str, group: str = "main", modes=ADV
 
 
 # 首页和自动跑图页都摆着它，一页一份
-START = PanelSpec("start", "start.go", StartPanel, min_w=420, min_h=452, grow=True, max_h=600, label="move", bare=True, veil=False, float_min=(320, 176))
+START = PanelSpec("start", "start.go", StartPanel, min_w=420, min_h=490, grow=True, max_h=600, label="move", bare=True, veil=False, float_min=(320, 176))
 
 # 首页退回旧样子：把 HOME 换成下面这一行，别处都不用动。旧首页没有「要你帮忙」那几步，外壳会自己用回状态条下面的小卡
 # HOME = _old("home", "HomeTab", "nav.home", "home", modes=BOTH)
 HOME = _new(
     PageSpec("home", "nav.home", "home",
-             wide=((4, ("start", "todo", "today", "last", "watch")), (9, ("map",))),
-             mid=(((4, ("start", "last", "watch")), (3, ("todo", "today")), (6, ("map",))),       # 1080p 最大化是这种，「开始跑图」下面不空一截
-                  ((4, ("start",)), (3, ("todo", "today", "last", "watch")), (6, ("map",)))),
-             narrow=((5, ("start",)), (4, ("todo", "today", "last", "watch")))),
+             wide=((4, ("start", "todo", "newbie", "today", "daily_home", "last", "watch")), (9, ("map",))),
+             mid=(((4, ("start", "daily_home", "last", "watch")), (3, ("todo", "newbie", "today")), (6, ("map",))),       # 1080p 最大化是这种，「开始跑图」下面不空一截
+                  ((4, ("start",)), (3, ("todo", "newbie", "today", "daily_home", "last", "watch")), (6, ("map",))),
+                  ((4, ("start", "last")), (3, ("todo", "newbie", "today", "daily_home", "watch")), (6, ("map",)))),       # 1707×830 上有「今天该刷」的人：上面那种放不下，地图就摆不出来了
+             narrow=((5, ("start",)), (4, ("todo", "newbie", "today", "daily_home", "last", "watch")))),
     START,
-    PanelSpec("today", "today.title", TodayPanel, min_h=196, grow=True),       # 再高，1707×830 上有「今天要做的」的人，地图就摆不出来了
+    PanelSpec("today", "today.title", TodayPanel, min_h=160, grow=True),       # 再高，1280×720 有提醒的时候就要滚。没有 daily_home 的时候是 196
+    PanelSpec("daily_home", "daily.title", DailyHome, tall=76 + 38, bare=True),           # 只放得下两行：再多一行，1280×720 有提醒的时候就要滚
     PanelSpec("todo", "raise.todo", TodoPanel, tall=160, when=at_home),
+    PanelSpec("newbie", "guide.title", NewbiePanel, tall=160, bare=True, when=newbie.at_home),       # 头一次用的人才有，什么时候摆见 shell_guide
     PanelSpec("last", "last.title", LastPanel, tall=100),
     PanelSpec("watch", "watch.title", WatchPanel, tall=94, label="look"))
+
+# 退回：从 _ROWS 里去掉 DAILY，上面 HOME 的几种摆法和那条 PanelSpec 去掉 daily_home，today 的 min_h 改回 196。「今天的发现」里捡蛋那一行自己就回来了
+DAILY = _new(
+    PageSpec("daily", "nav.daily", "calendar", wide=((5, ("daily",)), (6, ("map",))), narrow=((9, ("daily",)),)),
+    PanelSpec("daily", "daily.title", DailyPanel, min_w=440, min_h=420, grow=True, single=True, label="move", veil=False, float_min=(360, 460)))
 
 RAISE = _new(
     PageSpec("raise", "nav_later.raise", "users", wide=((9, ("plan",)), (7, ("bag", "team"))), simple_if=ready),
     PanelSpec("plan", "raise.plan", PlanPanel, min_w=480, min_h=330, grow=True),
     PanelSpec("bag", "raise.bag", BagPanel, tall=170, label="move"),
     PanelSpec("team", "raise.team", TeamPanel, min_h=180, grow=True))
+# 小东西一样一块，再加一样就在这里添一条。退回：从 _ROWS 里去掉 TOOLS，大地图上每日宝箱以外的宝箱就只剩搜得到、点得到
+TOOLS = _new(
+    PageSpec("tools", "nav.tools", "tools", wide=((9, ("finder",)),)),
+    PanelSpec("finder", "chest.find", ChestFinder, min_w=360, min_h=300, grow=True, label="look"))
 BOX = _new(
     PageSpec("box", "nav_later_adv.box", "box", modes=ADVANCED, group="run", wide=((6, ("boxes",)), (4, ("homework",)))),
     PanelSpec("boxes", "box.title", BoxesPanel, modes=ADVANCED, min_w=480, min_h=330, grow=True, label="move"),
@@ -111,14 +128,18 @@ BOX = _new(
 #     _old("notify", "notification_tab", "set.notify", "bell", "look"),
 #     _old("setting", "setting_tab", "nav.setting", "gear", "bottom", modes=BOTH),
 #     _old("about", "about_tab", "nav.about", "info", "bottom", modes=BOTH),
+# 「自动抓特殊奇波」那一块、首页「发现以后」里去抓那一项，露不露都看 catch_skips.READY。名单文件留着不碍事，反复打奇波照旧认它
+CATCHING = ("catchset",) if catch_skips.READY else ()
 AUTO = _new(
     PageSpec("auto", "nav_adv.auto", "play", modes=ADVANCED, group="run",
-             wide=((3, ("routeset",)), (3, ("habits", "calib")), (4, ("start",))),
-             narrow=((4, ("routeset", "habits", "calib")), (5, ("start",)))),
+             wide=((3, ("routeset",)), (3, ("habits", "calib")), (4, ("start", *CATCHING))),
+             mid=(((3, ("routeset", *CATCHING)), (3, ("habits", "calib")), (4, ("start",))),),
+             narrow=((4, ("routeset", *CATCHING, "habits", "calib")), (5, ("start",)))),
     START,
-    PanelSpec("routeset", "auto.routeset", RoutePanel, modes=ADVANCED, min_w=330, min_h=320, max_h=640 + 38, grow=True),       # 大屏上不拉到底，空出一大截
+    PanelSpec("routeset", "auto.routeset", RoutePanel, modes=ADVANCED, min_w=330, min_h=326, max_h=640 + 38, grow=True),       # 大屏上不拉到底，空出一大截
     PanelSpec("habits", "auto.habits", HabitsPanel, modes=ADVANCED, tall=334 + 38),
-    PanelSpec("calib", "auto.calib", CalibPanel, modes=ADVANCED, tall=146 + 38, label="move"))
+    PanelSpec("calib", "auto.calib", CalibPanel, modes=ADVANCED, tall=146 + 38, label="move"),
+    *((PanelSpec("catchset", "catch.title", CatchPanel, modes=ADVANCED, min_w=380, min_h=300, max_h=640 + 38, grow=True, label="move"),) if CATCHING else ()))
 # 退回旧样子：把 _ROWS 里的 AI 换成下面这一行，再从 RETIRED 里去掉 AgentPanel。「等你点头的事」就只剩通道自己管，界面上点不到
 #     _old("agent", "AgentPanel", "nav_adv.ai", "chat", "back", page="ai"),
 AI = _new(
@@ -140,10 +161,11 @@ STATS = _new(
     PanelSpec("tally", "stats.tally", TallyPanel, modes=ADVANCED, min_w=360, min_h=250, grow=True),
     PanelSpec("share", "stats.share", SharePanel, modes=ADVANCED, min_w=360, tall=150, label="send", when=stats_cloud.opened))        # 网址空着就没有这一块
 HELP = _new(
-    PageSpec("help", "nav.help", "help", group="bottom", wide=((4, ("guide", "keys")), (4, ("trouble", "check")))),
-    PanelSpec("guide", "help.guide", GuidePanel, tall=214 + 38),
+    PageSpec("help", "nav.help", "help", group="bottom", wide=((4, ("trouble", "check")), (4, ("guide", "more", "keys")))),        # 窄的时候右边并到下面：来这一页的多半是出了毛病，先看到它
+    PanelSpec("guide", "help.guide", GuidePanel, tall=170 + 38),
+    PanelSpec("more", "more.title", MorePanel, min_w=360, tall=634 + 38),
     PanelSpec("keys", "help_adv.keys", KeysPanel, modes=ADVANCED, tall=171 + 38),
-    PanelSpec("trouble", "help.trouble", TroublePanel, tall=293 + 38),
+    PanelSpec("trouble", "help.trouble", TroublePanel, min_w=360, min_h=420, grow=True),
     PanelSpec("check", "help_adv.tools", CheckPanel, modes=ADVANCED, tall=130 + 38))
 SETTING = _new(
     PageSpec("setting", "nav.setting", "gear", group="bottom",
@@ -153,7 +175,7 @@ SETTING = _new(
     PanelSpec("notify", "set.notify", NotifyPanel, tall=112 + 38),
     PanelSpec("consent", "set.consent", ConsentPanel, min_h=86, max_h=260 + 38, grow=True),
     PanelSpec("software", "set_adv.software", SoftwarePanel, modes=ADVANCED, tall=258 + 38),
-    PanelSpec("about", "set.about", AboutPanel, tall=374 + 38))
+    PanelSpec("about", "set.about", AboutPanel, tall=454 + 38))
 
 _ROWS = (
     HOME,
@@ -163,7 +185,9 @@ _ROWS = (
          PanelSpec("one", "found.one", OnePanel, min_h=210, grow=True),       # 简易里这一栏只有它，撑满，截图跟着放大，下面不空一大块
          PanelSpec("runs", "found_adv.runs", RunsPanel, modes=ADVANCED, min_h=90, grow=True),
          PanelSpec("disk", "found_adv.disk", DiskPanel, modes=ADVANCED, tall=84)),
+    DAILY,
     RAISE,
+    TOOLS,
     AUTO,
     # find、eggs、routes、gather 四页平时没有：config.custom_tabs 里不登记它们，页面没建，左栏和「加面板」里就不出现。在那边写回来，这里不用动
     _old("find", "DailyPatrolTab", "nav_adv.find", "search", "run", min_w=500),             # 这几页的 min_w 是照它们自己最窄要多宽量的
@@ -186,9 +210,13 @@ _ROWS = (
 # 「加面板」里搜得到的别的叫法
 WORDS = {"start": "跑图 停止 自动",
          "today": "特殊 异色 闪光",
+         "daily": "日常 刷新 捡蛋 跑图",
+         "daily_home": "日常 刷新 捡蛋",
          "last": "上次 结果",
          "watch": "盯着 自己玩 看着",
-         "map": "位置 传送点",
+         "newbie": "引导 教程 第一次",
+         "more": "功能 去哪 捡蛋 反复打奇波",
+         "map": "位置 传送点 画线 导入 分享码",
          "history": "以前 记录",
          "one": "截图 详细",
          "runs": "总结",
@@ -198,6 +226,8 @@ WORDS = {"start": "跑图 停止 自动",
          "routeset": "飞多高 补漏 坐骑",
          "habits": "障碍 月卡 按键 设置",
          "calib": "灵敏度",
+         "catchset": "星结 捕捉 名单 不抓 闪光 异色 星彩",
+         "finder": "宝箱 开锁 小游戏 解谜 打怪",
          "hunt": "蹲守 群落 刷 闪光 异色 星彩",
          "routes": "画线 分享码",
          "gather": "采集 矿 材料 花"}

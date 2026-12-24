@@ -11,19 +11,14 @@ from time import monotonic
 from urllib.error import HTTPError
 from urllib.request import urlopen
 import zipfile
-from xml.etree import ElementTree
 
 from PIL import Image
 
 from .mapdata import NATIVE, REGIONS, ROOT, TILE_REGIONS, tile_file
-from .poi import FILES, GAME_ICON_DIR, GAME_ICON_MAX_SIZE, decode_text, point_entries, valid_point
-from .regions import FILENAME as REGION_FILENAME, decode_regions
+from .poi import GAME_ICON_DIR, GAME_ICON_MAX_SIZE
 
 TILE_BASE = "https://wiki-dev-patch-oss.oss-cn-hangzhou.aliyuncs.com/res/ap/map"
-POI_BASE = "https://promilia.wiki/interactive-map"
-ICONS = ("teleport-portal", "teleport-star", "teleport-simple", "kibo-puzzle", "challenge", "wumi",
-         "astraxiom", "kibo", "viewpoint", "chest", "reading", "repair", "altar-part", "other-play",
-         "egg", "sidequest", "task-point", "pending-task", "check")
+NATIVE_BASE = "https://promilia.wiki/interactive-map/native"   # 只有夏露露村那张底图，是游戏画面。那边整理的点位、画的图标不带也不下
 CELLS = sorted(((x, y) for y in range(-16, 16) for x in range(-16, 16)),
                key=lambda cell: (cell[0] + .5)**2 + (cell[1] + .5)**2)
 REQUEST_GAP = .25
@@ -38,13 +33,9 @@ def _tiles(root, region):
 
 
 def _pois(root):
-    # 游戏图标仅随素材包提供，不计入缺失清单或原站下载任务。
+    # 游戏图标和分区轮廓随软件带，不计入缺失清单或原站下载任务。
     for name, *_ in NATIVE.values():
-        yield root / "native" / name, f"{POI_BASE}/native/{name}"
-    for name in FILES.values():
-        yield root / "poi" / name, f"{POI_BASE}/data/cn-3217420/{name}"
-    for name in (*(f"{icon}.png" for icon in ICONS), "boss.svg"):
-        yield root / "poi" / "icons" / name, f"{POI_BASE}/assets/game-map-icons/pins/{name}"
+        yield root / "native" / name, f"{NATIVE_BASE}/{name}"
 
 
 def _marker(path):
@@ -55,29 +46,18 @@ def _valid(path, data):
     try:
         if path.suffix == ".404":
             return not data
-        if path.name == REGION_FILENAME:
-            return bool(decode_regions(data.decode("utf-8")))
-        if path.suffix == ".js":
-            points = point_entries(decode_text(data.decode("utf-8")))
-            return all(isinstance(p, dict) and (p.get("markerType") == "spawner"
-                       or valid_point(p)) for p in points)
-        if path.suffix == ".svg":
-            return ElementTree.fromstring(data).tag == "{http://www.w3.org/2000/svg}svg"
         with Image.open(BytesIO(data)) as image:
             if path.suffix == ".webp":
                 size = next((size for name, size, _ in NATIVE.values() if path.name == name), 256)
                 correct = image.format == "WEBP" and image.size == (size, size)
             elif path.parent.name == GAME_ICON_DIR and path.parent.parent.name == "icons":
                 correct = image.format == "PNG" and max(image.size) <= GAME_ICON_MAX_SIZE
-            elif path.parent.name == "icons":
-                correct = image.format == "PNG" and max(image.size) == 81
             else:
                 correct = image.format == "PNG" and image.size == (256, 256)
             if correct:
                 image.load()
             return correct
-    except (OSError, ValueError, SyntaxError, EOFError, ElementTree.ParseError,
-            Image.DecompressionBombError, OverflowError, RecursionError):
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError, OverflowError):
         return False
 
 
@@ -99,8 +79,7 @@ def missing_assets(root=ROOT / "maps"):
         tiles[region] = {"present": present, "expected": len(paths), "marked": marked,
                          "missing": len(paths) - present - marked}
     paths = [path for path, _ in _pois(root)]
-    missing = [(path.relative_to(root / "poi") if path.is_relative_to(root / "poi")
-                else path.relative_to(root)).as_posix() for path in paths if not _present(path)]
+    missing = [path.relative_to(root).as_posix() for path in paths if not _present(path)]
     return {"tiles": tiles, "poi": {"present": len(paths) - len(missing),
                                      "expected": len(paths), "missing": missing}}
 
@@ -160,8 +139,7 @@ def _fetch(path, url, tile, stop_event):
 
 
 def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIONS,
-                 include_poi=True, include_regions=None, tile_finished=None, tile_error=None,
-                 report_failures=None):
+                 include_poi=True, tile_finished=None, tile_error=None, report_failures=None):
     """Return new files. Report the failure count if requested, otherwise raise the first failure."""
     groups = {
         region: [(path, url) for path, url in _tiles(root, region)
@@ -169,11 +147,7 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
         for region in regions
     }
     pois = [(path, url) for path, url in _pois(root) if not _present(path)] if include_poi else []
-    region_path = root / "poi" / REGION_FILENAME
-    if include_regions is None:
-        include_regions = include_poi and groups.keys() == set(TILE_REGIONS)
-    region_needed = include_regions and not _present(region_path)
-    total = sum(map(len, groups.values())) + len(pois) + int(region_needed)
+    total = sum(map(len, groups.values())) + len(pois)
     done = new_files = 0
     failed = []  # 个别底图下载失败不中断其余下载，最后统一报错（下次启动还会补）
     lock = Lock()
@@ -231,15 +205,8 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
         except Exception as error:
             failed.append(error)
             if len(failed) == 1:
-                logging.warning("点位素材下载失败 %s", path.name, exc_info=True)
-        report("点位 · 星原档案室")
-    if region_needed and not stop_event.is_set():
-        try:
-            new_files += _fetch(region_path, f"{POI_BASE}/js/{REGION_FILENAME}", False, stop_event)
-        except Exception as error:
-            failed.append(error)
-            logging.warning("区域边界素材下载失败", exc_info=True)
-        report("区域边界 · 星原档案室")
+                logging.warning("底图下载失败 %s", path.name, exc_info=True)
+        report("底图 · 夏露露村")
     if failed:
         if report_failures is None:
             raise failed[0]
@@ -250,8 +217,7 @@ def download_all(progress, stop_event, *, root=ROOT / "maps", regions=TILE_REGIO
 # —— 从本项目 GitHub 发布页下载素材包（首选；原站逐张抓取只作备用）——
 _BUNDLE_MEMBER = re.compile(
     r"maps/(?:tiles/(?:xysg|fls)/-?\d{1,2}_-?\d{1,2}\.png(?:\.404)?"
-    r"|poi/(?:tc-\d{6}|region-exploration-data)\.js"
-    r"|poi/icons/[a-z-]{2,32}\.(?:png|svg)|poi/icons/game/[a-z0-9_]{2,40}\.png"
+    r"|poi/icons/game/[a-z0-9_]{2,40}\.png"      # 老素材包里还有星原档案室的点位、图标、轮廓，不再解出来
     r"|native/tex_minimap_\d{6}\.webp)")
 BUNDLE_LIMIT = 300_000_000  # 素材包大小上限（防止异常响应占满磁盘）
 

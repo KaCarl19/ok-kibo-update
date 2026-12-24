@@ -13,6 +13,7 @@ from typing import NamedTuple
 from src.kibo.petbox.data import grows_into
 from src.kibo.petbox.identity import clash, line_of
 from src.kibo.petbox.store import DUTIES, FIELDS, SPECIALS, Pet
+from src.kibo.work_score import TOP, span
 
 KEEP, HOME, RELEASE, CHECK = "keep", "home", "release", "check"
 GROUPS = {KEEP: "留着", HOME: "派去家园", RELEASE: "可以放生", CHECK: "待核对"}
@@ -188,15 +189,16 @@ def _home(pets, kinds, facts, numbers, needs):
         if own is not None:
             for job, now, cap in own:
                 jobs[job].append((now, cap, -p.id, True))
-        elif kind:                      # 没看过它自己的，当它能到这一种最高的：宁可多留
-            for job, _, high in kind.labour:
+        elif kind:                      # 没看过它自己的，当它能到这一种最高的：宁可多留。什么时候得到的也不知道，世界等级按加满的算
+            for job, *limits in kind.labour:
+                high = span(*limits)[1]
                 jobs[job].append((high, high, -p.id, False))
     for job, rows in sorted(jobs.items()):
         name, ahead = facts.label("labour", job) or f"工种 {job}", 0
         for rank, (now, _, pid, seen) in enumerate(sorted(rows, reverse=True), 1):
             ahead += seen
             if rank <= numbers["keep"]:
-                yield -pid, f"{name} {now} 分，排第 {rank}" if seen else f"{name}最高能到 {now} 分（没看过它自己的），排第 {rank}"
+                yield -pid, f"{name} {now} 分，排第 {rank}" if seen else f"{name}最高能到 {now} 分（没看过它自己的，按世界等级开到第 {TOP} 档以后得到的算），排第 {rank}"
             elif seen and ahead <= numbers["keep"]:         # 没看过的不占看过的名额
                 yield -pid, f"{name} {now} 分，看过的里面排第 {ahead}"
 

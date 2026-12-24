@@ -24,6 +24,8 @@ HOVER_MIN_S = .15       # 停下来升，惯性会多带几米，按得比边飞
 HOVER_MAX_S = 6.        # 停下原地升一次最多这么久
 HOVER_AIM_M = 3.        # 停下来升：升到「之后边飞边升不会太低」再多这么点，剩下的边飞边补
 CEILING_M = 1.5         # 离限高面留这么多
+STILL_AIM_M, STILL_MOST_M = 4., 25.     # 只许停下来升降的时候：升到比需要再高这么多，一次最多升降这么多
+STILL_LEAST_M, STILL_NEAR_M = 8., 30.   # ……多出这么多才停下来降，降完这么近之内不用再升回来
 SIGMA_FREE_M = 2.       # 高度误差在这以内不额外加高；再大就按多出来的八成当作自己更低
 TOUCH_SIGMA_M = 6.      # 误差攒到这么大，找块平地轻点一下重新定准
 TOUCH_FLAT_M = 8        # 平地：这么大半径内（滑过去停在哪里，只能估到两三米）
@@ -103,23 +105,26 @@ def keep_going(ahead, z, rates, direction, limit_y=None, beat=.4):
     return z - look.wanted > KEEP_M and look.can_drop(z, beat)
 
 
-def plan(ahead, z, rates, limit_y=None):
-    """返回下一次按键；不用动返回 None。"""
+def plan(ahead, z, rates, limit_y=None, still=False):
+    """返回下一次按键；不用动返回 None。still：镜头朝哪没看准，不许边飞边升降，那样升降多少和镜头仰多少有关；停下来升降的没有关系。"""
     look = _Outlook(ahead, rates, limit_y)
     if z is None or not math.isfinite(z) or not look.known:
         return None
     s, need, short, over = look.s, look.need, look.wanted - z, z - look.ceiling
     if over > 0 and short < 0:
+        if still:
+            return Move(-1, rates.seconds(-1, over, False, rest=rates.pauses), True, f"前方要从岩架或桥下面过，停下降 {over:.0f} 米")
         seconds = min(PULSE_S, max(PULSE_MIN_S, rates.seconds(-1, over, True)))
         return Move(-1, seconds, False, f"前方要从岩架或桥下面过，降 {over:.0f} 米")
     if short > SLACK_M:
         steep = look.steep(z)
-        if steep > 0:
+        if steep > 0 or still:
             # 边飞边升来不及：停下升到「之后边飞边升够得着」为止，不超过限高，也不顶到头上的东西
             room = float(look.cap[s <= look.react * 2].min(initial=np.inf)) - z
             if limit_y is not None:
                 room = min(room, limit_y - CEILING_M - z)
-            seconds = min(HOVER_MAX_S, rates.seconds(1, min(steep + HOVER_AIM_M, short + AIM_M, room), False, rest=rates.pauses))
+            rise = min(short + STILL_AIM_M, STILL_MOST_M) if still else min(steep + HOVER_AIM_M, short + AIM_M)
+            seconds = min(HOVER_MAX_S, rates.seconds(1, min(rise, room), False, rest=rates.pauses))
             if seconds < HOVER_MIN_S:
                 return None
             return Move(1, seconds, True, f"前方地面太近太高，还差 {short:.0f} 米，停下原地升")
@@ -132,6 +137,11 @@ def plan(ahead, z, rates, limit_y=None):
     seconds = min(PULSE_S, rates.seconds(-1, spare - KEEP_M, True))
     while seconds >= PULSE_MIN_S:
         if look.can_drop(z, seconds):
+            if still:
+                near = float(need[s <= STILL_NEAR_M].max(initial=-np.inf))
+                drop = min(spare - KEEP_M, z - near - KEEP_M, STILL_MOST_M)
+                return None if drop < STILL_LEAST_M else Move(
+                    -1, rates.seconds(-1, drop, False, rest=rates.pauses), True, f"比前方需要的高 {spare:.0f} 米，停下降")
             return Move(-1, seconds, False, f"比前方需要的高 {spare:.0f} 米，边飞边降")
         seconds -= .2
     return None

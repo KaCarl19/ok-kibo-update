@@ -56,12 +56,24 @@ def main():
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
     real_pixels()
     keep_com()
-    if "--project" in sys.argv[:-1]:
-        note_crash(sys.argv[sys.argv.index("--project") + 1])
+    project = sys.argv[sys.argv.index("--project") + 1] if "--project" in sys.argv[:-1] else ""
+    if project:
+        note_crash(project)
     from ok.child_session import agent, agent_server, host
     host.agent_script = lambda: os.path.abspath(__file__)           # 它去起别的助手时，起的还是这一份
     agent_server.__file__ = os.path.join(HERE, "agent_server.py")   # 它重开自己时，在自己的文件夹里找 agent.py
-    return agent.main()
+    try:                                                            # 每一步留一句，助手没起来时看得出断在哪。记不成照样起
+        from src.kibo import helper_trail
+        from ok.child_session import launcher
+        helper_trail.watch_agent(project, agent, launcher)
+    except Exception:
+        return agent.main()
+    code = "出错"
+    try:
+        code = agent.main()
+        return code
+    finally:                                                        # 少了这一句的，是半路被结束的
+        helper_trail.note(project, f"这一步做完了，返回 {code}")
 
 
 if __name__ == "__main__":

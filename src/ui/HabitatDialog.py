@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, Q
 from src.kibo import daily_search
 from src.kibo.capture_cards import CARD_NOTICE
 from src.kibo.habitat_patrol import Targets, rehearse, rehearse_arrivals
-from src.kibo.kibo_marks import is_confirmed, is_likely
 from src.kibo.lineage import GroupTarget, SPECIES, attackable
 from src.kibo.map_service import MapService
 from src.kibo.patrol import DATA, Hold, PROJECTIONS, REGIONS, Route
@@ -497,7 +496,7 @@ class HabitatDialog(QDialog):
                 day = service._check_day()
                 if not day:
                     raise Hold("游戏日待核对")
-                rows = [m for m in service.kibo_marks.marks(region, include_suspect=True) if is_confirmed(m) or is_likely(m)]
+                rows = [*service.kibo_marks.marks(region), *service.kibo_marks.likely(region)]
                 summary = daily_search.daily_mark_summary(rows, region=region, now=service.clock())
                 if summary.day != day:
                     raise Hold("标记已换日")

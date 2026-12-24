@@ -6,6 +6,7 @@ from threading import Lock
 
 import cv2
 
+from src.kibo.kibo_marks import is_over
 from src.kibo.map_service import APMAP_DIR
 from src.kibo.live_debug import DebugImages, live, metrics
 from src.kibo.susu import icon_file
@@ -152,7 +153,7 @@ class LiveWeb:
                         self.coverage_payloads[area] = payload
                     self.coverage_keys[area] = key
         scale = sample.m_per_px or METERS_PER_PIXEL.get(region)
-        marks = [{k: m[k] for k in ("id","region","x","y","edge","hits","first","last","source","radius") if k in m}
+        marks = [{k: m[k] for k in ("id","region","x","y","edge","hits","first","last","source","radius") if k in m} | ({"over": True} if is_over(m) else {})
                  for m in self.service.kibo_marks.marks()]
         route = self.service.route_snapshot(region)
         route.pop("mountains")  # 静态航段按版本单独传送。

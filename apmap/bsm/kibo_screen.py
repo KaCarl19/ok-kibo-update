@@ -108,7 +108,15 @@ def marker(frame, template, recognize=None, minimap_circle=None):
     return None
 
 
+def markers(frame, template, recognize=None, minimap_circle=None):
+    """画面上的每一处：(横向比例, 米数)。这里的认法一张只认得出一处。"""
+    reading = marker(frame, template, recognize, minimap_circle)
+    return [reading] if reading else []
+
+
 RIM_MIN = .66
+APART = 45          # 画面上的标记和小地图图标的方向最多差多少度。箭头跟着人转，不跟着镜头：飞着的时候差 20 度以内，转弯时能差 30 多度
+CLEARLY = 15        # 换一种配法要多差这么多度，才算分得清
 
 
 def rim_candidate(minimap, template):
@@ -133,6 +141,47 @@ def clamped(minimap, icon):
     return math.hypot(icon[0]/ratio-CENTER[0], icon[1]/ratio-CENTER[1]) >= RIM_MIN*RADIUS
 
 
+def _facing(heading, horizontal, hfov):
+    """画面上横向这一处朝哪边。"""
+    return math.radians(heading) + math.atan((2*horizontal-1)*math.tan(math.radians(hfov/2)))
+
+
+def pair(fix, minis, heading, readings, hfov=90):
+    """哪个图标配哪一处标记，一个对一个。返回和 minis 一样长的 [(横向比例, 米数) 或 None]。
+    总共差得最小的那种配法里，换一种就明显变差的才算；分不清的宁可不要米数，配错了会差几十米。读不出米数的（None）也占一个位置。"""
+    if heading is None:
+        # 不知道镜头朝哪边：两边都只有一个才配得上
+        only = len(minis) == len(readings) == 1 and readings[0][1] is not None
+        return [readings[0]] if only else [None] * len(minis)
+    readings = readings[:6]
+    scale = METERS_PER_PIXEL[fix.region]
+    costs = {}
+    for i, (x, y, _) in enumerate(minis):
+        dx, dy = x-fix.x, y-fix.y
+        for j, (horizontal, distance) in enumerate(readings):
+            off = math.degrees(abs(math.remainder(_facing(heading, horizontal, hfov)-math.atan2(dx, -dy), 2*math.pi)))
+            if off <= APART and (distance is None or math.hypot(dx, dy)*scale <= distance + 12):
+                costs[i, j] = off
+
+    def best(banned=None, i=0, used=frozenset()):
+        if i == len(minis):
+            return 0., ()
+        alone, rest = best(banned, i+1, used)
+        found = alone + APART + CLEARLY, rest
+        for j in range(len(readings)):
+            if j not in used and (i, j) in costs and (i, j) != banned:
+                more, rest = best(banned, i+1, used | {j})
+                found = min(found, (more + costs[i, j], ((i, j), *rest)))
+        return found
+
+    total, chosen = best()
+    paired = [None] * len(minis)
+    for i, j in chosen:
+        if readings[j][1] is not None and best((i, j))[0] - total >= CLEARLY:
+            paired[i] = readings[j]
+    return paired
+
+
 def estimate(fix, mini, heading, reading, hfov=90, *, single_channel=False):
     x,y,edge = mini
     scale = METERS_PER_PIXEL[fix.region]
@@ -144,8 +193,7 @@ def estimate(fix, mini, heading, reading, hfov=90, *, single_channel=False):
         horizontal, distance = reading
         paired = lower <= distance + 12
         if heading is not None:
-            camera = math.radians(heading) + math.atan((2*horizontal-1)*math.tan(math.radians(hfov/2)))
-            paired &= abs(math.remainder(camera-angle, 2*math.pi)) <= math.radians(45)
+            paired &= abs(math.remainder(_facing(heading, horizontal, hfov)-angle, 2*math.pi)) <= math.radians(APART)
         if not paired:
             reading = None
     if single_channel and not reading:

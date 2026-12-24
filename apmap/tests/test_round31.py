@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import threading
 import unittest
 from unittest.mock import patch
@@ -10,10 +9,9 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from bsm import assets, regions
-from bsm.mapdata import ROOT, SIZE, cache_paths
+from bsm import regions
+from bsm.mapdata import ROOT, cache_paths
 from bsm.imageio import imread_any
-from bsm.poi import FILES, decode, point_entries
 from bsm.render import viewport_image
 from bsm.store import REGION_LAYER_KEYS, UserStore, sanitize
 
@@ -54,25 +52,16 @@ class RegionTests(unittest.TestCase):
         polygon = [[101, 100], [101, 101], [100.8, 101], [100.8, 100.2], [100, 100.2], [100, 100]]
         for outline in (False, [[0, 0], [1, 1], [2, 2]], [[0, 0], [1, 1], [2, True]],
                         [[0, 0], [1, 1], [2, float("inf")]], [1, 2, 3]):
-            self.assertFalse(assets._valid(Path(regions.FILENAME),
-                                           assignment([{"name": "test", "outline": outline}]).encode()))
+            with self.assertRaises(ValueError):
+                regions.decode_regions(assignment([{"name": "test", "outline": outline}]))
         decoded = regions.decode_regions(assignment([{"name": "test", "outline": polygon}]))
         item, = regions._geometry(decoded["xysg"]).regions
         self.assertGreater(cv2.pointPolygonTest(item.polygon, item.anchor, False), 0)
 
-    @unittest.skipUnless(regions.REGION_FILE.is_file() and (ROOT / "maps" / "poi" / FILES["xysg"]).is_file(),
-                         "downloaded region and POI fixtures are required")
-    def test_live_geometry_and_chest_coordinates(self):
+    def test_live_geometry(self):
         maps = regions.load_regions()
         self.assertEqual({key: len(value.regions) for key, value in maps.items()}, {"xysg": 5, "fls": 4, "xll": 0})
         xysg = maps["xysg"]
-        woodland = next(r for r in xysg.regions if r.name == "倚风林地")
-        points = point_entries(decode(ROOT / "maps" / "poi" / FILES["xysg"]))
-        chests = [(p["map"]["lng"], SIZE - p["map"]["lat"]) for p in points
-                  if p.get("category") == "chest" and str(p.get("raw", {}).get("worldAreaIds")) == "100001"]
-        self.assertTrue(chests)
-        self.assertGreaterEqual(sum(cv2.pointPolygonTest(woodland.polygon, p, False) >= 0
-                                    for p in chests) / len(chests), .8)
         self.assertGreater(cv2.pointPolygonTest(xysg.outer[0], VORTEX_CENTER, False), 0)
         for region_map in maps.values():
             self.assertEqual(len(region_map.outer), 1)
@@ -108,16 +97,6 @@ class RegionTests(unittest.TestCase):
                 midpoint = (200 + second_left) / 2
                 self.assertTrue(np.all(np.abs(line[:, 0] - midpoint) <= 3), line)
                 self.assertGreater(np.ptp(line[:, 1]), 80)
-
-    def test_optional_asset_download(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            stop = SimpleNamespace(is_set=lambda: False)
-            with patch.object(assets, "_fetch", return_value=1) as fetch:
-                self.assertEqual(assets.download_all(lambda *_: None, stop, root=root, regions=(),
-                                                     include_poi=False, include_regions=True), 1)
-                fetch.assert_called_once_with(root / "poi" / regions.FILENAME,
-                                              f"{assets.POI_BASE}/js/{regions.FILENAME}", False, stop)
 
     def test_layer_preferences_persist(self):
         self.assertTrue(all(sanitize({})[key] for key in REGION_LAYER_KEYS))

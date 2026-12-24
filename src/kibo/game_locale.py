@@ -10,6 +10,12 @@ import unicodedata
 
 LANGS = ("zh-CN", "zh-TW", "ja")
 SERVERS = {"zh-TW": "繁中服", "ja": "日服"}
+
+
+def only_runs(lang):
+    """捡蛋、捡宝箱、打群落在这个服能不能做：外服做不成，返回为什么；国服和还没认出来的是空串。
+    飞和下坐骑是跑图自己按的，按 F、读等级、开打要走作业那道外服关，会被拦：不先停下就是一处一处白飞。"""
+    return f"{SERVERS[lang]}现在只能跑图，捡蛋、打群落这些还没做好" if lang in SERVERS else ""
 GAME_PREFIX = "AzurPromilia"
 GAME_EXES = [GAME_PREFIX + suffix + ".exe" for suffix in ("", "JP", "TW", "HK", "Global", "KR", "EN", "SEA")]
 JAPANESE_PAID = tuple("ショップ 課金 课金 購入 购入 チャージ ガチャ スカウト 月パス マンスリー パック 有償 有偿".split())
@@ -36,10 +42,35 @@ PHRASES = {
     "ゲームの更新が検出されました": "检测到游戏更新", "リソースの更新が必要": "资源需要更新", "古いサーバーバージョン": "服务器版本号过时",
     "接続が切断されました": "已断开连接", "通信がタイムアウト": "心跳超时", "前回の接続を復元できません": "无法恢复上一次连接",
     "メンテナンスが完了しました": "维护更新完成",
+    # 日服公开表里的写法，还没有实机对过。付费的：「契約」两个字不能单独收，任务里到处是「スターリンクの契約を結ぼう」
+    "プロミリア漫遊記": "普罗米利亚游记", "今シーズンの漫遊記": "本期游记", "プレミアム漫遊記": "豪华版游记", "漫遊記レベル": "游记等级",
+    "漫遊記追憶": "游记拾遗", "漫遊記復刻": "游记拾遗", "漫遊記": "游记", "新しいシーズンが開催": "本期游记开启",
+    "伝書契約": "飞信订约", "契約の残り日数": "订阅剩余天数", "契約後に即時獲得": "签订后立即获得",
+    "観測特典": "定向观测", "単発観測": "单次观测", "ピックアップ": "定向映照",
+    "星灯り交換所": "星光商店", "星願家具": "星愿家私", "星砂の通路": "星沙通路", "キャラクタースキン": "角色装扮", "キボスキン": "奇波装扮",
+    "キボの衣替え": "奇波装扮", "星臨者スキン": "星临者装扮", "星臨者の衣装変更": "主角时装", "今週残り": "本周限购", "今月残り": "本月限购",
+    # 骑乘、传送。「できません」不能一概当成「无法」，只收跑图会碰到的整句
+    "キボを召喚": "召出奇波", "ジャンプ": "跳跃", "2回押す": "双击", "騎乗できません": "无法骑乘", "マウントに騎乗できません": "无法使用坐骑",
+    "マウントを使用できません": "无法使用坐骑", "この騎乗キボは水場では活動できません": "此坐骑无法在水域活动", "騎乗はクールタイム中": "骑乘冷却中",
+    "マウントを装備していません": "尚未装备坐骑", "マウントホイール": "坐骑轮盘", "飛行キボから降りてください": "请先离开飞行坐骑", "飛行できません": "无法飞行",
+    "満腹度": "饱腹值", "ワープできません": "无法传送", "ワープポイント": "传送点", "未解放": "未解锁", "マップを開けません": "无法打开地图",
+    "農園に入れません": "无法进入家园", "編成を調整できません": "不可调整编队", "難易度を切り替えできません": "无法切换地图难度",
+    "活躍度の切り替えはまだクールタイム中": "活跃度等级还在冷却", "活躍度レベルが不足": "活跃度等级不够",
+    # 断线
+    "接続が切れました": "当前连接失效", "再接続に失敗": "重连失败", "再接続失敗": "重连失败", "再接続": "重新连接", "ネットワーク接続に失敗": "网络连接失败",
+    "サーバーに接続できません": "无法连接服务器", "ネットワーク状態が不安定": "网络状态不佳", "ネットワークタイムアウト": "网络超时",
+    "ログイン画面に戻ります": "返回登录",
+    "空白部分をタップして閉じる": "点击空白处关闭", "空白部分をタップ": "点击空白处关闭", "任意の場所をタップして閉じる": "点击任意位置关闭",
+    # 世界等级七档
+    "原点の星溯": "初之星溯", "智慧の星泉": "启之星泉", "躍動の星湧": "跃之星涌", "瑩明の星洄": "莹之星洄", "霊妙の星流": "灵之星流",
+    "幽玄の星洋": "幽之星洋", "恒久の星淵": "恒之星渊",
 }
+# 整块字就是它才换，而且已经认定是日服：国服也有叫「混乱」的状态
+WHOLE_JA = {"沈黙": "沉寂", "平穏": "平静", "活発": "活跃", "異変": "异动", "混乱": "紊乱", "狂騒": "狂躁"}
 
 
-TW_PHRASES = ("召喚出奇波",)
+# 国服一个字都不会这么写的，还没认出是哪个服、又已经转成简体的时候也照样换
+TW_PHRASES = ("召喚出奇波", "漫遊記追憶", "漫遊記復刻", "漫遊記", "伝書契約", "観測特典", "単発観測", "星願家具")
 
 
 def game_exe(name):
@@ -86,17 +117,34 @@ def _fold(text):
     return unicodedata.normalize("NFKC", text).translate(str.maketrans("ポプパピペ", "ボブバビベ"))
 
 
+# 日文小字、长音、浊点常被读成形近的字。前两种在真的日服画面裁图上见过：「ショッフ」「デイリ一」
+_LOOSE = {"ー": "[ー一—―-]", "ッ": "[ッツ]", "ャ": "[ャヤ]", "ュ": "[ュユ]", "ョ": "[ョヨ]", "ブ": "[ブフ]", "ボ": "[ボホ]", "バ": "[バハ]"}
+# 付费词读错一点也要认得。「パック」不收：和「フィードバック」里的「バック」分不开
+_PAID_KANA = tuple((re.compile("".join(_LOOSE.get(c, re.escape(c)) for c in _fold(word))), word)
+                   for word in ("ショップ", "ガチャ", "チャージ", "マンスリー", "月パス"))
+
+
+def _mend(text):
+    """把读错的日文付费词改回原样。"""
+    folded = _fold(text)
+    if len(folded) == len(text):
+        for pattern, word in _PAID_KANA:
+            for match in pattern.finditer(folded):
+                text = text[:match.start()] + word + text[match.end():]
+    return text
+
+
 @lru_cache(maxsize=1)
 def _patterns():
     entries = []
     for source, target in sorted(PHRASES.items(), key=lambda item: -len(item[0])):
         key = _fold(_convert(source)).replace("(", "").replace(")", "")
         sep = r"[\s()（）]*"
-        letters = [re.escape(c) for c in key]
+        letters = [_LOOSE.get(c, re.escape(c)) for c in key]
         exact = sep.join(letters)
         # GPT：只允许较长片语在整框内错一个字，避免短菜单名误触发。
         fuzzy = None
-        if len(key) >= 5 and detect(source) == "ja":
+        if len(key) >= 5 and detect(source) == "ja" and source != "キボスキン":     # 错一个字就是「キボスキル」（奇波技能）
             fuzzy = re.compile("|".join(sep.join(letters[:i] + ["."] + letters[i+1:]) for i in range(len(key))))
         entries.append((re.compile(exact + (r"\s*[)）]?" if "）" in source else "")), fuzzy, target))
     return entries
@@ -104,8 +152,18 @@ def _patterns():
 
 @lru_cache(maxsize=1)
 def _simplified_phrases():
-    # 只取繁中服专有用词；日服纯汉字词（如「編成」）转简体后是国服也会出现的「编成」，不能换。
+    # 只取国服不会出现的写法；日服纯汉字词（如「編成」）转简体后是国服也会出现的「编成」，不能换。
     return tuple((_convert(k), PHRASES[k]) for k in TW_PHRASES)
+
+
+@lru_cache(maxsize=1)
+def _whole_ja():
+    return {_convert(k): v for k, v in WHOLE_JA.items()}
+
+
+def _draws(text):
+    """日服抽卡按钮写「1回観測」，换成「观测1次」，付费护栏认的是这个次序。"""
+    return re.sub(r"(\d{1,3})\s*回\s*观测", r"观测\1次", text) if "回" in text else text
 
 
 @lru_cache(maxsize=2048)
@@ -119,8 +177,10 @@ def canonical(text, lang=None):
         # 框架按软件语言先转过简体时，「召喚出奇波」已变成「召唤出奇波」，国服不会出现这种写法，照样换成国服用词。
         for source, target in _simplified_phrases():
             text = text.replace(source, target)
-        return text
-    result = _convert(text)
+        return _draws(text)
+    result = _draws(_convert(_mend(text)))
+    if lang == "ja" and (whole := _whole_ja().get("".join(result.split()))):
+        return whole
     result = re.sub(r"离\s*陆\s*(?:できません|できない|不可)", "无法起飞", result)
     result = re.sub(r"(?:無法|无法|不能|不可)\s*起\s*飞", "无法起飞", result)
     if "円" in text:
@@ -135,7 +195,59 @@ def canonical(text, lang=None):
     return result
 
 
+@lru_cache(maxsize=4096)
+def _only_simplified(char):
+    """国服这么写、繁体不这么写的字，去掉日文新字体（「国」「体」「会」）。剩下的日文也不是全不用：「机」「里」「后」，见 _japanese_too。"""
+    return _simple2trad().convert(char) != char and _cc()[0].convert(char) == char
+
+
+def _japanese_too(char):
+    """日文也常用的字（日文字符集第一水准）。连着的汉字里只有它们像简体的，不能说明是国服：「猪突猛進絶対禁止」。"""
+    try:
+        return char.encode("shift_jis")[0] < 0x98
+    except UnicodeEncodeError:
+        return False
+
+
+@lru_cache(maxsize=1)
+def _simple2trad():
+    from opencc import OpenCC
+    return OpenCC("s2t")
+
+
+@lru_cache(maxsize=1)
+def _mainland_words():
+    """国服界面上的词，取自场景表，只留带简体字的：「取消」「使用」日文也这么写。付费的词、「公告」「背包」日文不这么写，也算。
+    「公告」「背包」「商城」繁中服写得一模一样：繁中服头一眼只读到这几个字，会先当成国服，够三块繁体字才改过来（docs/spec/scenes.md）。"""
+    from src.kibo.channel import scenes
+
+    def flat(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (tuple, list, frozenset)):
+            for one in value:
+                yield from flat(one)
+        elif isinstance(value, dict):
+            yield from flat(tuple(value.values()))
+    tables = [value for name, value in vars(scenes).items() if name.isupper() and name != "SCENES"]
+    marks = [(mark.title, mark.every, mark.words) for scene in scenes.SCENES.values() for mark in scene.marks]
+    words = {"".join(word.split()) for word in flat([tables, marks])} | {"启动", "网络", "服务器", "冒险", "关闭", "跳过"}
+    own = {"公告", "背包", *PAID_WORDS} - set(JAPANESE_PAID)
+    return tuple(sorted(word for word in words | own if len(word) >= 2 and re.fullmatch("[㐀-鿿]+", word)
+                        and (word in own or any(map(_only_simplified, word)))))
+
+
+@lru_cache(maxsize=2048)
+def mainland(text):
+    """这块字能不能说明是国服：有国服界面上的词，或者连着五个以上的汉字，里面有简体字。
+    零散一两个字不算：识字引擎不认识谚文，会把韩服的词读成「卫合」「只丘」，英文画面上的图案也会读出「口」。"""
+    text = "".join(text.split())
+    return any(word in text for word in _mainland_words()) or any(
+        _only_simplified(char) and not _japanese_too(char) for run in re.findall("[㐀-鿿]{5,}", text) for char in run)
+
+
 def observe(task, names):
+    """记一眼画面上的字，认是哪个服，写进 task._game_lang。认不出的留 None：是「还没认出来」，不是国服也不是外服。"""
     votes = Counter(filter(None, map(detect, names)))
     if not votes:
         return
@@ -145,13 +257,21 @@ def observe(task, names):
     foreign = [lang for lang in ("ja", "zh-TW")
                if counts[lang] >= VOTES_MIN and counts[lang] >= VOTES_SHARE * total]
     if foreign:
-        task._game_lang = max(foreign, key=counts.__getitem__)
-    elif getattr(task, "_game_lang", None) not in SERVERS:
+        task._game_lang = foreign[0]                # 有假名就是日服：日文汉字里「報酬」「強化」也算繁体票，常比假名还多
+    elif (getattr(task, "_game_lang", None) not in SERVERS and counts["zh-CN"] >= counts["ja"] + counts["zh-TW"]
+          and any(detect(name) == "zh-CN" and mainland(name) for name in names)):
         task._game_lang = "zh-CN"
+
+
+def observe_boxes(task, boxes):
+    """认过的字已经换成国服用词了：拿原来的字认，不然日服的画面换得越全，越像国服。"""
+    observe(task, [raw if isinstance(raw := getattr(b, "raw_name", None), str) else b.name for b in boxes])
 
 
 class LocaleOCR:
     def fix_texts(self, detected_boxes):
+        for box in detected_boxes:
+            box.raw_name = box.name
         observe(self, [b.name for b in detected_boxes])
         result = super().fix_texts(detected_boxes)
         for box in detected_boxes:

@@ -3,6 +3,7 @@ import json
 import math
 from dataclasses import dataclass
 
+from src.kibo import no_go
 
 K_FORWARD = 1.0
 FIXED_HEIGHT_M = 30
@@ -69,11 +70,13 @@ def target_bound(height, region, xy, point, grid, labels):
 
 class Coverage:
     """飞行用 observe_bound；observe 保留历史 100 米球，用于估算和旧录像对照。
-    targets 是 snap.places 给的那些，带 z 的用它当脚下高度；ground_at(x, y) 是地面多高，没有地形数据不给。"""
-    def __init__(self, targets, ground_at=None):
-        targets, self.ground_at = list(targets), ground_at
-        self.estimate = None if getattr(self, "_child", False) else _Child(targets)
+    targets 是 snap.places 给的那些，带 z 的用它当脚下高度；ground_at(x, y) 是地面多高，没有地形数据不给。
+    region 是哪张图：给了才认得空气墙，围墙里的目标人也在里面才算看到。"""
+    def __init__(self, targets, ground_at=None, region=""):
+        targets, self.ground_at, self.region = list(targets), ground_at, region
         self.targets = {p.id: (p.x, p.y) for p in targets}
+        self.shut = {key: k for key, at in self.targets.items() if (k := no_go.pocket(region, *at))}      # 在哪一块围墙里，不在的不记
+        self.estimate = None if getattr(self, "_child", False) else self._twin()
         self.scanned = set()
         self.segment_scanned = set()
         self.skipped = []
@@ -97,13 +100,18 @@ class Coverage:
             cells = swept.cells_for(region)
         except Exception:                        # 地形读不出来也照样跑图，只是少了地面多高
             cells = None
-        return cls(snap.places(region), cells.height if cells and cells.data is not None else None)
+        return cls(snap.places(region), cells.height if cells and cells.data is not None else None, region)
+
+    def _twin(self):
+        """同一批目标，另记一本。"""
+        twin = _Child(())
+        twin.targets, twin.shut, twin.region = self.targets, self.shut, self.region
+        return twin
 
     def replay_height(self, now, airborne, recent):
         self.replay = True
         if self.carried is None:
-            self.carried = _Child(())
-            self.carried.targets = self.targets
+            self.carried = self._twin()
         # 直接估计仍限 15 秒。仅在后 15 秒加 10 米，低空也保留固定余量。
         self.carried_height = (recent[1] + 10 if airborne and recent and recent[1] >= 0
                                and recent[0] > self.carry_after and 15 < now - recent[0] <= 30 else None)
@@ -118,8 +126,7 @@ class Coverage:
     def observe_fixed(self, now, xy, scale):
         """回放验收专用，非飞行或定位无效传空位置。独立计时，不参与补扫。"""
         if self.fixed is None:
-            self.fixed = _Child(())
-            self.fixed.targets = self.targets
+            self.fixed = self._twin()
         self.fixed.observe(now, xy, scale, FIXED_HEIGHT_M)
 
     def replay_report(self):
@@ -171,8 +178,7 @@ class Coverage:
         self.ground_at = self.ground_at or ground_at
         self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * sigma))
         if self.near is None:
-            self.near = _Child(())
-            self.near.targets = self.targets
+            self.near = self._twin()
         self.near._observe(now, xy, scale, 0., 100, 0, lambda key: self._apart(key, z, 0.))
 
     def _apart(self, key, z, spare):
@@ -205,7 +211,7 @@ class Coverage:
                 or not all(math.isfinite(v) for v in (*xy, height, scale, now))):
             self.since.clear()
             return
-        confirmed = self.segment_scanned if bound_at else self.scanned
+        confirmed, here = self.segment_scanned if bound_at else self.scanned, None
         for key, point in self.targets.items():
             if key in confirmed:
                 continue
@@ -213,12 +219,25 @@ class Coverage:
             if d*d + height*height > radius*radius:
                 self.since.pop(key, None)
                 continue
+            if key in self.shut:
+                here = no_go.pocket(self.region, *xy) if here is None else here
+                if no_go.hidden(self.shut[key], here):
+                    self.since.pop(key, None)
+                    continue
             h = bound_at(key) if bound_at else height
             if h is None or d*d + h*h > radius*radius:
                 self.since.pop(key, None)
             elif now-self.since.setdefault(key, now) >= 1.5:
                 confirmed.add(key)
                 self.scanned.add(key)
+
+    def behind(self, key, xy):
+        """站在 xy 看这一处，隔着空气墙。"""
+        return key in self.shut and bool(no_go.hidden(self.shut[key], no_go.pocket(self.region, *xy)))
+
+    def near_left(self, xy, scale, reach):
+        """reach 米以内还有没有没扫到、在 xy 这里看得到的。"""
+        return any(key not in self.scanned and math.dist(xy, at) * scale <= reach and not self.behind(key, xy) for key, at in self.targets.items())
 
     def rows(self):
         carried = self.carried_only()

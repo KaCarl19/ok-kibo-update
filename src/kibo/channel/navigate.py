@@ -219,7 +219,8 @@ class Navigator:
             kind = seen.scene, seen.scene == "unknown" and (hands_off(look) or ("",))[0]
             same = same + 1 if kind == last else 1
             last, waited = kind, self.tools.now() - start
-            if same >= SAME and (seen.scene != "unknown" or waited >= self.options.patience):
+            # 还没认出是哪个服的也多等等（look.lang 是空的）：按钮不认得是哪个服的字就不点，早早定下来只会停在这里
+            if same >= SAME and (seen.scene != "unknown" and look.lang or waited >= self.options.patience):
                 self._still = hands_off(look) if seen.scene == "unknown" else None
                 if seen.hot:
                     raise _Halt(seen.scene, PAYING, keep=False, ask="忙完以后回到大世界，再点继续。")
@@ -237,6 +238,9 @@ class Navigator:
                 raise _Halt(here, self._why[step])
         if path := self._path(here, goal, lambda origin, edge: not self._refuse(origin, edge)):
             return path[0][1]
+        # 走不到头，可是这一屏自己会过去（领月卡的那一屏）：先等它过去，停在真要用户动手的那一屏上
+        if edge := next((edge for edge in s.SCENES[here].edges if isinstance(edge.send, s.Wait) and not self._refuse(here, edge)), None):
+            return edge
         full = self._path(here, goal, lambda origin, edge: edge.auto)
         raise _Halt(here, next((why for origin, edge in full if (why := self._refuse(origin, edge))), ""))
 

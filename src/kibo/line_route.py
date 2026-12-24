@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
+from src.kibo.no_go import walled_off
 from src.kibo.swept import RULE, Rule
 
 TERRITORY = Path(__file__).resolve().parents[2] / "user_data" / "boss_territory.json"
@@ -29,7 +30,8 @@ FINE = 2048              # 挡路图每边这么多格，和 obstacles 的障碍
 COARSE = 8               # 找路时 8 格并成一格，约 8–10 米
 EDGE, ZONE, BOSS, HILL, BUILDING = 1, 2, 4, 8, 16
 KINDS = {EDGE: "edge", ZONE: "zone", BOSS: "boss", HILL: "hill", BUILDING: "building", 0: "pocket"}
-SPARE = 1.5              # 挡路的地方往外多算一格半：按格子查过的线，跑图时逐条精确检查也一定通过
+SPARE = 6.               # 挡路的地方往外多算六格，一格约一米：转弯会甩出去几米。只求跑图时逐条精确检查一定通过的话，一格半就够
+STATION_SPARE, STATION_M = 1.5, 30.      # 传送点落脚的地方周围这么多米，只多算一格半：有的紧挨着禁飞区、首领领地，照六格算它就用不了了
 BOSS_SPARE_M = 5.        # 转弯会甩出去几米，别贴着领地边走
 WALL_M = 8.              # 禁飞区自带的余量不到这么多的，按这么多算：空气墙只留了 3 米，偏几米就撞上
 HILL_SIDE_M = 8.
@@ -45,6 +47,7 @@ LINE_MIN_M = 20.         # 比这还短的线不当回事
 BESIDE_M = 80.           # 挪开以后离画线不超过这么远，线上的东西还扫得到，算沿着画线飞
 FREE_MIN_M = 40.         # 两处障碍中间能飞的一小截不到这么长，就一起绕过去，不来回拐
 BACK_M = 30.             # 提前这么远开始绕，拐得缓一些
+FOLLOW_M = 30.           # 飞的路线离画的线不到这么远，才算照着画的飞
 NEAR_M = 150.            # 传送点离航点这么近，跑图时就直接飞过去（「传送点距航点(米)」的默认值）
 FIRST_M = 45.            # 传送点远时，第一个航点放在离它这么近的地方：跑图时按第一个航点挑传送点
 CHAIN_M = 80.            # 离下一笔的第一个航点不到 60 米时，跑图时不传送、直接飞过去；留点余地
@@ -63,6 +66,7 @@ UNKNOWN_SLOWER = 1.15    # 没有地形数据，不知道要翻多少山，多�
 # 真飞会切弯、往低处偏。模拟里只扣 5 米时，说能扫到的有 2% 其实漏了，都是压在范围边上的
 SCAN_SLACK_M, SCAN_SIDE_M, SCAN_HIGH_M = 4., 8., 6.
 SCAN_STAY_M = 16.        # 要连续 1.5 秒在范围里
+CAVE_M = 20.             # 站的地方比地表低这么多，就说它在洞里
 SCAN_BLIND = .8          # 没有地形数据时按平面的八成算（80 米），和现有规划一致
 
 
@@ -139,6 +143,7 @@ class LineRoute:
     seen: tuple = ()         # 整条路线能扫到的登记点编号
     missed: tuple = ()       # over_targets：扫不到的 (编号, 原因)
     exact: bool = False      # 按本机真实地形算的；为假时没有数据包，山和高度都没算
+    clearance: float = 15.   # 照离地多少米算的；没有地形数据时不起作用
     any_mode: bool = True    # 「路线文件」也能原样飞；为假时穿过地图上标着的建筑，只能用「回放我的录制」那条路飞
 
     @property
@@ -207,6 +212,7 @@ class FlightMap:
         self.cell = MAP_PX / FINE
         self.blocked = blocked if marked else blocked & ~np.uint8(BUILDING)
         self.shut, self.tight, self.marked = self.blocked > 0, blocked > 0, marked
+        self.clearance = LineRoute.clearance if ground is None else ground.clearance
         # 排路线时同一个航点、同一段要问很多遍，记住答案
         self.station, self.rise = lru_cache(20000)(self.station), lru_cache(20000)(self.rise)
 
@@ -282,8 +288,11 @@ def build_map(region, scale, edges=None, stations=(), bosses=(), zones=(), build
     marked：躲不躲地图上标的建筑，不给就看有没有真实地形。"""
     from src.kibo.boundary import MARGIN_M
     cell = MAP_PX / FINE
-    spare = SPARE * cell * scale
-    blocked = np.zeros((FINE, FINE), np.uint8)
+    spare, less = SPARE * cell * scale, (SPARE - STATION_SPARE) * cell * scale
+    blocked, landing = np.zeros((FINE, FINE), np.uint8), np.zeros((FINE, FINE), np.uint8)
+    for x, y in {p for s in stations for p in ((s.x, s.y), s.spot)}:
+        cv2.circle(landing, (round(x / cell - .5), round(y / cell - .5)), round(STATION_M / (cell * scale)), 1, -1)
+    spare = spare - less * landing.astype(np.float32)          # 每一格往外多算几米
 
     def paint(polygon):
         mask = np.zeros((FINE, FINE), np.uint8)
@@ -306,8 +315,9 @@ def build_map(region, scale, edges=None, stations=(), bosses=(), zones=(), build
     for boss in bosses:
         mask = np.zeros((FINE, FINE), np.uint8)
         centre = round(boss.x / cell - .5), round(boss.y / cell - .5)
-        cv2.circle(mask, centre, math.ceil((boss.radius_m + BOSS_SPARE_M + spare) / (cell * scale)), 1, -1)
-        blocked[mask > 0] |= BOSS
+        for kind, cells in ((1, SPARE), (2, STATION_SPARE)):
+            cv2.circle(mask, centre, math.ceil((boss.radius_m + BOSS_SPARE_M) / (cell * scale) + cells), kind, -1)
+        blocked[mask > landing] |= BOSS             # 落脚处周围只算里面那一圈
     if buildings is not None:
         blocked[cv2.dilate(np.asarray(buildings, np.uint8), np.ones((3, 3), np.uint8)) > 0] |= BUILDING
     need = None
@@ -321,8 +331,8 @@ def build_map(region, scale, edges=None, stations=(), bosses=(), zones=(), build
     return FlightMap(region, scale, blocked, need, stations, bosses, zones, ground, targets, ground is None if marked is None else marked)
 
 
-def open_map(region, clearance=15., territory=TERRITORY, marked=None):
-    """打开一张真实地图。第一次要三五秒，之后用缓存。没有本机数据包也能用，只是不知道山有多高。
+def open_map(region, clearance=LineRoute.clearance, territory=TERRITORY, marked=None):
+    """打开一张真实地图。clearance：贴着地面飞时离地多少米，用户自己选的。第一次要三五秒，之后用缓存。没有本机数据包也能用，只是不知道山有多高。
     marked=True：地图上标的建筑和陡崖也躲开。用「路线文件」飞时才需要：那条路会自己绕开它们，不躲的话飞的和预览的不一样。"""
     from src.kibo.no_go import CONFIG
     return _open(region, float(clearance), str(territory), marked, _changed(territory), _changed(CONFIG))
@@ -336,7 +346,7 @@ def _changed(path):
         return None
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=2)                                  # 一份两百多兆：两张图各留最近用的那一份。高度、领地改过的旧的不留
 def _open(region, clearance, territory, marked, *stamps):
     from apmap.bsm.regions import load_game_boundary
     from src.kibo import boss_territory, snap, susu
@@ -592,29 +602,32 @@ def _space(points, scale):
 
 
 class _Spots:
-    """要看的登记点。同一个位置的几种奇波合成一处。targets 是带 x、y（和 id）的对象，或 (x, y)。"""
+    """要看的登记点。同一个位置、一样高的几种奇波合成一处。targets 是带 x、y（和 id、z）的对象，或 (x, y)。"""
 
     def __init__(self, world, targets, rule):
         self.rule, self.far, places = rule, rule.reach - SCAN_SLACK_M, {}
         for k, t in enumerate(targets):
-            x, y = (t.x, t.y) if hasattr(t, "x") else t[:2]
-            places.setdefault((round(float(x), 1), round(float(y), 1)), []).append(getattr(t, "id", k))
+            (x, y), z = (t.x, t.y) if hasattr(t, "x") else t[:2], getattr(t, "z", None)
+            places.setdefault((round(float(x), 1), round(float(y), 1), math.nan if z is None else round(float(z))), []).append(getattr(t, "id", k))
         self.ids = list(places.values())
         self.order = {key: k for k, key in enumerate(getattr(t, "id", k) for k, t in enumerate(targets))}
-        self.px = np.array(list(places), float).reshape(-1, 2)
+        self.px, own = np.hsplit(np.array(list(places), float).reshape(-1, 3), [2])
         self.xy = self.px * world.scale
-        self.base = None
+        self.walled = np.array([walled_off(world.region, x, y) for x, y in self.px.tolist()], bool)
+        self.base, self.under = None, np.zeros(len(self.px), bool)
         if world.ground is not None:
-            self.base = world.ground.data.surface.sample(*world.ground.data.world(self.px[:, 0], self.px[:, 1]))
+            # 有的站在石柱顶上、洞里：资料里写着脚下多高的照它，没写的才当站在地表
+            surface = world.ground.data.surface.sample(*world.ground.data.world(self.px[:, 0], self.px[:, 1]))
+            self.base, self.under = np.where(np.isfinite(own[:, 0]), own[:, 0], surface), own[:, 0] < surface - CAVE_M
 
     def reach(self, z, which):
-        """人在高度 z 时，水平多近才扫得到第 which 处；怎么也扫不到的是负数。不知道高度（z 为 None）就按平面算。"""
-        rule, blind = self.rule, SCAN_BLIND * self.rule.reach
+        """人在高度 z 时，水平多近才扫得到第 which 处；怎么也扫不到的是负数，隔着空气墙的也是。不知道高度（z 为 None）就按平面算。"""
+        rule, blind = self.rule, np.where(self.walled[which], -1., SCAN_BLIND * self.rule.reach)
         if z is None:
             return blind
         tall = np.abs(z - self.base[which]) + SCAN_HIGH_M
         flat = np.minimum(rule.flat - SCAN_SLACK_M, np.sqrt(np.maximum(0., (rule.ball - SCAN_SLACK_M) ** 2 - tall ** 2)))
-        return np.where(np.isfinite(tall), np.where(tall <= rule.tall - SCAN_SLACK_M, flat - SCAN_SIDE_M, -1.), blind)
+        return np.where(np.isfinite(tall) & ~self.walled[which], np.where(tall <= rule.tall - SCAN_SLACK_M, flat - SCAN_SIDE_M, -1.), blind)
 
     def names(self, flags):
         return tuple(sorted((key for ids, on in zip(self.ids, flags) if on for key in ids), key=self.order.__getitem__))
@@ -700,7 +713,7 @@ def _finish(world, strokes, options, job, spots, changes=(), troubles=()):
             seen |= flags
     plain = all(world.clear(a, b, True) for block in blocks for a, b in zip(block.points, block.points[1:]))
     return LineRoute(world.region, world.scale, tuple(blocks), tuple(changes), tuple(troubles), spots.names(seen),
-                     exact=world.ground is not None, any_mode=plain)
+                     exact=world.ground is not None, clearance=world.clearance, any_mode=plain)
 
 
 # ---- 画的线 ----
@@ -721,7 +734,7 @@ def from_line(world, points, options=Options(), stopped=None, progress=None):
             raw.append((float(x), float(y)))
     if _length(raw) * world.scale < LINE_MIN_M:
         job.tell(1., "画的线太短")
-        return LineRoute(world.region, world.scale, exact=world.ground is not None, troubles=(
+        return LineRoute(world.region, world.scale, exact=world.ground is not None, clearance=world.clearance, troubles=(
             Trouble("short", f"画的线太短，不到 {LINE_MIN_M:.0f} 米", "按住左键多拖一段再松开", tuple(raw)),))
     drawn, step = _spread(raw, world.cell)
     line = _smooth(drawn, step, SMOOTH_M / world.scale)
@@ -744,6 +757,13 @@ def from_line(world, points, options=Options(), stopped=None, progress=None):
     result = _finish(world, strokes, options, job, _Spots(world, world.targets, options.rule), changes, troubles)
     job.tell(1., "算好了")
     return result
+
+
+def followed(route, drawn):
+    """画的线有几成真照着飞到了，0 到 1。不能拿飞多远去比：里面有从传送点飞过来的一段，会把被砍掉的盖住。"""
+    dense, _ = _spread(drawn, FOLLOW_M / 4 / route.scale)
+    gap = np.min([_gap(dense, [block.station.spot, *block.points]) for block in route.blocks], axis=0)
+    return float((gap * route.scale <= FOLLOW_M).mean())
 
 
 def _runs(flags):
@@ -821,7 +841,7 @@ def over_targets(world, targets, options=Options(), stopped=None, progress=None)
     spots = _Spots(world, targets, options.rule)
     if not targets:
         job.tell(1., "没有要看的登记点")
-        return LineRoute(world.region, world.scale, exact=world.ground is not None,
+        return LineRoute(world.region, world.scale, exact=world.ground is not None, clearance=world.clearance,
                          troubles=(Trouble("empty", "没有要看的登记点", "先选几个群落或登记点"),))
     job.tell(.02, "看哪些地方能扫到登记点")
     tour = _Tour(world, spots, options, job)
@@ -886,7 +906,7 @@ class _Tour:
         bits = self.world.why(p)
         if bits[0] or not self.net.served.ravel()[self.net.cell(p)][0]:
             return f"它在{self.world.reason(p, bits)[1]}，从外面也扫不到"
-        return "周围的山太高或太挤，飞过那里时离它太远"
+        return "它在山洞里或者岩石底下，从上面飞过看不到" if self.spots.under[k] else "周围的山太高或太挤，飞过那里时离它太远"
 
     # ---- 一条走法要多久、能看到什么 ----
 

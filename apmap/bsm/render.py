@@ -428,6 +428,8 @@ def pin(category, done=False, style=LEGACY_PIN_STYLE):
     elif icon == "boss":
         draw.polygon([(21, 7), (34, 21), (21, 35), (8, 21)], fill="#FFFFFF")
         draw.ellipse((18, 17, 24, 25), fill=color)
+    elif icon == "check":
+        draw.line(((12, 22), (18, 28), (30, 14)), fill="white", width=4)
     else:
         draw.line((13, 21, 29, 21), fill="white", width=3)
         draw.line((21, 13, 21, 29), fill="white", width=3)

@@ -38,7 +38,7 @@ def launcher_for(path):
     return str(found) if found else None
 
 
-version = "v1.1.2"
+version = "v1.2.0"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -114,8 +114,6 @@ config = {
         'hwnd_class': 'UnityWndClass',
         'interaction': ['Pynput', 'PostMessage', 'Genshin', 'PyDirect','ForegroundPostMessage'], # Genshin:某些操作可以后台, 部分游戏支持 PostMessage:可后台点击, 极少游戏支持 ForegroundPostMessage:前台使用PostMessage Pynput/PyDirect:仅支持前台使用
         'capture_method': ['WGC', 'BitBlt_RenderFull', 'BitBlt'],  # Windows版本支持的话, 优先使用WGC, 否则使用BitBlt_Full. 支持的capture有 BitBlt, WGC, BitBlt_RenderFull, DXGI
-        'check_hdr': False, #当用户开启AutoHDR时候提示用户, 但不禁止使用
-        'force_no_hdr': False, #True=当用户开启AutoHDR时候禁止使用
         'require_bg': False, # 跑图需要前台输入
         # 游戏必须从官方启动器启动（直接运行 exe 会被拒绝）：ok 自动开游戏时改为打开同目录的启动器。Claude 2026-12-10
         'calculate_pc_exe_path': launcher_for,
@@ -133,7 +131,7 @@ config = {
     'supported_resolution': {
         'ratio': '16:9', #支持的游戏分辨率
         'min_size': (1280, 720), #支持的最低游戏分辨率
-        'resize_to': [(2560, 1440), (1920, 1080), (1600, 900), (1280, 720)], #可选, 如果非16:9自动缩放为 resize_to
+        'resize_to': [(1920, 1080), (2560, 1440), (1600, 900), (1280, 720)], #可选, 如果非16:9自动缩放为 resize_to。先挑测过的那个大小（docs/spec/tested.md）
     },
     'links': { # 关于里显示的链接；交流群待主人提供后再加。赞助走 GitHub Sponsors（主人 2026-12-10 开通）
             'default': {

@@ -1,6 +1,7 @@
 """简易还是进阶，这次用新外壳还是旧界面。个人偏好存在 configs/kibo_ui.json，和小窗摆在哪分开存。"""
 from __future__ import annotations
 
+from functools import partial
 import os
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
@@ -9,6 +10,7 @@ from ok.ui.qt.kit.buttons import Button
 from ok.ui.qt.kit.cards import SettingGroup, SettingRow
 from ok.ui.qt.kit.feedback import show_toast
 from ok.ui.qt.kit.tabs import TabStrip
+from shiboken6 import isValid
 
 from src.ui.advanced_nav import AdvancedPages
 from src.ui.layout_store import JsonFile
@@ -21,6 +23,7 @@ PATH, VERSION = "configs/kibo_ui.json", 1
 NAMES = {"simple": "简易", "advanced": "进阶"}
 TIPS = {"simple": "只留常用的几页", "advanced": "左边多出自动跑图、反复打奇波、仓库家园、AI、统计这几页"}
 FAILS = 2                # 连着这么多次没能正常打开，下一次先用旧界面
+HEAR_MS = 1000           # 旧界面多久看一次反复打奇波有没有在问话
 ALIVE_MS = 10_000        # 主窗口好好地开了这么久，才算正常打开
 RULES = {                # 每一项的默认值，和什么样的值才认
     "mode": ("simple", lambda value: isinstance(value, str) and value in NAMES),
@@ -108,6 +111,7 @@ class Mode(QObject):
         self.window, self.prefs = window, prefs
         self.switch = self.pages = None
         self.old = prefs.begin()                 # 这次用旧界面的原因，空的就是用新外壳
+        self.asked, self.toast, self.odd = (), None, ""        # 旧界面上摆着的那一问，和装它的那一条
         QTimer.singleShot(ALIVE_MS, self, prefs.opened)
         QCoreApplication.instance().aboutToQuit.connect(self._leaving)
 
@@ -142,8 +146,33 @@ class Mode(QObject):
         bar.content.addWidget(self.switch)
         row = bar.layout()
         row.setStretch(row.indexOf(bar.minimize_button) - 1, 0)      # 去掉右边那根弹簧，开关靠着最小化按钮
+        self.ear = QTimer(self)
+        self.ear.timeout.connect(self.hear)
+        self.ear.start(HEAR_MS)
         self.pages = AdvancedPages(self.window, self)                # 最后才藏页：前面出了错，左边还是全的
         return True
+
+    def hear(self) -> None:
+        """旧界面的任务卡片上只写得出「等你回答」，没有地方点。反复打奇波停下来问什么，就在窗口上面摆一条能点的：没答就一直在，叉掉了也再摆出来。"""
+        from src.ui import actions, hunting
+        try:
+            loop = getattr(actions._task(), "hunt", None)
+            ask = hunting.asks(loop) if loop is not None else ()
+            up = self.toast is not None and isValid(self.toast) and not self.toast.isHidden()      # 不能用 isVisible：窗口收起来的时候它一律是假，会当成叉掉了，一秒多摆一条
+            if ask == self.asked and (up or not ask):
+                return
+            if up:
+                self.toast.close()
+            self.asked, self.toast = (), None
+            if ask and self.window.isVisible():              # 收着的时候摆出来，位置是歪的：等他打开窗口
+                self.asked = ask
+                key, text, options = ask
+                self.toast = show_toast(self.window, text, t("state.hunt.yours" if key == "yours" else "state.hunt.ask"), "warning", duration=0,
+                                        actions=[(one, partial(actions.answer_hunt, key, one)) for one in options])
+        except Exception as error:               # 少摆一条，窗口照样要能用。同一种毛病只记一次
+            if repr(error) != self.odd:
+                logger.error("反复打奇波问的话没摆出来", error)
+            self.odd = repr(error)
 
     def renew(self) -> None:
         """下次打开换回新界面。"""

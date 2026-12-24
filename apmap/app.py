@@ -906,56 +906,51 @@ class LiveWorker:
                     if kibo_template is None:
                         kibo_template = special_kibo.load_template()
                     ready = ()
-                    edge_observation = None
+                    edges = []
                     if located:
                         extra = [] if tracks else None
                         sightings = []
                         hit, score, icon = special_kibo.detect_location(
                             frame, kibo_template, scaled_templates=kibo_scaled, extra=extra)
+                        single = not hit
                         candidate = icon if hit else kibo_screen.rim_candidate(frame, kibo_template)
-                        reading = None
-                        if candidate is not None and start >= next_screen_probe:
+                        icons = [] if candidate is None else [(score, candidate), *(extra or ())]
+                        readings = []
+                        if icons and start >= next_screen_probe:
                             next_screen_probe = start + .5
                             try:
-                                reading = kibo_screen.marker(capture.grab_client(), kibo_template, sweep.ocr.recognize, capture.circle)
+                                readings = kibo_screen.markers(capture.grab_client(), kibo_template, sweep.ocr.recognize, capture.circle)
                             except (ValueError, OSError, cv2.error):
                                 pass
-                        if candidate is not None:
-                            single = not hit
-                            x, y, edge = special_kibo.icon_to_map(fix.x, fix.y, fix.scale, candidate, frame.shape[0])
-                            edge = single or edge or kibo_screen.clamped(frame, candidate)
-                            angle = math.atan2(x-fix.x, fix.y-y)
-                            result = kibo_screen.estimate(fix, (x,y,edge), estimate_heading(frame), reading,
-                                                          single_channel=single)
-                            stable = edge and kibo_monitor.stable_edge(fix.region, angle)
-                            hit = result is not None and (not edge or stable)
-                            if not edge or (single and reading and result is None):
-                                kibo_monitor.last_ray = None
-                            if hit:
-                                x,y,edge,source,radius = result
-                                ray = (fix.x, fix.y, angle) if edge else None
-                                observation = (fix.region,x,y,edge,score,source,radius,ray)
-                                if tracks and not edge:
-                                    sightings.append(observation)
-                                else:
-                                    if tracks:
-                                        edge_observation = observation
-                                    else:
-                                        self.events.put(("special_kibo_seen", observation))
-                        else:
-                            kibo_monitor.last_ray = None
+                        minis = []
+                        for _, spot in icons:
+                            x, y, edge = special_kibo.icon_to_map(fix.x, fix.y, fix.scale, spot, frame.shape[0])
+                            minis.append((x, y, single or edge or kibo_screen.clamped(frame, spot)))
+                        heading = estimate_heading(frame) if icons else None
+                        # 每个图标各配各的米数。画面上看得到米数、只有一个颜色像的又配不上，它连方向都不算。
+                        results = [kibo_screen.estimate(fix, mini, heading, reading, single_channel=single)
+                                   for mini, reading in zip(minis, kibo_screen.pair(fix, minis, heading, readings))]
+                        ways = [i for i, mini in enumerate(minis) if mini[2] and not (
+                            single and results[i] is None and any(metres is not None for _, metres in readings))]
+                        angles = [math.atan2(minis[i][0]-fix.x, fix.y-minis[i][1]) for i in ways]
+                        steady = {i: angle for i, angle, stable in
+                                  zip(ways, angles, kibo_monitor.stable_edges(fix.region, angles)) if stable}
+                        for i, result in enumerate(results):
+                            if result is None or minis[i][2] and i not in steady:
+                                continue
+                            x, y, edge, source, radius = result
+                            ray = (fix.x, fix.y, steady[i]) if edge else None
+                            (edges if edge else sightings).append(
+                                (fix.region, x, y, edge, icons[i][0], source, radius, ray))
                         if tracks:
-                            # 附加峰只用小地图内部坐标，不能复用主峰对应的画面测距。
-                            for other_score, other in extra:
-                                ox, oy, rim = special_kibo.icon_to_map(
-                                    fix.x, fix.y, fix.scale, other, frame.shape[0])
-                                if not rim and not kibo_screen.clamped(frame, other):
-                                    sightings.append((fix.region, ox, oy, False, other_score,
-                                                      "小地图图标推算", 8, None))
                             ready = tracks.confirmed(sightings, frame, start, kibo_screen.METERS_PER_PIXEL[fix.region])
-                            hit = bool(ready or edge_observation)
+                            hit = bool(ready or edges)
+                        else:
+                            hit = bool(sightings or edges)
+                            for observation in sightings + edges:
+                                self.events.put(("special_kibo_seen", observation))
                     else:
-                        kibo_monitor.last_ray = None
+                        kibo_monitor.last_rays = []
                         hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
                         if tracks:
                             tracks.reset()
@@ -981,8 +976,8 @@ class LiveWorker:
                         logging.info("特殊奇波提醒 分数 %.2f", score)
                     if tracks:
                         # 一次性传给内置地图，避免旧观测借给无坐标提醒，换区时整批丢弃。
-                        if alerted or ready or edge_observation:
-                            self.events.put(("special_kibo_batch", (generation, start, edge_observation,
+                        if alerted or ready or edges:
+                            self.events.put(("special_kibo_batch", (generation, start, tuple(edges),
                                                                      tuple(ready), alerted)))
                     elif alerted:
                         self.events.put(("special_kibo", start))

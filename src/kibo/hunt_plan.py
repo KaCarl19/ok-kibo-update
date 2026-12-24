@@ -868,20 +868,21 @@ def with_ground(spots, data, *, shut=None, others=(), ports=(), ground=None, pac
     return [replace(spot, climbs=tuple(rows)) for spot, rows in zip(out, over)]
 
 
-def landing(data, stands, *, shut=None, step=2., others=(), here=None):
+def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND_NEAR_M, far=LAND_FAR_M, walk=True):
     """这几只旁边最好的落点：(位置, 周围高低差)，没有合适的是 (None, inf)。给了 here 就只看这一点合不合适。
 
-    离最近一只 12 到 25 米，脚下平、没有水，头顶没有东西。落地以后人只会直着走过去、不绕路，
+    离最近一只 near 到 far 米，脚下平、没有水，头顶没有东西。落地以后人只会直着走过去、不绕路，
     所以从落点到最近那只中间也不能有水、坎、墙。others 是旁边别的奇波站在哪：不落在它们头上，能远就远。
+    far：最远离它几米。walk=False：不用软件自己走过去的（用户来抓），中间隔着什么不管。
     """
     stands = [(x, z) for x, z, feet in stands if feet is None or (data.surface.at(x, z) or 0.) - feet <= COVER_M]
     if not stands:
         return None, inf
     at = np.array(stands, float)
-    axes = [np.arange(low - LAND_FAR_M, high + LAND_FAR_M + step, step) for low, high in zip(at.min(axis=0), at.max(axis=0))]
+    axes = [np.arange(low - far, high + far + step, step) for low, high in zip(at.min(axis=0), at.max(axis=0))]
     spots = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 2) if here is None else np.array([here[:2]], float)
     gaps = np.hypot(spots[:, None, 0] - at[None, :, 0], spots[:, None, 1] - at[None, :, 1])
-    ring = (gaps.min(axis=1) >= LAND_NEAR_M - (0. if here is None else HERE_M)) & (gaps.min(axis=1) <= LAND_FAR_M)
+    ring = (gaps.min(axis=1) >= near - (0. if here is None else HERE_M)) & (gaps.min(axis=1) <= far)
     spots, gaps = spots[ring], gaps[ring]
     if not len(spots):
         return None, inf
@@ -890,15 +891,15 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None):
     around = np.array([(i * 1.5, j * 1.5) for i in (-1, 0, 1) for j in (-1, 0, 1)])
     rough = _spread(data, (spots[:, None, :] + around[None, :, :]))
     # 一米一站走到它跟前，隔两站比一次高低：一米一格的地形图上，紧挨着的两站常落在同一格或者隔着一格，单看一站会忽陡忽平
-    metres = np.arange(0., LAND_FAR_M)
+    metres = np.arange(0., far)
     way = spots[:, None, :] + ((goal - spots) / gap[:, None])[:, None, :] * np.minimum(metres[None, :], gap[:, None])[:, :, None]
     heights = _heights(data, way)
-    steep = np.abs(heights[:, 2:] - heights[:, :-2]).max(axis=1) / 2.
+    steep = np.abs(heights[:, 2:] - heights[:, :-2]).max(axis=1) / 2. if walk else np.zeros(len(spots))
     fit = np.isfinite(rough) & (steep <= STEEP)              # 途中有水、没有数据的，steep 是 nan，也过不了
     score = np.where(fit, rough + .5 * steep + .05 * gap, inf)
-    if len(near := _nearby(at, others)):
-        clear = np.hypot(spots[:, None, 0] - near[None, :, 0], spots[:, None, 1] - near[None, :, 1]).min(axis=1)
-        score = np.where(clear < HEADS_M, inf, score + np.maximum(0., LAND_NEAR_M - clear))
+    if len(rest := _nearby(at, others)):
+        clear = np.hypot(spots[:, None, 0] - rest[None, :, 0], spots[:, None, 1] - rest[None, :, 1]).min(axis=1)
+        score = np.where(clear < HEADS_M, inf, score + np.maximum(0., near - clear))
     tries = 0
     for i in np.argsort(score, kind="stable"):
         x, z = map(float, spots[i])
@@ -907,7 +908,7 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None):
         if shut is not None and shut(x, z):
             continue
         tries += 1
-        if _open(data, (x, z), way[i][metres < gap[i] - CLEAR_M]):
+        if _open(data, (x, z), way[i][metres < gap[i] - CLEAR_M] if walk else ()):
             return (x, z), float(rough[i])
     return None, inf
 

@@ -117,6 +117,7 @@ class KiboRecord:
     kind: str | None = None  # 异色、闪光……读到才有，不猜
     snap: dict | None = None  # 对到哪个刷新点，内容见 snap.fix
     wrong: bool = False  # 那天标成了看错了：记录留着，不算进只数
+    over: str | None = None  # 那天标成不在了的：caught 抓到了、gone 它跑了、away 去了没有。只是给人看的，不影响只数和统计
 
 
 _KNOWN = frozenset(field.name for field in fields(KiboRecord))
@@ -126,7 +127,7 @@ def _validate(record):
     game_day(record.time_bj)
     if not isinstance(record.source, str) or not record.source:
         raise ValueError("记录缺少来源")
-    for text in (record.region, record.route, record.note, record.screenshot, record.mark_id, record.kind):
+    for text in (record.region, record.route, record.note, record.screenshot, record.mark_id, record.kind, record.over):
         if text is not None and not isinstance(text, str):
             raise ValueError("记录文字格式不正确")
     if record.snap is not None and not isinstance(record.snap, dict):
@@ -143,7 +144,7 @@ def _validate(record):
 
 def record_fields(record):
     fields = asdict(record)
-    for name in ("mark_id", "screenshot", "kind", "snap", "wrong"):
+    for name in ("mark_id", "screenshot", "kind", "snap", "wrong", "over"):
         if not fields[name]:
             del fields[name]
     return fields
@@ -292,15 +293,23 @@ class RecordBook:
 
     def mark_wrong(self, day, ids) -> int:
         """照地图标记把这一天的对一遍：ids 里的记成看错了，后来找回来的去掉。返回改了几条，没有要改的不写文件。"""
+        return self._put(day, "wrong", lambda id: id in ids)
+
+    def mark_over(self, day, over) -> int:
+        """和上面一样，写的是这一天哪几只不在了：over 是 {标记的编号: 怎么样了}，KiboMarks.over_today 给的。改回还在的去掉。"""
+        return self._put(day, "over", over.get)
+
+    def _put(self, day, name, want):
+        """这一天有编号的每一条，name 那一项改成 want(编号)，空的就去掉。别的一个字节都不动。"""
         with _FILE_LOCK:
             original = self._snapshot()
             rows, changed = original.split(b"\n"), 0
             for i, old in self._parse(original):
-                if old.mark_id and game_day(old.time_bj) == day and (old.mark_id in ids) != old.wrong:
+                if old.mark_id and game_day(old.time_bj) == day and (value := want(old.mark_id) or None) != (getattr(old, name) or None):
                     row = json.loads(rows[i].decode("utf-8-sig"))
-                    row.pop("wrong", None)
-                    if not old.wrong:
-                        row["wrong"] = True
+                    row.pop(name, None)
+                    if value:
+                        row[name] = value
                     rows[i] = json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
                     changed += 1
             if changed:

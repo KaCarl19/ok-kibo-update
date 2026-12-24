@@ -24,7 +24,7 @@ from threading import Lock
 import numpy as np
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import account, game_data, place_text, snap, susu
+from src.kibo import account, game_data, no_go, place_text, snap, susu
 from src.kibo.game_data import MAP_PX, NODATA, UNIT_M, WATER
 from src.kibo.records import BEIJING
 
@@ -140,9 +140,11 @@ class Cells:
 
 
 class Spots:
-    """登记点：会刷新奇波的地方，和 coverage.py 用的是同一批（snap.places）。base 是各处奇波脚下多高。"""
+    """登记点：会刷新奇波的地方，和 coverage.py 用的是同一批（snap.places）。base 是各处奇波脚下多高。
+    pocket 是各处在哪一块空气墙里（no_go.pocket），veil 是每一格在哪一块里、只管有登记点的那几块；一处都没有的，两样都是 None。"""
 
-    def __init__(self, ids, names, x, y, u, v, base, digest):
+    def __init__(self, ids, names, x, y, u, v, base, digest, pocket=None, veil=None):
+        self.pocket, self.veil = pocket, veil
         self.ids, self.names, self.x, self.y, self.u, self.v, self.base = ids, names, x, y, u, v, base
         self.digest = digest                     # 点位表换了，旧存档就对不上号
 
@@ -156,7 +158,11 @@ class Spots:
         if cells.data is not None:
             base = cells.data.surface.sample(*cells.data.world(x, y))
             base[told] = [rows[i][4] for i in told]
-        return cls(ids, names, x, y, x * cells.scale, y * cells.scale, base, _digest(rows if told else ids))
+        region, pocket, veil = getattr(cells, "region", ""), None, None
+        if any(shut := [no_go.pocket(region, *at) for at in zip(x.tolist(), y.tolist())]):
+            middle = (np.arange(cells.size) + .5) * CELL_M / cells.scale
+            pocket, veil = np.array(shut), no_go.pockets(region, sorted({*shut} - {0}), middle, middle)
+        return cls(ids, names, x, y, x * cells.scale, y * cells.scale, base, _digest(rows if told else ids), pocket, veil)
 
 
 def _digest(rows):
@@ -242,7 +248,8 @@ class Book:
         firm = firm and math.isfinite(sigma)
         u, v = x * cells.scale, y * cells.scale
         self._step(t, u, v)
-        reach, size = self.rule.reach, cells.size
+        reach, size, spots = self.rule.reach, cells.size, self.spots
+        here = 0 if spots.pocket is None else no_go.pocket(self.region, x, y)
         i0, i1 = max(0, int((u - reach) // CELL_M)), min(size, int((u + reach) // CELL_M) + 1)
         j0, j1 = max(0, int((v - reach) // CELL_M)), min(size, int((v + reach) // CELL_M) + 1)
         changed = False
@@ -251,10 +258,13 @@ class Book:
             dy = (np.arange(j0, j1) + .5) * CELL_M - v
             where = np.s_[j0:j1, i0:i1]
             far = np.sqrt(dx[None, :] ** 2 + dy[:, None] ** 2)
+            if spots.pocket is not None and (shut := spots.veil[where]).any():
+                far[no_go.hidden(shut, here)] = np.inf
             changed = self._mark(self.state, 0, where, far, cells.lo[where], cells.hi[where], CELL_M / math.sqrt(2), z, sigma, firm, t)
-        spots = self.spots
         if len(spots.ids):
             far = np.sqrt((spots.u - u) ** 2 + (spots.v - v) ** 2)
+            if spots.pocket is not None:
+                far[no_go.hidden(spots.pocket, here)] = np.inf
             changed = self._mark(self.seen, 1, np.s_[:], far, spots.base, spots.base, 0., z, sigma, firm, t) or changed
         self.changes += changed
 
@@ -324,10 +334,10 @@ def reading(row):
     return t, row["region"], at, None, None, agl
 
 
-def rows(path):
-    """跑图记录里跟定位有关的行。正在写的那趟也能读：一次读完就放手，没写完的半行不算。"""
+def rows(path, more=b""):
+    """跑图记录里跟定位有关的行，写着 more 的也要。正在写的那趟也能读：一次读完就放手，没写完的半行不算。"""
     for line in Path(path).read_bytes().split(b"\n")[:-1]:
-        if b'"located_fix"' in line or b'"ground_bound"' in line:
+        if b'"located_fix"' in line or b'"ground_bound"' in line or more and more in line:
             try:
                 row = json.loads(line)
             except ValueError:
@@ -663,14 +673,15 @@ def _areas():
         return {}
 
 
-def _area(region, x, y):
+def area(region, x, y):
+    """在哪个地区里，都不在是空的。"""
     import cv2
     return next((name for name, shape in _areas().get(region, ()) if cv2.pointPolygonTest(shape, (float(x), float(y)), False) >= 0), "")
 
 
 def by_area(book):
     """每个地区各有几个登记点、各是什么状态：[(地区名, {状态: 个数})]。不在任何地区里的归「其他地方」。"""
-    names = [_area(book.region, x, y) or "其他地方" for x, y in zip(book.spots.x, book.spots.y)]
+    names = [area(book.region, x, y) or "其他地方" for x, y in zip(book.spots.x, book.spots.y)]
     found = {}
     for name, state in zip(names, book.seen.tolist()):
         found.setdefault(name, dict.fromkeys(WORDS, 0))[state] += 1
@@ -680,9 +691,8 @@ def by_area(book):
 
 def place(region, x, y):
     """「狼嚎平原，唤雷遗迹传送点西边 300 米」。"""
-    area = _area(region, x, y)
-    near = place_text.near(region, x, y)
-    return "，".join(filter(None, (area, "" if near == place_text.UNKNOWN and area else near)))
+    inside, near = area(region, x, y), place_text.near(region, x, y)
+    return "，".join(filter(None, (inside, "" if near == place_text.UNKNOWN and inside else near)))
 
 
 def _groups(u, v):

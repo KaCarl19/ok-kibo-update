@@ -15,6 +15,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 
 from apmap.bsm.fsutil import replace as replace_file
 from src.kibo.line_route import MAP_PX, Block, Change, LineRoute, Station, Trouble
@@ -37,6 +38,14 @@ class Line:
     box: tuple | None = None                # 框的那一片：左、上、右、下
     name: str = ""                          # 空的是还没存
     made: str = ""                          # 什么时候存的，北京时间
+
+
+class Stuck(OSError):
+    """一起存的几条没存成，退回时又有删不掉的。names：哪几条留下了；__cause__：没存成是因为什么。"""
+
+    def __init__(self, names):
+        super().__init__(f"有 {len(names)} 条撤不掉")
+        self.names = names
 
 
 def wrong_name(name) -> str:
@@ -87,10 +96,11 @@ def _route(data):
               for b in data["blocks"]),
         tuple(Change(str(c["kind"]), str(c["why"]), _points(c["line"]), _points(c["route"]), _number(c["off_m"])) for c in data["changes"]),
         tuple(Trouble(str(t["kind"]), str(t["why"]), str(t["fix"]), _points(t["line"])) for t in data["troubles"]),
-        tuple(data["seen"]), tuple((key, str(why)) for key, why in data["missed"]), data["exact"] is True, data["any_mode"] is True)
+        tuple(data["seen"]), tuple((key, str(why)) for key, why in data["missed"]), data["exact"] is True,
+        _number(data.get("clearance", 0.)), data["any_mode"] is True)          # 1.1.1 和更早存的没有这一项，看到几处算得不准：当成 0 米，和谁都对不上，一定重新算
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)                    # 比一次能导进来的多，不然每列一次都要全部重读
 def _read(path, region, _changed):
     """文件没改过就不重读。_changed 是它最后一次改动的时间。"""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -110,6 +120,7 @@ def lines(folder, region):
             found.append(_read(path, region, path.stat().st_mtime_ns))
         except Exception:                   # 坏成什么样都有可能，一个坏的不能让整张列表出不来
             bad += 1
+    found.sort(key=lambda line: [int(part) if k % 2 else part.casefold() for k, part in enumerate(re.split("([0-9]+)", line.name))])      # 一起导进来的时间一样，照名字排，10 在 2 后面
     return sorted(found, key=lambda line: line.made, reverse=True), bad
 
 
@@ -135,6 +146,57 @@ def save(folder, line, name):
     line = replace(line, name=name, made=line.made or datetime.now(BEIJING).isoformat(timespec="seconds"))
     write(path_of(folder, line), line)
     return line
+
+
+def _free(folders, region, name) -> str:
+    """没人用的名字：有了就在后面加编号。只剩配套文件的也算有，那是别人的录制。"""
+    fresh, k = name, 2
+    while any(_file(folder, region, fresh).with_suffix(suffix).exists() for folder in folders for suffix in (".json", ".track.json", ".keys.json")):
+        fresh, k = f"{name[:NAME_MAX - len(str(k)) - 1].rstrip()} {k}", k + 1
+    return fresh
+
+
+def save_all(folder, lines):
+    """一起存好几条，名字照 line.name，重名的加编号。先全部在旁边写好再换上去，中间出错就一条都不留；真有删不掉的，抛 Stuck。"""
+    folder, made = Path(folder), datetime.now(BEIJING).isoformat(timespec="seconds")
+    folder.mkdir(parents=True, exist_ok=True)
+    kept, moved = [], []
+    with TemporaryDirectory(dir=folder, prefix=".", ignore_cleanup_errors=True) as spare:
+        try:
+            for line in lines:
+                line = replace(line, name=_free((folder, spare), line.route.region, line.name), made=made)
+                write(path_of(spare, line), line)
+                kept.append(line)
+            for line in kept:
+                path = path_of(folder, line)
+                path.parent.mkdir(exist_ok=True)
+                for suffix in (".track.json", ".json"):
+                    moved.append(path.with_suffix(suffix))
+                    replace_file(path_of(spare, line).with_suffix(suffix), moved[-1])
+        except Exception as error:
+            if left := _take_back(moved):
+                raise Stuck(left) from error
+            raise
+    return kept
+
+
+def _take_back(paths):
+    """删掉刚换上去的，返回还剩哪几条。刚写好的文件常被杀毒软件占住一会儿：先把能删的都删了，歇一下再试剩下的。"""
+    left = sorted(paths, key=lambda path: path.name.endswith(".track.json"))      # 路线文件先删：它不在，清单里就没有这一条
+    for nap in (0., .05, .1, .2, .4, .8):
+        sleep(nap)
+        left = [path for path in left if not _gone(path)]
+        if not left:
+            break
+    return [path.stem for path in left if not path.name.endswith(".track.json")]
+
+
+def _gone(path):
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def rename(folder, line, name):
@@ -167,9 +229,16 @@ def to_fly(folder, line) -> Path:
     return write(path, line)
 
 
+def same_height(route, clearance) -> bool:
+    """这条是不是照这个离地高度算的。没有地形数据时高度不起作用，都算是。"""
+    return not route.exact or route.clearance == clearance
+
+
 def still_flies(world, route) -> bool:
-    """原样照着飞还行不行：每一段都还能直着飞，每一块也还是从那个传送点飞过来。禁飞区、首领领地、地形更新过，就可能不行了。"""
+    """原样照着飞还行不行：离地多高没改过，每一段都还能直着飞，每一块也还是从那个传送点飞过来。禁飞区、首领领地、地形更新过，就可能不行了。"""
     if route.exact != (world.ground is not None):      # 存的时候没有地形数据、现在有了，或者反过来：山和用时都得重新算
+        return False
+    if not same_height(route, world.clearance):        # 看得到哪些、要飞多久都跟着高度变
         return False
     last = None
     for block in route.blocks:

@@ -27,6 +27,7 @@ class StillWatch:
         self._frames = deque()
         self._recent = deque()
         self.since = None        # 从什么时候开始停住的
+        self.stopped = False     # 是真停死了，不只是比刚才慢得多
         self.moved = False       # 看到过明显的移动
         self.shift = None        # 最近一次量到移动了多少像素（每 0.25 秒），写进记录里事后好查
 
@@ -50,7 +51,7 @@ class StillWatch:
             self._recent.popleft()
         peak = max((v for _, v in self._recent), default=0.)
         self._recent.append((now, shift))
-        self.moved = self.moved or shift >= MOVING_PX
+        self.moved, self.stopped = self.moved or shift >= MOVING_PX, shift < STILL_PX
         if shift >= max(STILL_PX, self._slowed * peak if peak >= MOVING_PX else 0.):
             self.since = None
             return 0.

@@ -61,6 +61,8 @@ def _user(now):
         return f"用户还没有在软件里勾选「{RISK}」，不能动手。只能由用户自己勾。"
     if now.playing is not False or now.look is not None and now.look.user:
         return "用户正在玩，先不动。等用户说可以了再来。"
+    if now.look is not None and not now.look.lang:
+        return "还没认出游戏是不是国服，先不动。画面上多半没什么字，过几秒再试。"
     if now.look is not None and now.look.lang != "zh-CN":
         return "只有国服简体中文能动手：别的客户端的付费画面还没核实过。"
     return ""

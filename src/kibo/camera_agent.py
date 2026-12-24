@@ -1059,6 +1059,7 @@ class ChildInputClient:
         self.buf = b""
         self.lock = threading.Lock()
         self.on_call = None          # 每条命令成功后调一次 (命令, 参数)：跑图用它记下什么时候按着什么键
+        self.on_fail = None          # 没做成的调一次 (命令, 参数, 缘故)：只给日志用
         self.lost = False            # 连上过又断了。重新接上之前，除了问好和松键，一条命令都不发
         self.auto_run = None         # (键, 秒)：这个键按满这么久，游戏就自己往前走，松开也不停，要再点一下
         self.cut = set()             # 断的时候手上正按着哪些键。用它的人看过以后清掉
@@ -1240,12 +1241,17 @@ class ChildInputClient:
         if cmd == "tap" and not _valid_duration(kwargs.get("seconds", .08)):
             raise ChildInputError("按住时长须在 0 到 1.8 秒之间")
         try:
-            with self.lock:
-                reply = self._exchange(cmd, kwargs)
-        except ChildInputLost:
-            self._let_go()
+            try:
+                with self.lock:
+                    reply = self._exchange(cmd, kwargs)
+            except ChildInputLost:
+                self._let_go()
+                raise
+            reply = self._checked_reply(cmd, reply, kwargs)
+        except ChildInputError as error:
+            if self.on_fail is not None:
+                self.on_fail(cmd, kwargs, error)
             raise
-        reply = self._checked_reply(cmd, reply, kwargs)
         if self.on_call is not None:
             self.on_call(cmd, kwargs)
         return reply

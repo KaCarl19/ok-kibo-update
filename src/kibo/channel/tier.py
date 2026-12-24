@@ -37,6 +37,7 @@ STATES = (("当前地图等级", NOW), ("启用该难度", FREE), ("后解锁", 
 OPENING, APPLYING, OPENED = "点等级按钮", "点「启用该难度」", "自己开过大地图"
 COVERED = "请看看左上角的小地图、右侧的按键提示是不是被挡住了，再点继续。"        # 停在大世界时说这一句：人就在那里，不能叫他「回到大世界」
 CHASED = "战斗中换不了等级：旁边有奇波在打你，先脱战再换。"
+UNSURE = "还没认出游戏是不是国服，没有动游戏。请把游戏停在大世界，再试一次。"
 FOREIGN = "软件还认不准外服的画面，没有动游戏。世界等级请自己在大地图左上角换。"
 
 
@@ -95,7 +96,7 @@ class Done:
     """做完了，或者停下了。ok、value、note 和群落循环要的 Result 一个意思，可以直接交回去。"""
     ok: bool                    # 读到了、切成了。做成了却没能回到大世界时也是真，这时 message 会说停在哪
     value: object = None
-    note: str = ""              # locked 没解锁，cooling 冷却；别的是空串
+    note: str = ""              # locked 没解锁，cooling 冷却，unseen 大地图认出来了、左上角却一直没有等级；别的是空串
     message: str = ""           # 直接给用户看的话。都做成了、也回到了大世界是空串
 
 
@@ -236,6 +237,10 @@ class _Job:
         look, frame, _ = self._last                         # 没有新画面就是没变
         if look.user:
             raise _Stop(BUSY, whole=True)
+        if not look.lang:                                   # 画面上还没几个字：接着看，一下都不按。一直是这样才停
+            if now - self._clear > UNKNOWN_S:
+                raise _Stop(UNSURE, whole=True)
+            return Rest()
         if look.lang != "zh-CN":
             raise _Stop(FOREIGN, whole=True)
         self._scene, self._said = recognise(look).scene, refusal(look)
@@ -400,6 +405,11 @@ class ReadTier(_Job):
         return self._leave(now)
 
     def _lost(self, place, now):
+        if place == "map" and self.tries[OPENED]:           # 自己开的地图自己关。停在这里的话，群落循环当成走错了画面，关掉以后又从头读起
+            self._answer = self._answer or (self._so_far() if self.tier else       # 先看清过第几档，后来那行字才没了的：按钮明明在，不能说没看到
+                                            Done(False, None, "unseen", "大地图左上角没看到世界等级。") if self.shown else Done(False, None, "", "大地图上读不出是哪张图。"))
+            self._clear = now
+            return self._leave(now)
         return self._skip(now, "看不清等级面板") if place == "panel" and self._ours() else super()._lost(place, now)
 
     def _spent(self, step, now):

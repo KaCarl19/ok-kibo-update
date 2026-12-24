@@ -418,15 +418,26 @@ class Skyline:
         return (max(tops) + (WALL_M if limit is not None and max(tops) > limit - CEILING_NEAR_M else 0.),)
 
 
+def forget():
+    """数据刚装上、重装过：以前记着的（多半是「没有」）都不算了。"""
+    for kept in (ground_for, _needs, _lows, _roofs, _obstacles):
+        kept.cache_clear()
+
+
 @lru_cache(maxsize=8)
 def ground_for(region, clearance):
     """跑图用的入口；没有数据包返回 None。同一设置整个会话只做一次。"""
-    data = game_data.load(region)
-    if data is None:
-        return None
-    try:
-        return ExactGround(data, clearance, _obstacles(data.region, data.version, gap_for(clearance)),
-                           _roofs(data.region, data.version), _needs(data.region, data.version, float(clearance)),
-                           _lows(data.region, data.version, gap_for(clearance)))
-    except Exception:
-        return None  # 数据对不上时按没有数据包处理，照原来的方式飞
+    from src.kibo import data_pack
+    for _ in range(2):
+        data = game_data.load(region)
+        if data is None:
+            return None
+        try:
+            return ExactGround(data, clearance, _obstacles(data.region, data.version, gap_for(clearance)),
+                               _roofs(data.region, data.version), _needs(data.region, data.version, float(clearance)),
+                               _lows(data.region, data.version, gap_for(clearance)))
+        except Exception:
+            folder, data = game_data.ROOT / data.version, None      # 先放开：开着的文件 Windows 不让换
+        if not data_pack.mend(folder, region):
+            return None  # 数据对不上时按没有数据包处理，照原来的方式飞
+    return None

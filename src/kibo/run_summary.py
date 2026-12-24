@@ -1,12 +1,17 @@
 """当前跑图的补飞清单和中文总结。不读取历史录像、玩家数据或控制游戏。"""
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import takewhile
 import math
+import re
 from statistics import mean, median
 import time
 
 
 TIME_UP = "补飞时间已到"
+LOOK_S = 70.                              # 去看一只没看清的特殊奇波平均要这么久（2026-12-23 实飞 8 只，平均 67 秒）
+SPARE_S = 120.                            # 再加一笔：换图多花的（头一只 72 到 87 秒），和到点时正飞着、不打断的那一程（常要一分半）
+KEPT = "剩下的时间留给没看清的特殊奇波"
 FOUND = "已按发现特殊奇波后的设置停止补飞"      # 画面没问题，只是不飞了
 
 
@@ -33,25 +38,46 @@ class MapResult:
     touches: list = field(default_factory=list)
     targets: set = field(default_factory=set)
     attempts: dict = field(default_factory=dict)
+    flown: set = field(default_factory=set)      # 真起飞过的是哪几段。没起飞就跳过的，段名照样在 segments 里
+    why: str = ""            # 最近一次起飞以后，头一回没飞成是为什么
 
 
 class RunSummary:
     def __init__(self, clock=time.monotonic):
         self.maps = defaultdict(MapResult)
         self.gaps = {}
+        self.planned = ()        # 这一趟要跑哪几张图，按先后。去捡蛋、打奇波的空着
         self.clock = clock
         self.started = clock()
         self.deadline = None
         self.cancelled = None
         self.pass_started = False
         self.outcome = "未启动补飞"
-        self.flown = False       # 路线飞完、漏的也补完了，后面只是顺便捡蛋
+        self.unseen = 0          # 补飞停下时还没去看成的特殊奇波有几只
+        self.flown = False       # 路线飞完、漏的也补完了，后面只是顺便捡
+        self.picking = "捡蛋"    # 顺便捡的是哪一样
         self.eggs = []           # 去捡过的蛋巢：(图, 巢, 捡到的蛋叫什么, 没捡成是为什么)
+        self.chests = []         # 去看过的宝箱：(图, chest_book.Spot, 怎样, 为什么)。怎样空着的是没去
+        self.chest_left = {}     # 图 → 还有几处没看
+        self.chest_from = 0      # 从第几行起是今天这一批的：过了凌晨 4 点从头看，前一天去过的那几行不许盖
+        self.chest_shut = ""     # 为什么这一趟不再开宝箱
+        self.afar = {}           # 首领的名字 → 传送到它旁边转了一圈，围墙里还有几只只看到方向的
+        self.catches = []        # 路上去抓过、或者碰到了没去抓的特殊奇波：catch_skips.Catch
 
     def begin(self, region, segment):
         """一段从头开始飞。前面飞过没成、又整段重来的，那一回没飞到的点不算数，这回飞到哪算哪。"""
         self.maps[region].segments[segment] = "未到段尾"
         self.gaps = {key: gap for key, gap in self.gaps.items() if key[:2] != (region, segment)}
+
+    def took_off(self, region, segment):
+        self.maps[region].flown.add(segment)
+        self.maps[region].why = ""
+
+    def failed(self, region, segment, reason):
+        """这一段还没起飞就不成。起飞以后才断的不记：总结里说的是没起飞的那几段。"""
+        result = self.maps[region]
+        if segment not in result.flown:
+            result.why = result.why or reason
 
     def gap(self, region, segment, index, point, reason, safe=True):
         key = region, segment, index, safe
@@ -69,7 +95,8 @@ class RunSummary:
         raise BackfillEnd(message)
 
     def backfill(self, minutes, books, navigate, make_point, origin=None, settle=None, covered=None, gaps=True, looks=(), tour=None):
-        """先补所有地图的跳点，再去看没看清的特殊奇波，最后补当前路线涉及的未确认目标。任何位置至多飞一次。
+        """先补所有地图的跳点，再一张图一张图地来：先看这张图上没看清的特殊奇波，再补这趟路线漏掉的目标。人在的那张图排第一。任何位置至多飞一次。
+        后面的图上还有特殊奇波没看的，一只留 LOOK_S 秒，另加 SPARE_S 秒，前面的图补漏时用不到这一段。
         covered(book) 给出算作已覆盖的目标；不给时只认账本确认的。gaps=False 不补跳点（回放的跳点是卡住过的地方）。
         looks 是要再去看一眼的 (图, x, y)，这趟没跑的图不去。
         tour(图, {目标: (x, y)}) 把漏掉的排成几程：([(航点, 叫什么)], {去不了的: 为什么})，排不了给 None，就一个一个飞过去。"""
@@ -91,6 +118,7 @@ class RunSummary:
         self.deadline = self.clock() + 60 * minutes
         self.outcome = "补飞中断，保留剩余点"
         visited = {}
+        waiting = [look for look in dict.fromkeys(tuple(look) for look in looks) if look[0] in self.maps]      # 没看清的特殊奇波里，还没轮到去看的
         last = {origin[0]: origin[1:]} if origin else {}
         current_region = origin[0] if origin else None
         active_gap = active_target = None
@@ -112,17 +140,20 @@ class RunSummary:
                 if gap.resolved:
                     current_region = gap.region
                     last[current_region] = xy[1:]
-            for region, *xy in sorted(looks, key=lambda look: look[0] != current_region):      # 先看人在的这张图，换一次图要四五十秒
-                self.check()
-                if region in self.maps and (region, *xy) not in visited:
-                    visited[(region, *xy)] = navigate(region, make_point(*xy), "没看清的特殊奇波")
-                    if visited[(region, *xy)][0]:
-                        current_region, last[region] = region, tuple(xy)
+            # 换一次图要四五十秒：人在的图先办，一张图的事一回办完
             regions = list(reversed(self.maps))
             if current_region in regions:
                 regions.remove(current_region)
                 regions.insert(0, current_region)
+            waiting = [look for look in waiting if look not in visited]
             for region in regions:
+                for look in [look for look in waiting if look[0] == region]:
+                    self.check()
+                    visited[look] = navigate(region, make_point(*look[1:]), "没看清的特殊奇波")
+                    waiting.remove(look)
+                    if visited[look][0]:
+                        last[region] = look[1:]
+                kept = LOOK_S * len(waiting) + SPARE_S if waiting else 0.
                 result = self.maps[region]
                 book = books.get(region)
                 if book is None:
@@ -130,7 +161,13 @@ class RunSummary:
                 pending = result.targets - done(book)
                 for _ in range(2):                  # 飞完还没确认的再排一次，再不成就算了
                     self.check()
-                    plan = tour(region, {key: book.targets[key] for key in sorted(pending)}) if tour and pending else None
+                    plan = None
+                    if tour and pending and not self._only(kept):
+                        self.deadline -= kept               # 排的时候就当没有这一段
+                        try:
+                            plan = tour(region, {key: book.targets[key] for key in sorted(pending)})
+                        finally:
+                            self.deadline += kept
                     if plan is None:
                         break
                     legs, hopeless = plan
@@ -143,6 +180,9 @@ class RunSummary:
                         self.check()
                         if pending <= done(book):
                             break
+                        if self._only(kept):
+                            flown.append((points, KEPT))
+                            continue
                         flown.append((points, navigate(region, points, label)[1]))
                         last[region] = points[-1].x, points[-1].y
                     active_target = None
@@ -156,6 +196,10 @@ class RunSummary:
                     self.check()
                     pending.difference_update(done(book))
                     if not pending:
+                        break
+                    if self._only(kept):
+                        for key in pending:
+                            result.attempts.setdefault(key, KEPT)
                         break
                     # 同一地图内就近补飞，途中顺带确认的目标不用专程再跑。
                     here = last.get(region)
@@ -193,30 +237,83 @@ class RunSummary:
             self.outcome = "已完成一轮补飞"
         finally:
             self.deadline = None
+            self.unseen = len(waiting)
             for region, result in self.maps.items():     # 写了「时间到」「去不了」以后，路上又看到了的，照看到的写
                 if (book := books.get(region)) is not None:
                     result.attempts.update({key: "上界已确认" if key in book.scanned else "已到达，上界仍未确认" for key in result.attempts.keys() & done(book)})
+
+    def _only(self, kept):
+        """剩下的时间只够留给后面图上的特殊奇波了。"""
+        return kept > 0 and self.clock() >= self.deadline - kept
+
+    def left_over(self):
+        """说好要跑、直到最后都没起飞的：{哪张图: 从第几段起}。中间漏一两段、后面又飞起来的不算。"""
+        left = {}
+        for region in self.planned:
+            result = self.maps.get(region) or MapResult()
+            tail = list(takewhile(lambda name: name not in result.flown and result.segments[name] != "到段尾", reversed(result.segments)))
+            if tail or not result.segments:
+                left[region] = int(match[1]) if tail and (match := re.search(r"第 (\d+)/", tail[-1])) else 1
+        return left
+
+    def _unflown(self):
+        """说好要跑、一段都没飞成的图。"""
+        return [region for region in self.planned if not (result := self.maps.get(region) or MapResult()).flown and "到段尾" not in result.segments.values()]
 
     def headline(self, names, stopped=""):
         """给玩家看的一句话：跑了多久、到没到终点、发现几只、漏了几个点。"""
         minutes = max(0, round((self.clock() - self.started) / 60))
         total = sum(len(r.segments) for r in self.maps.values())
+        if self.chests and not total:
+            return self._chest_line(names, minutes, stopped or self.chest_shut)
         if self.eggs and not total:
             return self._egg_line(names, minutes, stopped)
-        maps = "、".join(names.get(region, region) for region in self.maps) or "地图"
+        ran = [region for region, result in self.maps.items() if result.segments] or self.maps          # 只是去捡的那张图也会看到特殊奇波，没跑过不能说跑完了
+        maps = "、".join(names.get(region, region) for region in ran) or "地图"
         ended = sum(v == "到段尾" for r in self.maps.values() for v in r.segments.values())
         found = sum(len(r.sightings) for r in self.maps.values())
         missed = sum(1 for g in self.gaps.values() if not g.resolved)
-        head = f"没跑完（{stopped}）" if stopped and not self.flown else ("跑完了" if total and ended == total else "跑完了，但有路段没到终点")
+        left, rest = self._unflown(), self.left_over()
+        why = stopped if not self.flown else ""
+        if rest and not why:                                 # 有一张没跑成，或者后面几段都没飞成，不能说跑完了。写法和 run_index.left_behind 对着
+            said = getattr(self.maps.get(next(iter(rest))), "why", "").replace("：", "，").rstrip("。")
+            why = "、".join(names.get(region, region) + f"第 {seg} 段起" * (seg > 1) for region, seg in rest.items()) + "没跑成" + (f"，{said}" if any("一" <= ch <= "鿿" for ch in said) else "")
+        head = f"没跑完（{why}）" if why else ("跑完了" if total and ended == total else "跑完了，但有路段没到终点")
         parts = [f"{maps}，用时 {minutes} 分钟", f"{ended}/{total} 段到了终点",
                  f"发现特殊奇波 {found} 只" if found else "这趟没发现特殊奇波"]
         if missed:
             parts.append(f"有 {missed} 个点没飞到")
-        if picked := sum(bool(egg) for _, _, egg, _ in self.eggs):
-            parts.append(f"顺便捡到 {picked} 个蛋")
+        if stopped and not self.flown and 0 < len(left) < len(self.planned):
+            parts.append("、".join(names.get(region, region) for region in left) + "没跑")
+        if opened := self._chests()["开了"]:
+            parts.append(f"顺便开了 {opened} 个宝箱")
+        parts += self._picked()
         if stopped and self.flown:
-            parts.append(f"捡蛋半路停下了（{stopped}）")
-        return f"{head}：" + "，".join(parts) + "。" + ("去「大地图」看位置。" if found else "")
+            parts.append(f"{self.picking}半路停下了（{stopped}）")
+        ends = Counter(one.how for one in self.catches)
+        if ends["caught"]:
+            parts.append(f"抓到 {ends['caught']} 只")
+        if left := ends["spared"] + ends["left"] + ends["unsure"]:      # 跑掉的不在了，不算留着的
+            parts.append(f"留给你 {left} 只")
+        return f"{head}：" + "，".join(parts) + "。" + ("去「大地图」看位置。" if found else "") + self._far()
+
+    def _far(self):
+        return "".join(f"{name}那里面可能还有 {n} 只特殊奇波，只看到方向，要你自己进去看。" for name, n in self.afar.items() if n)
+
+    def _chests(self):
+        return Counter(state for _, _, state, _ in self.chests)
+
+    def _picked(self):
+        picked = sum(bool(egg) for _, _, egg, _ in self.eggs)
+        return [f"顺便捡到 {picked} 个蛋"] if picked else []
+
+    def _chest_line(self, names, minutes, stopped):
+        got, left = self._chests(), sum(self.chest_left.values())
+        return (f"没捡完（{stopped}）" if stopped else "捡宝箱结束") + "：" + "，".join(
+            ["、".join(dict.fromkeys(names.get(region, region) for region, *_ in (*self.chests, *self.eggs))), f"用时 {minutes} 分钟", f"开了 {got['开了']} 个",
+             *(say.format(got[state]) for state, say in (("没有", "{} 处今天没有"), ("没看清", "{} 处没看清"), ("没开成", "{} 处没开成"),
+                                                         ("宝箱怪", "碰到 {} 只宝箱怪（没理它）")) if got[state]),
+             *([f"还有 {left} 处没看"] if left else []), *self._picked()]) + "。"
 
     def _egg_line(self, names, minutes, stopped):
         got = Counter(egg for _, _, egg, _ in self.eggs if egg)
@@ -229,8 +326,15 @@ class RunSummary:
     def lines(self, books, names):
         yield "# 跑图总结"
         yield self.outcome if self.maps else ""
+        if self.unseen:
+            yield f"还有 {self.unseen} 只没看清的特殊奇波没来得及去。"
+        if far := self._far():
+            yield far
         for region, nest, egg, why in self.eggs:
             yield f"- 蛋巢 {nest.id}（{names.get(region, region)} {nest.x:.0f}, {nest.y:.0f}）：" + (f"捡到「{egg}」" if egg else f"没捡成，{why}")
+        for region, spot, state, why in self.chests:
+            how = {"没有": "今天没有", "宝箱怪": "这里有一只宝箱怪"}.get(state, state)
+            yield f"- 宝箱 {spot.id}（{names.get(region, region)} {spot.x:.0f}, {spot.y:.0f}）：" + "，".join(filter(None, (how, why)))
         for region, result in self.maps.items():
             yield f"## {names.get(region, region)}"
             segments = result.segments

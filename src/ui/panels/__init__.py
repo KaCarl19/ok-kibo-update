@@ -28,11 +28,20 @@ def named(name: str) -> str:
     return say(name) if name in WORDS or name in TEXTS else name
 
 
+def link_rules() -> str:
+    """Link 的样子。不是新外壳的那几块也要用的（大地图页），单拿这几条。"""
+    return f"""
+        QPushButton#link {{color:{look.color('accent_text')}; background:transparent; border:1px solid transparent; border-radius:6px;
+                           font-size:{look.FONTS['small'][0]}px; padding:0; text-align:left;}}
+        QPushButton#link:hover {{text-decoration:underline;}}
+        QPushButton#link:disabled {{color:{look.color('disabled')};}}"""
+
+
 def rules() -> str:
     """每一块都要的几条样式。框架的主按钮一律白字，压在浅蓝上看不清，这里换成深色字。"""
     faces = "".join(f'QLabel[face="{name}"] {{font-size:{size}px; font-weight:{weight};}}' for name, (size, weight) in look.FONTS.items())
     inks = "".join(f'QLabel[ink="{name}"] {{color:{look.color(name)};}}' for name in ("text", "text2", "text3", "accent_text", "bad", "found", "good"))
-    return faces + inks + f"""
+    return faces + inks + link_rules() + f"""
         Button[variant="primary"] QLabel#buttonText {{color:{look.color('on_accent')};}}
         Button#stopNow {{background:{look.color('stop')}; border-color:{look.color('stop')};}}
         Button#stopNow:hover {{border-color:{look.color('text')};}}
@@ -40,10 +49,6 @@ def rules() -> str:
         Button#stopNow QLabel#buttonText {{color:{look.color('on_stop')};}}
         Button#stopNow QLabel#buttonText:disabled {{color:{look.color('disabled')};}}
         Button#stopNow QLabel[role="kbd"] {{color:{look.color('on_stop')}; background:rgba(0,0,0,70);}}
-        QPushButton#link {{color:{look.color('accent_text')}; background:transparent; border:1px solid transparent; border-radius:6px;
-                           font-size:{look.FONTS['small'][0]}px; padding:0; text-align:left;}}
-        QPushButton#link:hover {{text-decoration:underline;}}
-        QPushButton#link:disabled {{color:{look.color('disabled')};}}
         Button:focus, QPushButton:focus {{border:{look.FOCUS_WIDTH}px solid {look.color('accent')};}}"""
 
 
@@ -149,10 +154,11 @@ class Feed:
     """外壳喂给每一块的东西，每一拍一份。没变的部分还是同一个对象，块自己比一下就知道要不要重画。"""
     view: object = None                # ui_state.View
     facts: object = None               # ui_state.Facts
-    today: tuple = ()                  # 今天的发现，p_found.Find，新的在前。说过看错了的也在里面
+    today: tuple = ()                  # 今天的发现，p_found.Find，还在的在前。标过的、说过看错了的也在里面
     doubted: int = 0                   # 软件自己认定看错了、收起来的有几只
     places: str = ""                   # 会刷新奇波的地方今天看过多少，一句话。还说不出来是空的
     eggs: tuple = ()                   # 知道有蛋、还没捡的：((哪张图, 几处), ...)
+    daily_here: bool = False           # 首页的「每天刷新」那一小块现在真摆着，拿成小窗的也算：蛋它写着，别的块不再写一遍
     finds: tuple | None = None         # 从以前到现在的每一只，还没读出来是 None
     find: object = None                # 正在看哪一只
     shot: object = None                # 它的截图，QImage。没有、还没读出来是 None
@@ -163,8 +169,8 @@ class Feed:
     cleaning: bool = False
     clean: bool | None = None          # 旧画面自动删不删，还没问过是 None
     advanced: bool = False
-    changed: tuple = ()                # 自动跑图的设置里和默认不一样的几项，p_auto.Change
-    undo: bool = False                 # 刚改回默认，还能撤销
+    tested: object = None              # 和测过的样子比出来什么，p_tested.Told。正在跑、还没准备好的是 None
+    guide: tuple = ()                  # 新手清单那四件，newbie.Item
 
 
 class Body(QWidget):

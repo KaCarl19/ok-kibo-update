@@ -1364,7 +1364,7 @@ function drawSpecialMarks() {
   ctx.textBaseline = "middle";
   ctx.fillStyle = "#ce8aff";
   for (const mark of state.special_kibo || []) {
-    ctx.globalAlpha = mark.edge ? .65 : 1;
+    ctx.globalAlpha = mark.over ? .35 : mark.edge ? .65 : 1;
     const r = (mark.radius ?? (mark.edge ? 55 : 8)) * zoom / state.m_per_px;
     if (Number.isFinite(r)) {
       ctx.beginPath(); ctx.arc(...screen(mark.x,mark.y), r, 0, Math.PI*2);

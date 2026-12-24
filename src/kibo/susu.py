@@ -100,7 +100,8 @@ class SusuData:
         query = text.strip().casefold()
         return [p for p in self.points if query in self._terms[p.sid]]
 
-    def visible(self, region, center, zoom, w, h, enabled, matches=None):
+    def visible(self, region, center, zoom, w, h, enabled, matches=None, skip=frozenset()):
+        """这一屏画哪些，24 像素里只留一个。skip 是别处来画的：先跳过，不占格子，不然旁边那个会跟着没了。"""
         if not enabled or region not in self.by_region or zoom <= 0:
             return []
         left, top = center[0] - w / (2 * zoom), center[1] - h / (2 * zoom)
@@ -115,7 +116,7 @@ class SusuData:
         result = []
         for _, key, p in merge(*candidates, key=itemgetter(0)):
             if not (left <= p.x <= right and top <= p.y <= bottom and key in enabled
-                    and (matches is None or p.sid in matches)):
+                    and (matches is None or p.sid in matches) and p.sid not in skip):
                 continue
             cell = (int(p.x * zoom // 24), int(p.y * zoom // 24))
             if cell not in occupied:

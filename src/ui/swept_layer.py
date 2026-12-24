@@ -18,13 +18,14 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from src.kibo import account, place_text, snap, swept
-from src.kibo.kibo_marks import is_confirmed
+from src.kibo.kibo_marks import is_confirmed, is_over, outcome
 from src.kibo.records import BEIJING
 from src.kibo.swept import MAYBE, MISSED, SURE
 
 logger = logging.getLogger(__name__)
 ROUTED = ("xysg", "fls")            # 能自动跑的两张图，别的图没有扫过的记录
 LOOK_MS, SETTLE_MS = 1000, 150      # 多久看一次账本；滚轮停了这么久才把图层重画清楚
+FADED = .35                         # 不在了的特殊奇波（抓到了、去了没有、跑了的）在图上画多淡
 RING = 5                            # 还没看的刷新点，圈的半径（屏幕像素）
 KEYS = {SURE: "看过的范围", MAYBE: "可能看到的范围", MISSED: "还没看的刷新点"}
 MEANS = {                           # 鼠标停在图例上看到的
@@ -491,14 +492,17 @@ def _seen(mark):
 
 
 def mark_lines(mark):
-    """点开一只看到的几行：在哪、可能是哪种、几点看到的、位置怎么来的。认出来的原始位置留在最后一行，好核对。"""
+    """点开一只看到的几行：在哪、标过的写怎么样了、可能是哪种、几点看到的、位置怎么来的。认出来的原始位置留在最后一行，好核对。"""
     snapped, (x, y) = mark.get("snap") or {}, spot(mark)
     how = f"大约差 {mark.get('radius', 55 if mark.get('edge') else 8):.0f} 米"
     if snapped.get("id"):
         how = "位置已经对准到刷新点"
     elif snapped.get("why"):
         how += f"，没对上刷新点：{snapped['why']}"
-    return [place_text.full(mark["region"], x, y), snap.words(snapped), f"{_seen(mark)} 看到的（北京时间） · {mark.get('source', '小地图')}",
+    seen, last = _seen(mark), f"{datetime.fromtimestamp(max(mark.get('near_at') or mark.get('last') or 0, mark['first']), BEIJING):%H:%M}"
+    seen += " 看到的" if seen.endswith(last) else f" 看到的，最后一次 {last}"
+    over = [{"caught": "已经抓到了", "gone": "它跑了", "away": "你标的去了没有"}[outcome(mark)]] if is_over(mark) else []
+    return [place_text.full(mark["region"], x, y), *over, snap.words(snapped), f"{seen}（北京时间） · {mark.get('source', '小地图')}",
             how, f"标在 {x:.0f}, {y:.0f} · 认出来的原始位置 {mark['x']:.0f}, {mark['y']:.0f}"]
 
 

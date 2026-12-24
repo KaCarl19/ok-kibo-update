@@ -15,7 +15,7 @@ import numpy as np
 from ok import BaseTask
 
 from src.kibo import account, ai_control as protocol, camera_rate, kicked
-from src.kibo.game_locale import LocaleOCR, observe
+from src.kibo.game_locale import LocaleOCR, observe_boxes
 from src.kibo.camera import FRAME_S, pieces, push_view
 from src.kibo.camera_pitch import view_of
 from src.kibo.camera_agent import ChildInputError, ChildInputLost, tap_seconds, VERSION
@@ -45,9 +45,21 @@ def _map_frame_ms(mark, started, binding):
     return None
 
 
+def _met(lang):
+    """记下在画面上认出的是哪个服，和它是哪个程序。"""
+    from src.kibo import game_version
+    try:
+        from ok import og
+        window = getattr(og.device_manager, "hwnd_window", None)
+        exe = getattr(window, "exe_full_path", None) or og.device_manager.config.get("pc_full_path") or ""
+    except Exception:
+        exe = ""
+    game_version.met(lang, exe if isinstance(exe, str) else "")
+
+
 def _lang_refusal(task):
     if getattr(task, "_game_lang", None) is None:
-        return "还没从画面认出游戏语言（画面上没有可读文字），暂时 AI 操控只读"
+        return "还没从画面认出是不是国服，暂时 AI 操控只读"
     return "当前游戏语言的付费画面识别还没验证，AI 操控只读"
 
 
@@ -74,8 +86,16 @@ def _map_context(frame, boxes, engine, deadline):
 class AIControlMixin(LocaleOCR):
     """AI 命令处理；AIControlTask 单独运行，自动跑图任务也可在等待间隙顺带处理。"""
 
+    _met_home = None        # 开始一趟时设成 False：认出是国服就记一次，上回的外服、认岔的都改回来
     _child_readonly = False
     _ai_child = None  # Claude 2026-12-08：子会话模式下 AI 通道的键鼠走子会话输入助手（只限游戏窗口内）
+
+    def fix_texts(self, detected_boxes):
+        result = super().fix_texts(detected_boxes)
+        if self._met_home is False and getattr(self, "_game_lang", None) == "zh-CN":
+            self._met_home = True
+            _met("zh-CN")
+        return result
 
     def _yield_control(self):
         """独立通道在耗时的取帧或识别期间也可能被要求让出。"""
@@ -556,6 +576,12 @@ class AIControlMixin(LocaleOCR):
             return self._child_input(op, a, self._ai_size)
         if time.monotonic() >= a.get("expires", float("inf")):
             return {"late": True}
+        at = {"click": ("x", "y"), "scroll": ("x", "y"), "drag": ("x1", "y1")}.get(op)
+        if at or op == "down" and key.startswith("mouse_"):             # 按住鼠标的，按在它现在停着的地方
+            from src.kibo.pc_look import covering, under_mouse
+            window = getattr(self, "hwnd", None)
+            if name := covering(window, a[at[0]], a[at[1]]) if at else under_mouse(window):
+                raise ValueError(f"要点的地方被其他窗口挡住了，挡着的是「{name}」")
         if op in ("click", "drag", "key", "down"):
             held = {"click": "mouse_" + key, "drag": "mouse_left"}.get(op, key)
             self.held.add(held)  # 即使框架在按下后抛错，也能补发释放。
@@ -702,7 +728,7 @@ class AIControlMixin(LocaleOCR):
             if (not self.allow_paid or getattr(self, "_game_lang", None) != "zh-CN"
                     or not np.array_equal(vars(self).get("_locale_frame"), frame)):
                 boxes = self._boxes(frame, fresh=strict)
-                observe(self, [b.name for b in boxes])
+                observe_boxes(self, boxes)
                 self._sent_out(boxes, frame)
             if getattr(self, "_game_lang", None) != "zh-CN":
                 raise ValueError(_lang_refusal(self))
@@ -1070,7 +1096,7 @@ def placed(rows):
 
 
 def look_at(task, frame, boxes):
-    """一张画面和它上面的字 → pages.Look，认是哪一屏用。"""
+    """一张画面和它上面的字 → pages.Look，认是哪一屏用。还没认出是哪个服的，lang 是空串：要动手的地方都接着等，不当成国服，也不当成外服。"""
     import src.kibo.map_service  # noqa: F401  它会把 bsm 的位置加进搜索路径
     from bsm.calibrate import detect_minimap
     from bsm.mount import detect_mount_state
@@ -1080,7 +1106,7 @@ def look_at(task, frame, boxes):
     signs = {name for name, there in (("加载", lambda: route._loading_screen(frame) or pages.paper(frame)),
                                       ("传送面板", lambda: route._panel_visible(frame)), ("首领血条", lambda: route._boss_bar(frame))) if there()}
     return pages.Look(pages.read(boxes, w, h), detect_minimap(frame) is not None, None if mount is None else bool(mount.mounted),
-                      signs=frozenset(signs), lang=getattr(task, "_game_lang", None) or "zh-CN")
+                      signs=frozenset(signs), lang=getattr(task, "_game_lang", None) or "")
 
 
 def _past_the_box(look):
@@ -1147,7 +1173,7 @@ class _Hands:
             return Look(window="") if self._closed() else None
         boxes = self.task._boxes(frame, fresh=True)
         boxes = [*boxes, *self._missed_yes(frame, boxes), *self._missed_hint(frame, boxes)]
-        observe(self.task, [b.name for b in boxes])
+        observe_boxes(self.task, boxes)
         look = look_at(self.task, frame, boxes)
         self.task._sent_out(boxes, frame, look)
         if look.minimap and recognise(look).scene in (*WORLD, "battle", "boss_battle", "home"):           # 头像、小球也会当成小地图，要认准是哪一屏
@@ -1205,6 +1231,16 @@ class _Hands:
         asked = window.info().get("exists") if getattr(window, "is_child_session", False) else getattr(window, "exists", None)
         return asked is not None and not asked
 
+    def _chosen(self):
+        """用户在跑图设置里选的那些。"""
+        return getattr(self.task.executor.get_task_by_class_name("KiboRouteTask"), "config", None) or {}
+
+    @property
+    def monthly(self):
+        """每天的奖励画面能不能替他关掉（work.go 看它）。和 open() 看的是同一个开关。"""
+        from src.kibo.game_launcher import MONTHLY
+        return self._chosen().get(MONTHLY) is True
+
     def open(self):
         """把游戏带进大世界：没开就开，停在标题页就进去。和跑图开头是同一条路，约定见 docs/spec/start.md。
         能不能替用户点那两个按钮、每天的月卡画面关不关，照他在跑图设置里选的。"""
@@ -1221,11 +1257,10 @@ class _Hands:
             self._mind()
             self.task.executor.check_enabled()      # 暂停时在这里等
 
-        chosen = getattr(self.task.executor.get_task_by_class_name("KiboRouteTask"), "config", None) or {}
         self.say("正在打开游戏")
         try:
             enter_world(self.task, og.device_manager, win_api.child_session_id(), check, self.task._ai_child,
-                        entry=chosen.get(launch.ENTER, True) is True, monthly=chosen.get(launch.MONTHLY) is True,
+                        entry=self._chosen().get(launch.ENTER, True) is True, monthly=self.monthly,
                         notify=self.say, sleep=self.sleep, midway=self.inside)
         except (launch.LaunchPaused, ChildInputError) as error:
             self.frame = None                   # 手里那张是进去之前的。没做成以后再看的那一眼（really）要是没有新图，不能拿它当现在的样子
@@ -1652,7 +1687,7 @@ class AIControlTask(AIControlMixin, BaseTask):
 
     def _serve_channel(self, alone=False):
         """alone：只为做一件交代下来的作业，不开文件通道，做完就收。"""
-        self._game_lang = None
+        self._game_lang, self._met_home = None, False
         vars(self).pop("_server_votes", None)
         from src.kibo.map_service import uses_child_session
         limit = protocol.number(self.config.get(IDLE), .01, 525600) * 60

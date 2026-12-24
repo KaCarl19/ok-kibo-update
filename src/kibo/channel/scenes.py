@@ -73,7 +73,8 @@ REFUSALS = (("难度切换冷却中", "难度刚换过，还在冷却"), ("等�
             ("不能骑乘", "现在上不了坐骑"), ("无法使用坐骑", "这里上不了坐骑"), ("无法召唤坐骑", "这里上不了坐骑"), ("无法进入家园", "这里进不了家园"),
             ("无法使用编队", "现在用不了编队"), ("不可调整编队", "战斗中不能调编队"), ("无法传送", "现在不能传送"), ("禁止传送", "这里不能传送"))
 CLOSE_HINT = ("空白处关闭", "空白区域关闭", "任意位置关闭", "任意处关闭")
-CLAIM_HINT = ("任意处领取今日订阅",)      # 月卡每天领取的那一屏，客户端原文「点击任意处领取今日订阅配送(29)」
+CLAIM_HINT = ("任意处领取今日订阅",)      # 月卡每天领取的那一屏，客户端原文「点击任意处领取今日订阅配送(29)」，括号里是倒数的秒数
+CLAIM_PAGE = (*CLAIM_HINT, "累计订阅剩余")   # 上面那行字会淡掉，只剩「累计订阅剩余：151天」
 # 加载画面底部的小提示（客户端 tips_group 表）。第二句里有「购买」，不先认出来会被当成付费画面
 TIPS = ("闪亮的硬币可以在栗栗花或呱呱处换到好东西，快去交易站出售货物吧~", "闪亮的硬币可以在家园购买到好东西，快去交易站出售货物吧~",
         "菜鸡会飞，但不是靠翅膀，而是靠头顶的菜叶旋转起飞。", "加杜温顺而强壮，是大陆上最为可靠的货运奇波之一——在吃饱肚子的情况下。",
@@ -117,7 +118,7 @@ KEYS = {"back": ("esc", "返回"), "map": ("m", "地图"), "bag": ("b", "背包"
 BANNED_KEYS = frozenset(("f2", "f3", "f6"))     # 在大世界会打开通行证、抽卡、商城，改键改到它们上面也不按
 
 JOBS = {"retreat": "跑开脱战", "dismount": "落地下坐骑", "restart": "重开游戏"}   # 交给外面现成的流程。重开游戏不代登录
-GATES = {"launch": "「自动启动并进入大世界」没有打开", "daily": "「自动关闭每日月卡画面」没有打开", "talk": "你设了遇到剧情就停下"}
+GATES = {"launch": "「自动启动并进入大世界」没有打开", "daily": "「自动关掉每日月卡和奖励画面」没有打开", "talk": "你设了遇到剧情就停下"}
 
 # 在一屏里能做什么。编号和规划 3.4 节的动作目录、AI 通道的工具名一致。中文名要短：状态摘要只有 150 字，大世界一屏就有九样
 ACTIONS = {"go_to": "飞过去", "teleport_to": "传送", "follow_route": "沿线飞", "mount": "上坐骑", "land": "落地", "scan_here": "扫描",
@@ -435,15 +436,18 @@ _ROWS = (
           (_back(arrive=WORLD, missing="长按 T 打开轮盘再按 Esc 前后各一张截图"),), where="游戏里开着选坐骑的轮盘"),
 
     Scene("monthly_card", "月卡领取画面", "请自己领取月卡奖励，回到大世界后再点继续。",
-          (Mark(words=CLAIM_HINT, missing="每天凌晨 4 点后第一次上线时月卡领取那一屏的整屏截图", source="客户端文字表 ui_monthlycard_daily_remain_time"),
+          (Mark(words=CLAIM_PAGE, verified=True, source="2026-12-24 04:44 主人的软件存下的真图和日志"),
            Mark(every=("月卡",), words=("今日奖励", "每日奖励", "空白处关闭"), missing="同上", source="game_launcher.decision")), ("close_page",),
           (Edge("reward", Button((*CLAIM_HINT, *CLOSE_HINT), exact=False), ("reward", "home", *WORLD), 8., tries=1, gate="daily",
-                missing="月卡领取那一屏点一下前后各一张截图"),)),
+                missing="月卡领取那一屏点一下前后各一张截图"),
+           # 不点它也会倒数过去。开关关着、点那一下还没放行的，走这一条
+           Edge("reward", WAIT, ("reward", "home", *WORLD), 40., verified=True, tries=1, source="2026-12-24 日志里从 5 数到 4"))),
     Scene("reward", "获得奖励的画面", "请自己关掉奖励画面，回到大世界后再点继续。",
           (Mark(every=("获得",), words=CLOSE_HINT, never=("前往",), verified=True, source="game_launcher.decision，2026-12-10 04:00 实拍"),),
           ("close_page",),
-          (Edge("world_walk", Button(CLOSE_HINT, exact=False), ("home", "monthly_card", "menu", *WORLD), 8., tries=1, gate="daily",
-                missing="点奖励画面下方空白处前后各一张截图"),)),
+          (Edge("world_walk", Button(CLOSE_HINT, exact=False, blank=(.35, .82, .65, .97)),
+                ("home", "monthly_card", "menu", *WORLD), 8., tries=1, gate="daily",
+                missing="点奖励画面下方空白处前后各一张截图"),)),        # 主人 2026-12-24 的截图：写着「点击下方空白处关闭」，要点那行字下面的空白
     Scene("notice", "游戏公告", "请自己关掉公告，进到大世界后再点继续。",
           (Mark(every=("公告",), words=("×", "✕", "关闭"), exact=True, missing="上线弹出公告时的整屏截图", source="game_launcher.decision"),), ("close_page",),
           (Edge("title", Button(("×", "✕", "关闭")), (ANY,), 8., tries=1, missing="关掉公告前后各一张截图"),)),

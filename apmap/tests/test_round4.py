@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -10,8 +11,10 @@ import numpy as np
 from bsm.heading import estimate_heading
 from bsm.locator import CENTER, Fix, Matcher, Tracker
 from bsm.mapdata import NATIVE, ROOT, SIZE, MapData, read_image as _read_image
+from bsm import poi
 from bsm.poi import FILES, POIIndex, Point, decode, enabled
 from bsm.store import UserStore, beijing_now
+from r18_fixtures import poi_bytes
 
 
 def read_image(path):
@@ -25,20 +28,32 @@ def read_image(path):
 class PointTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        """点位文件不再随软件带，现编几份一样格式的。以前自己下过的人，老窗口照样读得了。"""
+        box = tempfile.TemporaryDirectory(dir=ROOT)
+        cls.addClassCleanup(box.cleanup)
+        cls.root = Path(box.name)
+        rows = [{"id": f"p{i}", "categoryLabel": "宝箱" if i % 2 else "星律", "markerType": "chest" if i % 2 else "normal",
+                 "map": {"lng": 200 + i % 60 * 30, "lat": 3600 + i // 60 * 30}} for i in range(1800)]
+        rows.append({"id": "s", "categoryLabel": "实体", "markerType": "spawner", "map": {"lng": 1, "lat": 1}})
+        for filename in FILES.values():
+            path = cls.root / "maps" / "poi" / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(poi_bytes(rows))
+        cls.enterClassContext(patch.object(poi, "ROOT", cls.root))
         cls.index = POIIndex.load("fls")
 
     def test_decode_coordinates(self):
         for region, filename in FILES.items():
             with self.subTest(region=region):
                 index = POIIndex.load(region)
-                source = decode(ROOT / "maps" / "poi" / filename)
+                source = decode(self.root / "maps" / "poi" / filename)
                 row = next(p for p in source["points"] if p["markerType"] == "chest")
                 point = next(p for p in index.points if p.id == row["id"])
                 _, height, offset = NATIVE.get(region, (None, SIZE, 0))
                 self.assertEqual((point.x, point.y),
                                  (row["map"]["lng"] + offset, height - row["map"]["lat"] + offset))
                 self.assertNotIn("实体", index.categories)
-                self.assertGreater(len(index.points), 1000 if region in NATIVE else 9000)
+                self.assertEqual(len(index.points), 1800)
 
     def test_filter_defaults(self):
         for category in ("宝箱", "传送设施", "解谜(水)", "奇波蛋", "闪光调查点", "自定义标记"):

@@ -15,14 +15,14 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from src.kibo.kibo_marks import is_confirmed
+from src.kibo.kibo_marks import is_confirmed, is_over
 from src.kibo.map_service import NOTICE_SECONDS
 from src.kibo.mesh_sketch import drafts
 from src.kibo.patrol import DATA, PROJECTIONS, REGIONS, VERSION
 from src.kibo.patrol_mesh.apc_local import FILES
 from src.kibo.patrol_mesh.terrain import Surface
 from src.kibo.relief import MAP_SIZE, VERTICAL_SCALE, Relief, Rendered
-from src.ui.swept_layer import spot
+from src.ui.swept_layer import FADED, spot
 
 
 PITCH = 44.
@@ -899,10 +899,11 @@ class ReliefView(QWidget):
         marks = store.marks(region) + (store.likely(region) if canvas.show_hints else [])
         painter.save()
         painter.setFont(QFont("Microsoft YaHei UI", 11, QFont.Bold))
-        for mark in marks:
+        for mark in sorted(marks, key=is_over, reverse=True):         # 不在了的变淡，先画，压在下面
             confirmed = is_confirmed(mark)
             pos = frame.project(*spot(mark))
             if pos:
+                painter.setOpacity(FADED if is_over(mark) else 1.)
                 painter.setBrush(QColor("#653385" if confirmed else "#794621"))
                 painter.setPen(QPen(QColor("#F2D9FF" if confirmed else "#FFD87A"), 1.4))
                 painter.drawEllipse(QPointF(*pos), 11., 11.)

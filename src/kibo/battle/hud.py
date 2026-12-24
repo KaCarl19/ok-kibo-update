@@ -1007,7 +1007,7 @@ def _word(size):
 
 
 def special(frame, one):
-    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 (几分像, 在哪)，没有是 None，那一行有一截在画面外面、看不到的是 False。一次不到一毫秒。
+    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 (几分像, 在哪)，没有是 None，那一行有一截在画面外面、看不到的是 False，哪怕只切掉一点点。一次不到一毫秒。
 
     打起来以后，小地图图标、画面上的标记、名字都没了，只剩这一行。它跟着血条、名牌一起变大变小，位置是定死的；左边泛青、右边泛紫，
     白字、草叶碰巧像这几个字母的，颜色对不上。
@@ -1030,7 +1030,7 @@ def special(frame, one):
     b, g, r = (part[v:v + h, u:u + w, i].astype(np.int16) for i in range(3))
     warm, third = r - g, w // 3
     if sure < .42 or warm[:, -third:].mean() - warm[:, :third].mean() < 20:         # 真的两头差 45 以上，盖住一角的 27
-        return None
+        return None if min(x, y, 1920 - x - 82 * k) >= 2 * k else False          # 字顶着画面的边，切掉一点点就怎么都比不上样板了：是看不到，不是没有
     return round(sure, 2), (round(x0 + (u + w / 2) * k), round(y0 + (v + h / 2) * k))
 
 

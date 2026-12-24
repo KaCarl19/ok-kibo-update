@@ -1,7 +1,7 @@
 """统计页的两块：看过几次、出过几只；参加大家的统计。约定见 docs/spec/ui-stats.md，怎么传、怎么算见 stats-cloud.md。
 
 上半截是数的，都在后台叫：读本机记录，或者读大家的汇总，变成一行一行。中间的 desk() 全软件一份，管什么时候数、什么时候传。
-下半截是界面，照 desk() 画。网址空着时没有「参加」这一块，也看不到「大家的」。这里不按任何键。
+下半截是界面，照 desk() 画。网址空着时没有「参加」这一块，也看不到「大家的」和概率图的入口。这里不按任何键。
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from src.ui.panels.p_box import Behind, changed_at, when
 from src.ui.panels.p_found import List, ROWS, _font, _Paint, day_words
 from src.ui.panels.p_set import Ask, put, small, tell
 from src.ui.texts import TEXTS
+from src.ui.ui_state import Button as Press
 
 YES, NO = [f"stats.yes_{n}" for n in range(1, 6)], [f"stats.no_{n}" for n in range(1, 4)]
 MADE = {"schema": cloud.SCHEMA, "install": cloud.UNSET, "version": "1", "day": "2026-01-01",
@@ -59,12 +60,13 @@ class Row:
 
 @dataclass(frozen=True)
 class Board:
-    """一份数好的。state：ready 能看，nodata 没有刷新资料，never 没跑过图，failed 没数出来，none 大家的还没有，offline 没连上，halted 数到一半停了。"""
+    """一份数好的。state：ready 能看，nodata 没有刷新资料，never 没跑过图，failed 没数出来，none 大家的还没有，thin 大家的一处一处还不够数、一片一片的网页上有了，offline 没连上，halted 数到一半停了。"""
     state: str
     heads: tuple = ()                  # 每张图一句
     note: str = ""
     lists: dict = field(default_factory=dict)          # place、kibo → 一行一行
     sample: str = ""                   # 最近一天真的会传什么，原文
+    whole: str = ""                    # 大家的：网页最上面那两个总数，和这里几处加起来差在哪
 
 
 def count_mine(halt, hunt=False) -> Board:
@@ -99,12 +101,18 @@ def ask_theirs(share, hunt=False) -> Board:
         summary = share.everyone(version)
     except OSError:
         return Board("offline")
-    if summary is None or not summary["maps"]:
+    if summary is None or not summary["whole"][0]:
         return Board("none")
-    return _board(summary, say("stats.people", n=summary["people"], day=day_words(summary["made"], today())) + say("stats.once"))
+    if not summary["maps"]:                            # 一处一处的都不够，一片一片的够了：网页上已经有数，别说成没有
+        return Board("thin", note=say("stats.whole", n=summary["whole"][0], k=summary["whole"][1]) + say("stats.thin_note"))
+    looks, found = summary["whole"]
+    more = looks > sum(row[1] for rows in summary["maps"].values() for row in rows)
+    return _board(summary, say("stats.people", n=summary["people"], day=day_words(summary["made"], today())) + say("stats.once"),
+                  whole=say("stats.whole", n=looks, k=found) + (say("stats.whole_more") if more else ""))
 
 
-def _board(summary, note, sample="") -> Board:
+def _board(summary, note, sample="", whole="") -> Board:
+    """有 whole 的是大家的那份，每一处多写一句机会，和网页上写的一样。"""
     heads = tuple(say("stats.map", map=MAPS.get(region, region), verdict=say(f"stats.v_{one.verdict()}"), **_numbers(one))
                   for region, one in cloud.estimate(summary, "图").items())
     spots = {region: {row["id"]: row for row in table.rows} for region in summary["maps"] if (table := snap.table_for(region))}
@@ -112,11 +120,11 @@ def _board(summary, note, sample="") -> Board:
     for (region, point), one in cloud.estimate(summary).items():
         spot = spots[region][point]
         places.append((one, Row(f"{region}-{point}", place_text.near(region, spot["x"], spot["y"]), say("stats.row", map=MAPS.get(region, region), **_numbers(one)),
-                                (say("stats.who", words=snap.words({"kibo": spot["kibo"][:snap.MOST]})), *_more(one)), *_tag(one))))
+                                (say("stats.who", words=snap.words({"kibo": spot["kibo"][:snap.MOST]})), *(_odds(one) if whole else _more(one))), *_tag(one))))
     for name, one in cloud.estimate(summary, "奇波").items():
         kibo.append((one, Row(name, name, say("stats.row_kibo", **_numbers(one)), _more(one), *_tag(one))))
     order = lambda pair: (-pair[0].found, -pair[0].expect, pair[1].id)
-    return Board("ready", heads, note, {name: tuple(row for _one, row in sorted(rows, key=order)) for name, rows in (("place", places), ("kibo", kibo))}, sample)
+    return Board("ready", heads, note, {name: tuple(row for _one, row in sorted(rows, key=order)) for name, rows in (("place", places), ("kibo", kibo))}, sample, whole)
 
 
 def _number(value) -> str:
@@ -134,6 +142,18 @@ def _tag(one) -> tuple:
     return (say(f"stats.v_{verdict}"), {"many": "good", "odd": "warn"}.get(verdict, "text2")) if verdict else ("", "text2")
 
 
+def _odds(one) -> tuple:
+    """大家的一处，点开写的：先照网页的说法写看一次出一只的机会，再和该出的比。"""
+    found = round(one.found)
+    low, high = cloud.odds(one.looks, found)
+    if not found:
+        said = say("stats.odds_none", b=cloud.percent(high)) + (say("stats.odds_none_few") if high >= cloud.LOW else "")
+    else:
+        said = (say("stats.odds_low", b=cloud.percent(high)) if low < 1e-4 else say("stats.odds", a=cloud.percent(low), b=cloud.percent(high))) + \
+            (say("stats.odds_few", n=stats.ENOUGH) if found < stats.ENOUGH else say("stats.odds_wide", n=found) if cloud.wide(low, high) else say("stats.odds_each", n=round(one.looks / found)))
+    return said, *(line for line in _more(one) if line != say("stats.little"))
+
+
 def _more(one) -> tuple:
     told, times = {kind: n for kind, n in one.kinds.items() if n >= .5}, one.times()
     names = "、".join(f"{kind} {round(n)}" + (f"（{say(f'stats.v_{verdict}')}）" if (verdict := one.verdict(kind)) else "") for kind, n in sorted(told.items(), key=lambda pair: -pair[1]))
@@ -147,6 +167,16 @@ def wrong_today(marks) -> tuple:
         marks.ensure_day()
         gone = {one["id"] for one in (*marks.data["deleted"], *(one for one in marks.data["marks"] if one.get("doubt"))) if one.get("id")}         # 很早以前删的只记了位置，没有编号
         return marks.data["day"], gone | {one["id"] for one in marks.data["marks"] if one.get("same_as") in gone}
+
+
+def may_ask() -> bool:
+    """能不能主动问他参不参加：有这件事，他以前也没点过头。点过又收回的不再问。"""
+    return cloud.opened() and not consent.ever(cloud.KIND)
+
+
+def enough(first, last) -> bool:
+    """从哪天到哪天的记录，够不够装一包。只在本机数，编号用 0 顶着，不联网。要读盘，放后台。"""
+    return cloud.sample(cloud.gather(first, last)) is not None
 
 
 def _lacks(board) -> bool:
@@ -317,10 +347,11 @@ class TallyPanel(Piece):
         self.whose, self.by, self.open_, self._drawn = "mine", "place", "", None
         self.big, self.sub = Text(face="line"), Text(face="small", ink="text2")
         self.heads, self.note, self.few = Text(face="body"), Text(face="note", ink="text3"), Text(face="small", ink="text2")
+        self.whole = Text(face="small", ink="text2")
         self.who, self.how = tabs(partial(self._turn, "whose"), "mine", "theirs"), tabs(partial(self._turn, "by"), "place", "kibo")
         self.again = small("", self._again)
         self.list, self.gap = make_list(say("stats.tally"), self._press), QWidget()
-        for one in (self.big, self.sub, self.heads, self.note, row_of(self.who, self.how), self.few, row_of(self.again)):
+        for one in (self.big, self.sub, self.heads, self.whole, self.note, row_of(self.who, self.how), self.few, row_of(self.again)):
             self.box.addWidget(one)
         self.box.addWidget(self.list, 1)
         self.box.addWidget(self.gap, 1)
@@ -355,7 +386,7 @@ class TallyPanel(Piece):
         if board is not None and board.state == "ready":
             return board, "", ""
         name = board.state if board is not None else "asking" if self.whose == "theirs" else "flying" if d.halt.is_set() else "counting"
-        why = data_pack.why() if name == "nodata" else ""       # 真正的缘故：地方不够、包坏了、被占着
+        why = data_pack.why() if name == "nodata" else board.note if board is not None else ""       # 没有资料的写真正的缘故：地方不够、包坏了、被占着
         return board, say(f"stats.{name}"), why or (say(f"stats.{name}_note") if _known(f"stats.{name}_note") else "")
 
     def draw(self) -> None:
@@ -373,7 +404,7 @@ class TallyPanel(Piece):
         self._drawn = drawn
         ready = board is not None and board.state == "ready"
         rows = board.lists[self.by] if ready else ()
-        for label, words in ((self.big, big), (self.sub, sub), (self.heads, "\n".join(board.heads) if ready else ""), (self.note, board.note if ready else ""),
+        for label, words in ((self.big, big), (self.sub, sub), (self.heads, "\n".join(board.heads) if ready else ""), (self.note, board.note if ready else ""), (self.whole, board.whole if ready else ""),
                              (self.few, "" if not ready else say("stats.some_few" if any(one.tag for one in rows) else "stats.too_few"))):
             label.say(words)
         self.who.setVisible(d.on)
@@ -390,7 +421,7 @@ class TallyPanel(Piece):
         self.list.viewport().update()
         self.list.setVisible(ready)
         self.gap.setVisible(not ready)
-        for spare in (self.note, self.few):                        # 矮得放不下的时候，先收起不要紧的，列表至少露出一行
+        for spare in (self.whole, self.note, self.few):                        # 矮得放不下的时候，先收起不要紧的，列表至少露出一行
             if self.box.minimumHeightForWidth(self.width()) <= self.height():
                 break
             spare.hide()
@@ -407,6 +438,7 @@ class SharePanel(Piece):
     def __init__(self):
         super().__init__()
         self.view, self.open_ = "", ""                 # view：see 会传什么、sent 传过什么、one 看某一天的
+        self.asked = False                             # 从首页点「参加」过来的，还没打勾
         self.big, self.sub, self.warn = Text(face="line"), Text(face="small", ink="text2"), Text(face="small", ink="warn")
         self.question, self.list, self.paper, self.low = Ask(), make_list(say("stats.sent"), self._press), _paper(), QWidget()
         self.paper.setAccessibleName(say("stats.raw"))
@@ -418,21 +450,24 @@ class SharePanel(Piece):
         self._make_terms(column)
         for one in (self.list, self.paper):
             self.box.addWidget(one, 1)
+        self.step = Text(say("stats.step"), "small", "warn")
+        self.box.addWidget(self.step)
         self.agree = QCheckBox(say("stats.agree"))     # 不跟着上面的滚，多窄都看得见
         self.agree.clicked.connect(lambda _on: self.sync())
         self.box.addWidget(self.agree)
         self.see, self.sent = small(say("stats.see"), lambda: self.turn("see")), small(say("stats.sent"), lambda: self.turn("sent"))
         self.quit, self.join = small(say("stats.quit"), self._quit), small(say("stats.join"), self._join, "primary")
-        self.shut = small("", lambda: self.turn("sent" if self.view == "one" else ""))
+        self.shut = small("", self._shut)
         self.renew, self.erase = small(say("stats.renew"), self._renew), small(say("stats.erase"), self._erase)
-        self.foot = row_of(self.shut, self.join, self.see, self.sent, self.quit, self.renew, self.erase)
+        self.chart = small(say("stats.chart"), lambda: self.ask(Press("", "see_chart")))      # 没参加的也能看，用浏览器打开
+        self.foot = row_of(self.shut, self.join, self.see, self.chart, self.sent, self.quit, self.renew, self.erase)
         self.box.addWidget(self.foot)
         self.box.addWidget(self.low, 1)                # 平时按钮紧挨着上面的字，空的在最下面
         desk().changed.connect(self.sync)
         self.paint_style()
 
     def _make_terms(self, column) -> None:
-        """打勾之前要看清的几样。改了哪一条，consent.KINDS 里的版本号要加一。"""
+        """打勾之前要看清的几样。改了哪一条、给谁看变了，consent.KINDS 里的版本号要加一。"""
         pair = QHBoxLayout()
         pair.setSpacing(16)
         for title, keys in (("stats.yes", YES), ("stats.no", NO)):
@@ -457,7 +492,7 @@ class SharePanel(Piece):
 
     # ---- 点了以后 ----
     def turn(self, view: str) -> None:
-        was, self.view = self.view, view
+        was, self.view, self.asked = self.view, view, False
         self.agree.setChecked(False)                   # 每次都要重新打勾，不替人留着
         self.question.drop()
         self.sync()
@@ -469,7 +504,22 @@ class SharePanel(Piece):
     def _back_to(self, button) -> None:
         """这一块刚变高，最下面的勾和按钮可能掉到窗口外面了。等台面排好，请它滚过去。"""
         if button.hasFocus():
-            self.seek.emit(button)
+            self.seek.emit(self.foot if button is self.agree else button)         # 勾下面就是「开始参加」，两样都要看得见
+
+    def lead(self, tick: bool) -> None:
+        """从首页那句话带过来的：翻开会传什么。tick：他点的是「参加」，把手放到要打的勾上。勾得他自己打，「开始参加」也得他自己点。"""
+        self.turn("see")
+        if tick and self.agree.isVisible():
+            self.asked = True
+            self.sync()
+            self.agree.setFocus()
+            QTimer.singleShot(40, self, partial(self._back_to, self.agree))
+
+    def _shut(self) -> None:
+        no = self.view == "see" and not desk().on
+        self.turn("sent" if self.view == "one" else "")
+        if no:                                         # 自己看完说了不，首页就不用再问他
+            self.ask(Press("", "share_no", True))
 
     def _press(self, one) -> None:
         self.open_ = one.id
@@ -508,7 +558,7 @@ class SharePanel(Piece):
         if self.isVisible():
             d.beat(_busy or flying(self.fed))
         if d.share is None:                            # 网址空着：外壳不该摆出这一块，摆出来了也什么都不露
-            for one in (self.big, self.sub, self.warn, self.question, self.area, self.list, self.paper, self.agree, self.foot):
+            for one in (self.big, self.sub, self.warn, self.question, self.area, self.list, self.paper, self.step, self.agree, self.foot):
                 one.hide()
             return
         state, rows, asking = d.share.state(), d.share.sent(), not self.question.isHidden()
@@ -520,11 +570,12 @@ class SharePanel(Piece):
         self.warn.say("" if view or not consent.outdated(cloud.KIND) else say("stats.changed"))
         self.area.setVisible(view == "see")
         self.agree.setVisible(view == "see" and not state.on)
+        self.step.setVisible(self.asked and view == "see" and not state.on and not self.agree.isChecked())
         if view == "see":
             self._draw_sample(d)
         self._draw_sent(rows, view, asking)
         self.low.setVisible(not view or asking)
-        for button, shown in ((self.see, not view), (self.sent, not view and bool(rows)), (self.quit, not view and state.on), (self.join, view == "see" and not state.on),
+        for button, shown in ((self.see, not view), (self.chart, not view), (self.sent, not view and bool(rows)), (self.quit, not view and state.on), (self.join, view == "see" and not state.on),
                               (self.shut, bool(view) and not asking), (self.renew, view == "sent" and state.on and not asking), (self.erase, view == "sent" and not asking)):
             button.setVisible(shown)
         self.shut.setText(say("stats.not_now" if view == "see" and not state.on else "stats.back" if view == "one" else "stats.shut"))
@@ -562,6 +613,10 @@ class SharePanel(Piece):
         packet = json.loads(text) if text else MADE
         maps = "，".join(say("stats.sample_map", map=MAPS.get(region, region), n=len(one["looked"]), k=len(one["found"])) for region, one in packet["maps"].items())
         self.sample.setText(say("stats.sample", day=day_words(packet["day"], today()), maps=maps) if text else say("stats.sample_made"))
+        if not self.raw.toPlainText():                 # 头一次数好要等一会儿，这一块跟着又长高一截，勾和按钮会再掉出去一次
+            held = next((one for one in (self.agree, self.shut) if one.hasFocus()), None)
+            if held is not None:
+                QTimer.singleShot(40, self, partial(self._back_to, held))
         _write(self.raw, cloud.wire(packet))
 
     def _draw_sent(self, rows, view: str, asking: bool) -> None:

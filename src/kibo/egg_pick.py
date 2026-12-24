@@ -33,6 +33,7 @@ EARLY_S, OFFER_S = .9, .9    # 下来以后站稳要这么久，马上按 F 没�
 TURNS = None, 180, 0, 270, 90    # 依次朝镜头的哪边转：先不动，再后、前、左、右，转完回到原处
 BESIDE_M, STEP_M = .45, .35      # 下来之前看着还偏这么多，就先朝蛋那边挪；点一下大约挪多少
 TAKES, WAIT_S, AGAIN_S = 3, 6., 2.           # F 最多按几次；「获得」最多等这么久；过这么久提示还在就是没按上
+SILENT = "按了 F，没看到「获得」", "按了几次 F 都没反应"      # 够得着，按了却没捡起来的两种。连着好几个都这样，多半是蛋的背包满了
 ROOF_M, CAVE_M = 1.5, 3.  # 有东西悬在蛋上面这么高以上，从上面下不去；地面比蛋还高出这么多，蛋在地底下
 EGG = "蛋"
 GATHER = ("灌木", "红果", "清月果", "苦阳果", "桃荔子", "汁石", "斑红菇", "雾荧蕈", "晶幽莓",       # 挡在蛋前面、采了也没关系的：灌木、浆果、
@@ -63,6 +64,7 @@ class Port(Protocol):
     def look_down(self): ...                # 镜头压到底
     def forward(self, seconds): ...
     def lift(self, way, seconds): ...       # 原地升降，中途碰到东西返回 True
+    def gave_up(self): ...                  # 连着几次按了升降键，人都没动
     def dismount(self): ...
     def take(self): ...                     # 按 F
     def close(self): ...                    # 按 Esc 关掉「获得」
@@ -99,13 +101,13 @@ def pick(port, nest, scale):
     port.sleep(EARLY_S)
     for n in range(TAKES):
         if why := _offered(port, () if n else ways):        # 站在斜的地方会滑，刚看到的提示按之前可能又没了：转身找回来
-            raise Miss("按了 F，没看到「获得」" if n else why)
+            raise Miss(SILENT[0] if n else why)
         port.take()
         port.still(f"egg_{nest.id}_f{n + 1}")
         if (name := _taken(port)) is not None:
             port.close()
             return name
-    raise Miss("按了几次 F 都没反应")
+    raise Miss(SILENT[1])
 
 
 def _over(port, spot, height, scale):
@@ -113,6 +115,7 @@ def _over(port, spot, height, scale):
     port.sleep(CALM_S)                                      # 刚飞到，还在往前滑
     way, yaw = Approach(spot, height + HIGH_M, scale, port.seconds, REACH_M, BAND_M), port.yaw()
     last, lost, climbs, roofs = None, 0, 0, 0               # last：上一步往前走之前在哪、该走多远
+    port.gave_up()                                          # 路上留下的不算
     for _ in range(STEPS):
         at = port.where()
         if at is None:
@@ -151,6 +154,8 @@ def _over(port, spot, height, scale):
             roofs += 1
             if roofs >= ROOFS:                                  # 再按也一样，换个方向重新飞过来
                 raise Miss("头顶有东西挡着，升不上去")
+        if port.gave_up():                                      # 再按也一样，以前每两秒再试一次，走完步数才停（两回实飞各站了四十来秒）
+            raise Miss("按了升降键，人没动，先放过这一个")
         port.sleep(CALM_S)
     raise Miss("绕来绕去，没停到它上面")
 

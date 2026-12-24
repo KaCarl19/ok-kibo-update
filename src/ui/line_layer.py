@@ -22,13 +22,15 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygo
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
 
+from apmap.bsm.mapdata import REGIONS
 from apmap.bsm.render import METERS_PER_PIXEL
 from src.kibo import line_route, line_store, place_text, snap
 from src.kibo.line_route import MAP_PX, Trouble
 from src.kibo.line_store import ROUTED, Line
 from src.ui import actions, look
 from src.ui.floating import main_window
-from src.ui.ui_state import Button as Press
+from src.ui.texts import t
+from src.ui.ui_state import CLEARANCE, Button as Press
 
 logger = logging.getLogger(__name__)
 SLOW_MS, KEEP_MS, LOOK_MS = 200, 500, 1000      # 算得比这还快就不写「正在算」；画完多久记草稿；多久看一次能不能飞
@@ -44,21 +46,22 @@ ROUTE, OTHER, BAD, DRAWN, LOST = "#1668F0", "#E66A00", "#D61A52", "#FFD167", "#4
 DEEP = {OTHER: "#B45309"}                       # 记号里有白字，橙色深一点才看得清
 LEGEND = {"line": "蓝线 要飞的　橙线 和画的不一样，号码对着右边的清单　细黄线 你画的　红虚线 飞不了　「传」 传送到这里",
           "box": "蓝线 要飞的　虚线框 你框的　× 看不到的刷新点　「传」 传送到这里"}
-READING, CHANGED = "正在读地形，第一次要几秒…", "这一带的禁飞区、首领领地或者地形变过"
+READING, CHANGED = "正在读地形，第一次要几秒…", "这条是旧版软件算的，或者离地的高度、这一带的禁飞区、首领领地、地形变过"
 REFUSED = {                                     # actions.fly_line 没开始成的原因 → 说什么、带他去哪里
     "risk": ("「我已了解键鼠模拟的封号风险」还没打勾，软件不会替你打。去首页看清楚，同意就自己打上，再回来点「飞这条」。", "risk"),
     "hotkey": ("用你自己的桌面飞，得先有一个能用的停止键。现在没定，或者被别的软件占了。", "hotkey"),
     "soon": ("慢一点，刚点过。", ""),
     "busy": ("软件正忙着，先停下才能飞这条。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能飞。", ""),
+    "admin": ("游戏是用管理员身份开的，软件不是，飞不了。用管理员身份重开软件，再回来点「飞这条」。", "admin"),
     "none": ("软件还没准备好，等几秒再点。", "")}
-DOORS = {"risk": ("去首页打勾", "show_risk"), "hotkey": ("去定停止键", "pick_hotkey")}
+DOORS = {"risk": ("去首页打勾", "show_risk"), "hotkey": ("去定停止键", "pick_hotkey"), "admin": ("用管理员身份重开", "restart_admin")}
 GO, GO_MS = ("好，马上开始。想停就点「停止」。", ""), 5000
 ASKS = {                                        # 框的一片为什么还没排 → 右边写全的一句，图下面写短的一句
     "empty": ("框里没有会刷新奇波的地方，换个地方框，或者框大一点", "框里没有会刷新奇波的地方"),
     "long": ("这一片大约要飞 {n:.0f} 分钟，排路线也要一分钟左右", "大约要飞 {n:.0f} 分钟，点开看要不要排"),
     "stopped": ("取消了，这一片还没排好", "取消了，这一片还没排好"),
-    "old": (CHANGED + "，原来排的飞不了了", "原来排的飞不了了，点开重新排")}
+    "old": (CHANGED + "，原来排的用不了了", "原来排的用不了了，点开重新排")}
 _turn = Lock()                                  # 读地形和算路线排着队来：几个线程一起读，会把几秒的事做好几遍
 
 
@@ -165,11 +168,15 @@ def _ways(route, changes):
     return out
 
 
-def _trouble(route, trouble):
-    """飞不了的一处怎么说：为什么、怎么改。绕来绕去只剩一小截能飞的时候，光说「太短」不管用，要说是什么挡着。"""
+def _cause(route, trouble):
+    """飞不了的一处是为什么。绕来绕去只剩一小截能飞的时候，光说「太短」不管用，要说是什么挡着。"""
     walls = [change.why.partition("，")[0] for change in route.changes if change.kind not in ("smooth", "approach")]
-    why = f"{walls[0]}，剩下能飞的太短" if trouble.kind == "short" and walls else trouble.why
-    return _ours(f"{why}。{trouble.fix}")
+    return _ours(f"{walls[0]}，剩下能飞的太短" if trouble.kind == "short" and walls else trouble.why)
+
+
+def _trouble(route, trouble):
+    """飞不了的一处怎么说：为什么、怎么改。"""
+    return f"{_cause(route, trouble)}。{_ours(trouble.fix)}"
 
 
 def _amount(route, box=False):
@@ -236,16 +243,25 @@ class LineLayer(QObject):
         return self.drafts.snapshot(self.canvas.region).points
 
     def _now(self):
-        """现在该算、该显示哪一份：(哪种, 图, 内容)。没有就是 None。"""
-        region = self.canvas.region
+        """现在该算、该显示哪一份：(哪种, 图, 内容, 离地多高)。没有就是 None。"""
+        region, high = self.canvas.region, self._height()
         if region not in ROUTED:
             return None
         if self.saved is not None:
-            return "saved", region, self.saved
+            return "saved", region, self.saved, high
         if self.tool == "box":
-            return ("box", region, self.boxes[region]) if region in self.boxes else None
+            return ("box", region, self.boxes[region], high) if region in self.boxes else None
         points = self.points()
-        return ("line", region, points) if len(points) > 1 else None
+        return ("line", region, points, high) if len(points) > 1 else None
+
+    @staticmethod
+    def _height():
+        """用户在「自动跑图」里选的离地高度，和任务开跑时收的一样是 5 到 80 米。"""
+        from ok import og
+        executor = getattr(og, "executor", None)
+        task = executor.get_task_by_class_name("KiboRouteTask") if executor is not None else None
+        high = (getattr(task, "config", None) or {}).get(CLEARANCE)
+        return line_route.LineRoute.clearance if high is None else min(80., max(5., float(high)))
 
     def wake(self):
         """用户要画线了，或者打开了「画线」这一页。在这之前只把上次的草稿画出来，不为它去读几秒地形。"""
@@ -253,15 +269,15 @@ class LineLayer(QObject):
         if self.canvas.drawing:
             self.saved = None
         if self.canvas.region in ROUTED and not self._busy():       # 先读着，松手时多半已经好了。正在跑图就等真要算的时候再读
-            Thread(target=self._warm, args=(self.canvas.region,), name="draw-line-map", daemon=True).start()
+            Thread(target=self._warm, args=(self.canvas.region, self._height()), name="draw-line-map", daemon=True).start()
         self.reload()
         self.refresh()
 
-    def _warm(self, region):
+    def _warm(self, region, high):
         try:
             with _in_turn():
                 if not self._closed.is_set():
-                    line_route.open_map(region)
+                    line_route.open_map(region, high)
         except Exception:
             pass                                                    # 真要算的时候还会再读，那时再说
 
@@ -327,7 +343,8 @@ class LineLayer(QObject):
 
     def _ready(self, key):
         """框的这一片已经排好了。"""
-        return key is not None and key[0] == "box" and key[1] in self._planned and self._planned[key[1]].box == key[2]
+        kept = self._planned.get(key[1]) if key is not None and key[0] == "box" else None
+        return kept is not None and kept.box == key[2] and line_store.same_height(kept.route, key[3])
 
     def _doubt(self, key):
         """框的一片要不要先问一句再排。"""
@@ -361,7 +378,7 @@ class LineLayer(QObject):
 
     def _work(self, stop, why, key, line):
         """在后台线程里。只写 _at，别的都等交回界面线程再动。"""
-        kind, region, what = key
+        kind, region, what, high = key
 
         def tell(share, text):
             self._at = share, _ours(text)
@@ -372,7 +389,7 @@ class LineLayer(QObject):
             with _in_turn():
                 if stop.is_set():
                     return
-                world, more = line_route.open_map(region), dict(stopped=stop.is_set, progress=tell)
+                world, more = line_route.open_map(region, high), dict(stopped=stop.is_set, progress=tell)
                 self._at = 0., "正在算路线…" if why == "make" else "正在核对还能不能飞…"
                 if line is None:
                     line = _make(world, kind, what, more)
@@ -433,7 +450,7 @@ class LineLayer(QObject):
         """问过了，照样排；或者重新排。"""
         if self.saved is not None:                                  # 存下来的那片排过的飞不了了：照原来框的重新排
             self.tool, self.boxes[self.canvas.region], self.saved = "box", self.saved.box, None
-        self._sure, self._off = ("box", self.canvas.region, self.boxes[self.canvas.region]), None
+        self._sure, self._off = self._now(), None
         self.ask = ""
         self.refresh()
 
@@ -457,7 +474,7 @@ class LineLayer(QObject):
         """飞现在这条。地形、禁飞区可能更新过，先在后台核对一遍；没变过的话眨眼就好。"""
         if self.line is None or not self.line.route.flyable or self.working or self.cannot():
             return
-        self.said = None
+        self.said, self._key = None, (*self._key[:3], self._height())      # 高度可能刚改过，照现在的核对
         self._start("fly", self.line)
         self._tell()
 
@@ -473,7 +490,12 @@ class LineLayer(QObject):
             self.saved = line
             self._key = self._now()
             self.reload()
-        refused = actions.fly_line(path, self.page)
+        self._send(path)
+
+    def _send(self, path, ask=True):
+        refused = actions.fly_line(path, self.page, ask=ask)
+        if refused == "tested":
+            return check_first(self.page, lambda: self._send(path, ask=False))
         self.said = REFUSED.get(refused, REFUSED["none"]) if refused else GO
         if not refused:
             QTimer.singleShot(GO_MS, self, self._gone)
@@ -828,6 +850,12 @@ def open_door(widget, which):
         home.agree.setFocus()
 
 
+def check_first(widget, again) -> None:
+    """软件看不到他的游戏设置，他也还没自己对过：带他去首页对一遍，对过了接着做 again，不用回来再点一次。旧界面没有地方摆，直接做。"""
+    shell = getattr(main_window(widget), "_kibo_shell", None)
+    shell.check_first(again) if shell is not None else again()
+
+
 # ---- 右边「画线」一页 ----
 class LinePanel(QScrollArea):
     """一句话、几个按钮、两张清单。要动地图的事发信号给大地图页做。窗口矮的时候自己滚，不把整页撑高。"""
@@ -835,13 +863,16 @@ class LinePanel(QScrollArea):
     undone = Signal(bool)        # 撤销一笔 False、清空 True
     picked = Signal(object)      # 点了清单里的一处
     chosen = Signal(object)      # 点了存下来的一条
+    turned = Signal(str)         # 换到这张图
 
     def __init__(self, layer):
         super().__init__()
-        self.layer, self.page, self._rows, self._why, self._old = layer, "spots", None, "", None
+        self.layer, self.page, self._rows, self._why, self._old, self._new = layer, "spots", None, "", None, ()      # _new：刚导进来的几条
         self.tools = {"line": Button("画线", icon="pen", size="small"), "box": Button("框一片", icon="scan", size="small")}
         self.tools["line"].setToolTip("在图上画一条，软件照着它算出能飞的路线")
         self.tools["box"].setToolTip("在图上框一块，软件排出把这一片刷新点都看一遍的走法")
+        self.bring = Button(t("line_in.open"), icon="folder", size="small")
+        self.bring.setToolTip(t("line_in.open_tip"))
         for name, button in self.tools.items():
             button.setCheckable(True)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -856,7 +887,7 @@ class LinePanel(QScrollArea):
         self.which = Button(size="small", variant="subtle"), Button(size="small", variant="subtle")
         self.spots, self.saved, self.broken = _list("和画的不一样的地方"), _list("存下来的线"), Label("", "caption", word_wrap=True)
         for button, act in ((self.fly, layer.fly), (self.door, self._open_door), (self.halt, layer.stop), (self.go, layer.go), (self.keep, self._ask_save),
-                            (self.undo, lambda: self.undone.emit(False)), (self.clear, lambda: self.undone.emit(True)), (self.rename, self._ask_rename),
+                            (self.undo, lambda: self.undone.emit(False)), (self.clear, lambda: self.undone.emit(True)), (self.rename, self._ask_rename), (self.bring, self._ask_bring),
                             (self.remove, self._ask_remove), (self.back, lambda: layer.show(None))):
             button.clicked.connect(lambda _=False, act=act: act())
         for button, name in zip(self.which, ("spots", "saved")):
@@ -870,7 +901,7 @@ class LinePanel(QScrollArea):
         column = QVBoxLayout(inner)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(8)
-        for row in (self.tools.values(), (self.head,), (self.note,), (self.warn,), (self.fly, self.tag), (self.said,), (self.door,), (self.halt, self.go),
+        for row in (self.tools.values(), (self.bring,), (self.head,), (self.note,), (self.warn,), (self.fly, self.tag), (self.said,), (self.door,), (self.halt, self.go),
                     (self.keep, self.undo, self.clear, self.rename, self.remove, self.back), self.which):
             line = QHBoxLayout()
             line.setSpacing(8)
@@ -927,7 +958,11 @@ class LinePanel(QScrollArea):
         self.refresh()
 
     def _open_door(self):
-        open_door(self, self.layer.said[1])
+        if (door := self.layer.said[1]) in ROUTED:                  # 导进来的在另一张图
+            self.turned.emit(door)
+            self._brought(self._new)
+        else:
+            open_door(self, door)
 
     def _ask_save(self):
         line = self.layer.line                                      # 问名字的时候图上可能又变了，存的是他点的时候看见的那条
@@ -981,6 +1016,29 @@ class LinePanel(QScrollArea):
         dialog.open()
         edit.setFocus()
 
+    def _ask_bring(self):
+        """把更好的地图里画的线搬过来。"""
+        from src.ui.line_import_panel import ImportDialog          # 它也用这里的东西，点了再读
+        dialog = ImportDialog(self.layer, self)
+        dialog.brought.connect(self._brought)
+        dialog.accepted.connect(dialog.deleteLater)
+        dialog.rejected.connect(dialog.deleteLater)
+        dialog.open()
+
+    def _brought(self, lines):
+        """导好了：翻到「存下来的」，这张图上有的就先打开头一条。在另一张图的，说清楚，给个钮换过去：清单里只有这张图的。"""
+        layer, self.page, self._new = self.layer, "saved", lines
+        layer.reload()
+        here = [line for line in lines if line.route.region == layer.canvas.region]
+        if first := next((line for line in here if line_store.path_of(layer.folder, line).exists()), None):      # 换来换去的工夫可能删了、改了名
+            self.chosen.emit(first)
+        counts = [(region, n) for region in ROUTED if (n := sum(line.route.region == region for line in lines))]
+        there = [region for region, _ in counts if region != layer.canvas.region]
+        names = "、".join(REGIONS[region] for region in there)
+        layer.said = "".join((t("line_in.done", n=len(lines), maps="，".join(t("line_in.done_map", map=REGIONS[region], n=n) for region, n in counts)),
+                              t("line_in.here") if here else "", t("line_in.there", map=names) if here and there else t("line_in.only_there") if there else "")), there[0] if there else ""
+        self.refresh()
+
     def _ask_remove(self):
         if QMessageBox.question(self, "删掉这条线", f"把「{self.layer.saved.name}」删掉？删掉后找不回来。",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
@@ -1008,7 +1066,7 @@ class LinePanel(QScrollArea):
         said, door = (self._why, "") if self._why else layer.said or ("", "")
         self.said.setText(said)
         self.said.setVisible(bool(said))
-        self.door.setText(DOORS[door][0] if door else "")
+        self.door.setText(t("line_in.turn", map=REGIONS[door]) if door in ROUTED else DOORS[door][0] if door else "")
         self.door.setVisible(bool(door))
         self.halt.setVisible(layer.working and layer._late and layer._key[0] == "box")
         self.go.setText({"long": "照样排"}.get(layer.ask, "重新排"))
@@ -1034,7 +1092,9 @@ class LinePanel(QScrollArea):
                 return "软件会排出把框里的奇波刷新点都看一遍的走法，能传送就传送。框得越大，排得越久。" if layer.tool == "box" else "算出来以后，哪里和画的不一样、为什么，都会写在这里。"
             return "点「画线」，在图上按住左键拖出一条，松手就算出能飞的路线。\n也可以「框一片」，软件自己排出把这一片都看一遍的走法。"
         shaky = [_ours(change.why) + "。" for change in route.changes if change.kind == "smooth"]
-        return "".join(["用时是估的，只算飞和传送，不算打开游戏。" if route.flyable else "", *shaky])
+        high = route.exact and route.missed and route.clearance > line_route.LineRoute.clearance
+        return "".join(["用时是估的，只算飞和传送，不算打开游戏。" if route.flyable else "", *shaky,
+                        f"现在是离地 {route.clearance:.0f} 米飞，飞得越高看到的越少。想多看到几个，在「进阶」的「自动跑图」里把「飞多高」调低。" if high else ""])
 
     def _lists(self, picture):
         layer, (kept, bad) = self.layer, self.layer.kept

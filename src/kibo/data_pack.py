@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from src.kibo import game_data, game_version
+from src.kibo.game_locale import SERVERS
 from src.kibo.colliders import Table
 from src.kibo.game_data import NODATA, NO_TERRAIN, SOLID, UNIT_M
 
@@ -49,7 +50,9 @@ BROKEN = (zipfile.BadZipFile, lzma.LZMAError, ValueError, LookupError, TypeError
 SIDE, MOST = 4096, 400_000_000  # 一张图最大多少格、整个包展开前一共多少字节。现在是 2597 格、0.87 亿；大得离谱的是坏包，不能照着去要内存
 TRIES, WAIT_S, SLOW_S, PIECE = 3, 2., 20., 1 << 16      # 每个地址试几遍、隔几秒；几秒没动静算断；一口取多少
 logger = logging.getLogger(__name__)
-_lock, _tried, _failed = threading.Lock(), set(), {}     # 这次打开软件看过的文件夹；没装成的是为什么
+_lock, _tried, _failed = threading.Lock(), set(), {}     # 这次打开软件看完了的文件夹；没装成的是为什么
+_mended, _torn = {}, {}                                  # 这次打开软件核过的文件夹：哪几张图值得再读一次；有图坏了的：(给用户看的话, 文件夹, 哪张图)
+_changes = 0
 
 State = namedtuple("State", "kind version game words")
 
@@ -151,8 +154,8 @@ def _card(path):
     return told, hashlib.sha256(raw).hexdigest()
 
 
-def install(path, root=None):
-    """装一个包，返回展开好的文件夹。同一版本机自己做过的原样留着。装不成抛 Trouble，什么都不留下。"""
+def install(path, root=None, bad=()):
+    """装一个包，返回展开好的文件夹。同一版本机自己做过的原样留着。装不成抛 Trouble，什么都不留下。bad：已经装着这个包，只重装这几个坏了的文件。"""
     root = Path(root or game_data.ROOT)
     work = None
     try:
@@ -166,8 +169,8 @@ def install(path, root=None):
         work = root / f"_unpacking-{told['version']}-{os.getpid()}"
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir()
-        _unpack(path, told, mark, work)
-        _swap(work, target)
+        _unpack(path, told, mark, work, bad)
+        _slip(work, target, bad) if bad else _swap(work, target)
         return target
     except OSError as error:
         if error.errno == errno.ENOSPC:
@@ -184,7 +187,7 @@ def install(path, root=None):
             _discard(work)
 
 
-def _unpack(path, told, mark, work):
+def _unpack(path, told, mark, work, bad=()):
     with zipfile.ZipFile(path) as pack:
         def read(name):
             if pack.getinfo(name).file_size != told["files"][name]["bytes"]:
@@ -194,12 +197,11 @@ def _unpack(path, told, mark, work):
                 raise ValueError(f"{name} 和清单对不上")
             return raw
         for region, row in told["regions"].items():
-            *grids, solids = unfold(lambda name, region=region: read(f"{region}/{name}"), row)
-            for name, grid in zip(("ground", "surface", "flags"), grids):
-                np.save(work / f"{region}-{name}.npy", grid)
-            solids.save(work / f"{region}-solids.npz")
+            if not bad or any(name.startswith(f"{region}-") for name in bad):
+                _spread(read, region, row, work)
         for name in filter(TABLE.fullmatch, told["files"]):
-            (work / name).write_bytes(read(name))
+            if not bad or name in bad:
+                (work / name).write_bytes(read(name))
     files = {p.name: {"bytes": p.stat().st_size, "sha256": _print(p)} for p in sorted(work.iterdir())}
     _write(work / "manifest.json", {
         "schema": told["schema"], "version": told["version"], "built_beijing": told["built_beijing"], "source": OURS,
@@ -208,9 +210,18 @@ def _unpack(path, told, mark, work):
     _write(work / "pack.json", {"id": mark, "files": files})
 
 
+def _spread(read, region, row, work):
+    """一张图展开、写到盘上。单独一个函数：做完就放掉，不和下一张图一起压在内存里。"""
+    *grids, solids = unfold(lambda name: read(f"{region}/{name}"), row)
+    for name, grid in zip(("ground", "surface", "flags"), grids):
+        np.save(work / f"{region}-{name}.npy", grid)
+    solids.save(work / f"{region}-solids.npz")
+
+
 def _print(path):
-    """指纹。"""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """指纹。一段一段地读：几十兆整个读进来，内存紧的时候会要不到。"""
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def _write(path, card):
@@ -321,6 +332,30 @@ def _swap(work, target):
         _discard(old)
 
 
+def _slip(work, target, bad):
+    """只把坏了的几个换进去。另一张图的文件软件自己多半正开着，这时整个文件夹改不了名字。有的换不进去，别的照换，换完再抛。
+    单子最后换：换到一半断了，大小对不上的，下次打开软件时会整个重装。"""
+    made, put, stuck = _unpacked(work), [], None
+    for name in bad:
+        _patient(_flush, work / name)
+    for name in bad:
+        with suppress(OSError):
+            os.chmod(target / name, stat.S_IWRITE)      # 带着「只读」的，Windows 不让换
+        try:
+            os.replace(work / name, target / name) if stuck else _patient(os.replace, work / name, target / name)       # 等过一回了，别每个都等十来秒
+            put.append(name)
+        except OSError as error:
+            stuck = error
+    for name in ("pack.json", "manifest.json") if put else ():
+        card = json.loads((target / name).read_text(encoding="utf-8"))
+        card["files"].update({one: made[one] for one in put if one in card["files"]})
+        _write(work / name, card)
+        _patient(_flush, work / name)
+        _patient(os.replace, work / name, target / name)
+    if stuck:
+        raise stuck
+
+
 def _tidy(root):
     """上次没做完留下的，先收拾再看地方够不够：半截自己就占着几十兆。换到一半断了的，把原来的放回去，里面有用户自己的东西。
     放不回去就抛 OSError，这次什么都不装：装了新的，下次就会把它当成垃圾收掉。"""
@@ -366,10 +401,11 @@ def prepare():
     """软件带着的、下载来的包里挑最新的，没展开过就展开，处理器要算五秒左右。一次打开软件只试一遍，别的线程等它做完。这次装上了返回 True。
     装不成只写日志，照没有数据那样用，不能让软件打不开。"""
     root = game_data.ROOT
+    if root in _tried:                                  # 早做完了的不碰锁：mend 可能正拿着它重装一张图，界面来问另一张，不能陪着等
+        return False
     with _lock:
         if root in _tried:
             return False
-        _tried.add(root)
         try:
             return _prepare(root)
         except Exception as error:
@@ -377,6 +413,110 @@ def prepare():
                              else f"游戏数据没装上，软件自己出了错，缘故写在日志里。{AGAIN}")
             logger.exception("看有没有新的数据包时出错，照没有那样用")
             return False
+        finally:
+            _tried.add(root)
+
+
+def mend(folder, region):
+    """清单说有这张图，却读不出来，叫一声：照装的时候记下的指纹核一遍，坏了的重装。这张图值得再读一次的返回 True。
+    一次打开软件只做一遍，别的线程等它做完。界面线程不等，放到后台去做，这次先当没有。平时不核：打开软件时只比大小。
+    自己出了什么错都不往外抛：问的人照没有数据那样飞，不能因为它停下。"""
+    try:
+        if _mine(folder) or not _unpacked(folder):
+            return False
+        if threading.current_thread() is threading.main_thread():
+            if folder not in _mended and not busy():
+                threading.Thread(target=mend, args=(folder, region), name="kibo-data-mend", daemon=True).start()
+        else:
+            with _lock:
+                if folder not in _mended:
+                    _mended[folder] = _mend(folder, region)
+                    if _mended[folder]:
+                        _fresh()
+    except Exception as error:
+        logger.exception("核 %s 的数据时出错，照没有那样用", region)
+        _mended[folder] = ()
+        _torn[folder.parent] = f"{_called([region])}的地形数据没读出来，那里先照录制好的路线飞，不贴地。{_because(error)}", folder, region
+    return region in _mended.get(folder, ())
+
+
+def _mend(folder, region):
+    """返回值得再读一次的那几张图。"""
+    root = folder.parent
+    bad = sorted(_broken(folder), key=lambda name: name != "places.json" and not name.startswith(f"{region}-"))        # 先换问的这张图的
+    if not bad:                                         # 一时没读成，或者另一个窗口刚修好
+        logger.warning("%s 的数据读不出来，可是文件没有坏，不重装", region)
+        return region,
+    hurt = _needing(folder, bad)
+    what = f"{_called(hurt)}的地形数据坏了"
+    _torn[root] = f"{what}，正在重装，等十来秒。", folder, region
+    logger.warning("%s，正在重装：%s", what, "、".join(bad))
+    left = []
+    try:
+        mark = json.loads((folder / "pack.json").read_text(encoding="utf-8"))["id"]
+        path = next((path for path in _packs() if _same(path, mark)), None)
+        if path is None:
+            raise Trouble("重装要用的那一份也找不到了，重新装一次软件就好。")
+        game_data._load.cache_clear()                   # 坏的那几个可能还开着
+        install(path, root, bad)
+    except Exception as error:
+        logger.warning("%s，没全装好", what, exc_info=True)
+        left, why = bad, _because(error)
+        with suppress(Exception):
+            left = [name for name in _broken(folder, True) if name in bad]              # 有的可能已经换好了，只说还坏着的
+    still = _needing(folder, left)
+    if still:
+        _torn[root] = f"{_called(still)}的地形数据坏了，没能重装好，那里先照录制好的路线飞，不贴地。{why}", folder, region if region in still else still[0]
+        logger.warning("%s", _torn[root][0])
+    else:
+        _torn.pop(root, None)
+        logger.info("%s，重装好了", what)
+    return tuple({region, *hurt}.difference(still))
+
+
+def _broken(folder, unseen=False):
+    """展开来的里面，读地形要用、又坏了的那几个文件。unseen：正被占着、看不了的算不算坏。"""
+    return [name for name, row in _unpacked(folder).items()
+            if (name == "places.json" or not TABLE.fullmatch(name)) and _spoiled(folder / Path(name).name, row, unseen)]
+
+
+def _needing(folder, names):
+    """这几个文件坏了，哪几张图读不出来。传送点那张表每张图都要用。"""
+    maps = dict.fromkeys(name.partition("-")[0] for name in _unpacked(folder) if not TABLE.fullmatch(name))
+    return [one for one in maps if any(name == "places.json" or name.startswith(f"{one}-") for name in names)]
+
+
+def _called(maps):
+    from src.kibo.place_text import MAPS
+    return "、".join(MAPS.get(one, one) for one in maps)
+
+
+def _because(error):
+    if isinstance(error, Trouble):
+        return str(error)
+    return f"内存不够，关掉几个别的软件以后{AGAIN}" if isinstance(error, MemoryError) else f"软件自己出了错，缘故写在日志里。{AGAIN}"
+
+
+def _spoiled(path, row, unseen):
+    """展开来的这个文件坏没坏。传送点那张表用户可以自己改，整个是零的才算坏。"""
+    try:
+        return _print(path) != row["sha256"] and (not TABLE.fullmatch(path.name) or _ruined(path))
+    except PermissionError:
+        return unseen                                   # 正被别的程序占着，看不了，不等于坏了；本来就坏着的，也不等于好了
+    except (OSError, LookupError, TypeError):
+        return True                                     # 没了，硬盘读不出来，或者单子上这一行坏了
+
+
+def _same(path, mark):
+    try:
+        return _card(path)[1] == mark
+    except (OSError, *BROKEN):
+        return False
+
+
+def torn():
+    """有图的数据坏了：正在重装，或者为什么没重装好，一句能直接给用户看的话；没有这回事是空的。不读盘，界面线程可以叫。"""
+    return _torn.get(game_data.ROOT, ("",))[0]
 
 
 def busy():
@@ -394,20 +534,41 @@ def again():
     with _lock:
         _tried.discard(game_data.ROOT)
         _failed.pop(game_data.ROOT, None)
-    if not prepare():
-        return False
+        _, *sick = _torn.pop(game_data.ROOT, ("",))
+        if sick:
+            _mended.pop(sick[0], None)
+    came = prepare()
+    healed = bool(sick) and mend(*sick)
+    if came or sick:                                    # 没装成也清：可能是另一个窗口修好的，这里还记着「没有」
+        _fresh()
+    return healed or came
+
+
+def changes():
+    """这次打开软件，数据装上、重装过几回。自己记着「没有」的，看它变了就再问一次。"""
+    return _changes
+
+
+def _fresh():
+    """刚装上、重装过：以前问到的「没有」都不算了。"""
+    global _changes
     from src.kibo import exact_ground, swept
-    exact_ground.ground_for.cache_clear()               # 跑图和「看过的地方」整个会话只问一次，刚才问到的是「没有」
+    _changes += 1
+    game_data._load.cache_clear()                       # 换到一半时来读的，也会记着「没有」
+    exact_ground.forget()                               # 跑图和「看过的地方」整个会话只问一次，刚才问到的是「没有」
     if swept.live() is None:                            # 正在跑的那趟按没有地形记的账，记完再换
         swept.cells_for.cache_clear()
         swept.spots_for.cache_clear()
-    return True
+
+
+def _packs():
+    return [p for folder in (FETCHED, SHIPPED) if folder.is_dir() for p in folder.iterdir() if NAME.fullmatch(p.name)]
 
 
 def _prepare(root):
     _tidy(root)
     found = []
-    for path in (p for folder in (FETCHED, SHIPPED) if folder.is_dir() for p in folder.iterdir() if NAME.fullmatch(p.name)):
+    for path in _packs():
         try:
             told, mark = _card(path)
             found.append((int(told["version"]), told["built_beijing"], path, mark))
@@ -438,16 +599,19 @@ def _prepare(root):
 # ---- 现在怎样 ----
 
 def state():
-    """有没有数据、和游戏是不是同一版，给界面说的一句话。kind：none 没有；fits 对得上，或者还没见过游戏的版本；old 游戏更新过了；ahead 数据比游戏新。"""
+    """有没有数据、和游戏是不是同一版，给界面说的一句话。kind：none 没有；fits 对得上，或者还没见过游戏的版本；old 游戏更新过了；ahead 数据比游戏新；
+    abroad 上回玩的是外服：数据照用，没在那个服核对过，国服的版本号和它没有关系。"""
     packs, seen = game_data.packages(), game_version.last_seen()
     if not packs:
         return State("none", None, seen, (why() or "这台电脑上没有游戏数据。") + "跑图照录制好的路线飞，不贴地；蛋巢、反复打一种奇波、配队养成、仓库家园这几样先用不了。")
     version = packs[0][0]
+    if (abroad := SERVERS.get(game_version.server())):
+        return State("abroad", version, None, f"你上回玩的是{abroad}。地形数据是照国服做的，没在这个服核对过，跑图照样用它，请在旁边看着。")
     if seen is None or seen == (fits := game_version.same(version)):
         return State("fits", version, seen, "")
     if seen > fits:
         stuck = why()                            # 新的一份已经带来了，只是没装上
-        return State("old", version, seen, "游戏更新过了，软件带的地形资料还是上一版的，照样能用。地图要是有改动，可能会撞上新加的东西，碰到了请告诉我们；刷新点、配队养成的数字也可能对不上。"
+        return State("old", version, seen, "游戏更新过了，软件带的地形资料还是上一版的，照样能用，飞的时候高一点。地图要是有改动，可能会撞上新加的东西，碰到了请告诉我们；刷新点、配队养成的数字也可能对不上。"
                                            + (f"新的一份没装上：{stuck}" if stuck else "软件更新以后会自己换上新资料。"))
     return State("ahead", version, seen, "软件带的资料比你的游戏新，照样能用。先把游戏更新好会更准。")
 

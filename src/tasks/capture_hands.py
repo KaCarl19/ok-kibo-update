@@ -25,7 +25,9 @@ from src.kibo import capture_view as view
 from src.kibo.battle import play
 from src.kibo.camera_pitch import LEVEL_DEG
 from src.kibo.capture_cards import KINDS
-from src.kibo.capture_plan import Plus, Refused, Stock, Target, chance, choose
+from src.kibo.capture_plan import Choice, Plus, Refused, Stock, Target, chance, choose
+from src.kibo.catch_cards import UNREAD
+from src.kibo.catch_skips import could_be
 from src.kibo.channel.work import Halted
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ WHOLE_S = 1.                                # 找名牌时平常只看它周围�
 OVERHEAD = 2, 5                             # 抬头找跟前的大个子看几眼；看到过一次以后看几眼：反复看，总会碰上看漏的那一回
 RUSH_DEG = 40.                              # 惹过的从这么偏的地方冲过来，停在人跟前时也会挡着
 RISE, PEEK_DEG, SHORT_DEG, GRIP_DEG, HIGH_M, ABOUT_M = (20., 40., 15.), 10., 4., 15., 3., 60.       # 抬头至少、最多抬几度；抬到它自己的名牌落到准心下面这么多度为止，再低就看不到它了。先抬后面那么多看一眼
+DECIDE_S, NAMED = 6., 3                     # 不抓的名单上有它、又看不清是哪一种特殊的：从头一次认出名字起最多再看这么久，还不清楚就当点过名；名字认到这么多眼才作数
 PACE_DEG, RUN_DEG = 5., 25.                 # 它每秒横着挪这么多度，卡飞过去就碰不到了，不投；再快也快不过后面那个数，是看错了
 LEAD = .4, 1.2                              # 卡要飞一秒：慢慢走着的，往它走的那边多瞄它这么多秒的路，最多这么多度，再多就压不住它了
 SLIP = .3, .12                              # 量到的镜头转角和推出去的差不到这么多度（再加上推的一成多），先当成量得不准；再多就是游戏自己在转，或者没理鼠标
@@ -112,6 +115,9 @@ class Outcome:
     stirred: bool = False       # 投过卡、挨过打：它或者旁边那些可能正追着人，而且打起来以后没有标记
     stuck: str = ""             # 没退回大世界：画面停在哪、请用户按什么。他弄好以后就不能再说了，照做的话是普攻、是投卡
     unsure: bool = False        # 投出去一张，没等到结果：暂停、叫停的也不能当成只是被打断
+    spared: bool = False        # 用户点过名不抓的，一张没投就退出来了，这时候 how 是 left
+    code: str = ""              # 认出来是哪种奇波，编号
+    kinds: tuple = ()           # 可能是哪几种特殊的（catch_skips.could_be），说不准是空的
 
 
 def _full(text):
@@ -212,15 +218,16 @@ class Eyes:
         return [Mark(_degrees(seen.x - 960), _degrees(540 - seen.y), seen.metres, look_down.pinned((seen.x - 960) / 1080, (seen.y - 540) / 1080)) for seen in screen_marker.look(frame)]
 
 
-def catch(port, purse, target, eyes, *, names, codes=(), facts=None, plus=Plus(), diary=None, halt=lambda: "", riding=False, around=(), low=False):
+def catch(port, purse, target, eyes, *, names, codes=(), facts=None, plus=Plus(), diary=None, halt=lambda: "", riding=False, around=(), low=False, roam=ROAM_M):
     """把眼前这一只抓到底，退回大世界才回来。port 是换过键表和把关的快手，purse 是拿凭证换来的卡包。
     names 是所有奇波 {编号: 名字}，codes 是只许抓哪几种，空的照清单上写的，清单也没写就是不挑。around 是知道这附近有哪几种，不知道就不填。
-    halt() 说该停了、为什么：快手还能按键，所以收尾照样退出星结界面。riding 是正骑着坐骑。low 是资料说这附近没有名牌高出画面的大个子（no_tall_ones）。"""
-    return _Round(port, purse, target, eyes, names, codes, facts, plus, diary, halt, riding, around, low).run()
+    halt() 说该停了、为什么：快手还能按键，所以收尾照样退出星结界面。riding 是正骑着坐骑。low 是资料说这附近没有名牌高出画面的大个子（no_tall_ones）。
+    roam 是最多离开现在站的地方几米：旁边有首领的，外面量好了给，这里面没有小地图，走到哪了看不见。"""
+    return _Round(port, purse, target, eyes, names, codes, facts, plus, diary, halt, riding, around, low, roam).run()
 
 
 class _Round:
-    def __init__(self, port, purse, target, eyes, names, codes, facts, plus, diary, halt=lambda: "", riding=False, around=(), low=False):
+    def __init__(self, port, purse, target, eyes, names, codes, facts, plus, diary, halt=lambda: "", riding=False, around=(), low=False, roam=ROAM_M):
         self.port, self.purse, self.target, self.eyes, self.diary, self.halt = port, purse, target, eyes, diary, halt
         self.names, self.facts, self.plus = names, facts, plus
         self.picky = set(codes) or set(purse.offer.codes if purse else ())                  # 只许抓这几种；空的是不挑
@@ -257,11 +264,13 @@ class _Round:
         self.grip = 0.                              # 压着它的时候推镜头，头几度会被吃掉
         self.metres, self.sizes, self.dim, self.blind = [], [], 0, 0            # 最近几次标记上写的米数、名牌有多大；标记在、米数连着几眼读不出来；这样往前走过几步
         self.kinds, self.levels, self.written = Counter(), Counter(), ""       # 名牌上的名字、等级各认到几次；名字前面写着异色还是星彩
+        self.prefixes, self.first_read = Counter(), None            # 还写着名字的那几眼里，名字前面是什么：异色、星彩；空的是什么都没写、名字又一字不差；「残」是名字没认全，前面写没写说不准。头一次认出名字是什么时候
+        self.spared = False                         # 见 Outcome
         self.guess, self.held, self.stay = 0, None, False                       # 换着猜它离镜头多远；准心在名牌下面几度时压得住；再往正中挪就压不住了，守在那里
         self.walked, self.stride, self.riding = 0., STRIDE_S[riding], riding    # 一共走了多久；一次最多走多久
         self.strides, self.vain, self.idle, self.barred = [], 0, None, None     # 每次往前走之前，标记上写着几米；连着几步没走近；从什么时候起停下来等它；从什么时候起不能走过去（太远、在崖上）
         self.marks_led, self.arrived, self.slips, self.extra = False, None, 0, 0.               # 是不是照标记走过来的；这一回是什么时候看见名牌的；走近了它又慢慢走远，一共几回；看见名牌以后还要往前跟几米
-        self.backs, self.went = 0, (0., 0.)         # 往后退过几步；离出发的地方大约往东、往北几米
+        self.backs, self.went, self.roam = 0, (0., 0.), roam            # 往后退过几步；离出发的地方大约往东、往北几米；最多离开几米
         self.level, self.why = None, ""             # 它几级；一直没投成是因为什么
         self.stock, self.shown, self.used, self.thrown = None, {}, Counter(), 0
         self.last = ""                              # 前一张怎么样了：后一张没投成的话，要和缘故一起说
@@ -298,8 +307,8 @@ class _Round:
                  "画面可能停在新奇波的介绍页上，别碰那里的「一键放生」；也可能还在星结界面里，是的话请按一下 G 退出来，在那里别点左键。" if self.pending else
                  "游戏可能还停在星结界面里，是的话请按一下 G 退出来，在那里别点左键。")
         why += "旁边还看到过别的特殊奇波。" if self.others else ""
-        end = Outcome(how, why, self.thrown, self.page, back, len(self.others), self.alone and not self.others, self.stirred, stuck, self.pending)
-        self._note(end=how, why=why, stuck=stuck, thrown=self.thrown, back=back, others=end.others, alone=end.alone)
+        end = Outcome(how, why, self.thrown, self.page, back, len(self.others), self.alone and not self.others, self.stirred, stuck, self.pending, self.spared, self.target.code, self._kinds())
+        self._note(end=how, why=why, stuck=stuck, thrown=self.thrown, back=back, others=end.others, alone=end.alone, spared=end.spared, kinds=end.kinds, seems=self._seems(), looks=dict(self.prefixes), names=dict(self.kinds))
         return end
 
     def _after(self, why):
@@ -473,11 +482,12 @@ class _Round:
                 break
             for n, key in enumerate(keys, 1):
                 if key in KINDS:
-                    self.stock[key] = self._count(n) if key in self.purse.offer.cards else 1        # 没点过头的只记个有，好告诉用户放宽了能怎样
+                    self.stock[key] = self._count(n) if key in self.purse.offer.listed else 1        # 没点过头的只记个有，好告诉用户放宽了能怎样
             if first is None:
                 first = keys
                 self._press("flip")
         self._note(stock=self.stock)
+        self.purse.saw(self.stock)
 
     def _count(self, n):
         """第 n 格的张数，两眼一样才算。"""
@@ -502,12 +512,15 @@ class _Round:
         left, why = self.purse.left(self._mark())
         if not left:
             raise _Done("left", why)
-        rules, cards = self.purse.rules(), self.purse.offer.cards
-        stocks = [Stock(key, n, self.shown.get(key), self._worked(key)) for key, n in self.stock.items() if key in cards or KINDS[key].tint > rules.cap]
+        rules, cards, (named, vague) = self.purse.rules(), self.purse.offer.cards, self._his_card()
+        held = [key for key, n in self.stock.items() if n and key in self.purse.offer.listed]
+        if vague and held:                          # 还说不准该用哪一种：先拿最便宜的认着它，看清了再换。这时候不往下投，见 _undecided()
+            return Choice("look", "", min(held, key=lambda key: KINDS[key].power))
+        stocks = [Stock(key, n, self.shown.get(key), self._worked(key)) for key, n in self.stock.items() if key == named or key in cards or KINDS[key].tint > rules.cap]
         fine = {key for key, n in self.stock.items() if n and KINDS[key].tint <= rules.cap}
-        if fine and not fine & set(cards):          # 点了头以后才把上限放宽的
+        if not named and fine and not fine & set(cards):          # 点了头以后才把上限放宽的
             raise _Done("left", "手上够用的卡不在你点过头的清单上，没有投。要用它们，请重新看一遍清单、再点一次头。")
-        choice = choose(stocks, rules, left if self.target.special else 1, special=bool(self.target.special))           # 普通的只投一张，见 run()
+        choice = choose(stocks, rules, left if self.target.special else 1, special=bool(self.target.special), only=named)           # 普通的只投一张，见 run()
         if choice.do not in ("look", "throw"):
             raise _Done("left", choice.why)
         return choice
@@ -645,6 +658,7 @@ class _Round:
         same = min((one for one in self.others if (one[1] or code) == (code or one[1]) and _apart(one[0], way) < 30.), key=lambda one: _apart(one[0], way), default=None)
         self.others = [*(one for one in self.others if one is not same), [self.home, self.target.code, self.level, self.tagged, True]]
         self.kinds, self.levels, self.written, self.level = Counter(), Counter(), "", None
+        self.prefixes, self.first_read = Counter(), None
         self.target = replace(self.target, code="", name="", special="特殊")
         self.metres, self.sizes, self.guess, self.held, self.stay = [], [], 0, None, False
         self.before, self.pace, self.paced = None, 0., False
@@ -688,12 +702,59 @@ class _Round:
             self.kinds[code] += 1
             code = self.kinds.most_common(1)[0][0]
             self.target = replace(self.target, code=code, name=self.names[code])
+            self.first_read = self.seen if self.first_read is None else self.first_read
+        if tag.name:
+            self.prefixes[tag.special if tag.special in ("异色", "星彩") else "" if tag.name in self.names.values() else "残"] += 1
         if tag.special in ("异色", "星彩"):         # 名字前面写着的才作数：只看到 SPECIAL 的，也许是闪光，也许是没认全
             self.written, self.target = tag.special, replace(self.target, special=tag.special)
         if tag.level:
             self.levels[tag.level] += 1
             self.level = self.levels.most_common(1)[0][0]
         self.sizes = [*self.sizes, tag.size][-3:]
+
+    def _kinds(self):
+        """它可能是哪几种特殊的，说不准、是普通的，都是空的。头上从来不写「闪光」：写着「异色」的也可能是闪光异色，什么都不写的才是闪光。
+        名字全对、前面那两个字却漏了的，实拍 66 眼里有一眼，所以什么都没写要看到三眼。"""
+        seen = self.prefixes
+        for word, other in (("异色", "星彩"), ("星彩", "异色")):
+            if seen[word] >= 2 and not seen[other]:
+                return could_be(word)
+        return ("闪光",) if self.target.special and seen[""] >= 3 and not (seen["异色"] or seen["星彩"] or seen["残"]) else ()
+
+    def _seems(self):
+        """挑指定的卡时当它是哪几种，比 _kinds() 宽一点：闪光的头上不写，只能靠名字一字不差来认，看得久了总有一两眼认错一个字，
+        照 _kinds() 就再也说不出它是闪光的，白飞一趟。所以没见过「异色」「星彩」、残的占不到四分之一，就当它是闪光。不抓的名单不照这个。"""
+        seen = self.prefixes
+        shiny = self.target.special and seen[""] >= 3 and not (seen["异色"] or seen["星彩"]) and 4 * seen["残"] < seen.total()
+        return self._kinds() or (("闪光",) if shiny else ())
+
+    def _looking(self, kinds):
+        """还没看清它是谁、是哪一种特殊的，也还没看满 DECIDE_S 秒：再看看。"""
+        return not (kinds and self.kinds[self.target.code] >= NAMED) and self.seen - (self.first_read or self.seen) < DECIDE_S
+
+    def _his_card(self):
+        """用户给它指定的那种卡，见 Purse.named()。一条都没写的不多问。
+        名字没认到几眼的，当还不知道是谁：有一百多对名字只差一个字，头一眼漏了字，后来名字又一直被成功率盖住，就会拿错卡。"""
+        if not (self.target.special and self.purse.offer.picks.rows):
+            return "", ""
+        return self.purse.named(self.target.code if self.kinds[self.target.code] >= NAMED else "", self._seems())
+
+    def _undecided(self, why):
+        """指定了卡、可是说不准该不该用、用哪种的返回真：先不许投，接着看。看清了还是不行、看不清的，收场留给他。why 是 _his_card() 给的。"""
+        if why and (why == UNREAD or not self._looking(self._seems())):
+            raise _Done("left", why)
+        return bool(why)
+
+    def _off_limits(self):
+        """用户点过名的，当场收场，一张不投。名单上有它、可是还看不清是谁、是哪一种的返回真：先不许投，接着看，最多 DECIDE_S 秒。"""
+        if not (self.target.special and self.target.code):
+            return False
+        if not (why := self.purse.spared(self.target.code, self._kinds())):
+            return False
+        if self._looking(self._kinds()):
+            return True
+        self.spared = True
+        raise _Done("left", why)
 
     # ---- 旁边那些挡不挡着 ----
 
@@ -964,8 +1025,14 @@ class _Round:
 
     def _walk(self, go):
         """往前走一小段，再看；go 是大约几米，负的是往后退。"""
-        if self.walked >= WALK_S or go > 0 and math.hypot(*self.went) > ROAM_M:
-            raise _Done("escaped", "走了一阵还没走到能看清它的地方。")
+        fast = WALK_M * (3. if self.riding else 1.)
+        left = max(0., self.roam - math.hypot(*self.went)) / fast if go > 0 else math.inf           # 快到头了，最后一步迈小一点
+        hold = max(.25, min(self.stride, abs(go) / WALK_M, left))
+        far = hold * math.copysign(fast, go)
+        to = self.went[0] + far * math.sin(math.radians(self.heading)), self.went[1] + far * math.cos(math.radians(self.heading))
+        over = math.hypot(*to) > max(self.roam, math.hypot(*self.went)) + 1e-6          # 这一步迈出去就太远了，先不迈。往出发的地方走的随时可以
+        if self.walked >= WALK_S or over:
+            raise _Done("escaped", "离它太近，身后又没有地方可退，没有投。" if over and go < 0 else "走了一阵还没走到能看清它的地方。")
         if self.metres and go > 0 and (now := median(self.metres)) >= 9.:       # 十米以内没有标记：写着两三米的是读漏了一位，比不出走近了没有
             if not self.strides or now <= self.strides[-1] - 1.:
                 self.vain = 0
@@ -978,10 +1045,8 @@ class _Round:
         if go > 0:                                  # 往前走过就从头读；一直读不出来的，走一步再看几眼
             self.blind += self.dim >= DIM and not self.metres
             self.metres, self.dim = [], 0
-        hold = max(.25, min(self.stride, abs(go) / WALK_M))
         if self._press("forward" if go > 0 else "back", hold):
-            self.walked, far = self.walked + hold, hold * math.copysign(WALK_M, go) * (3. if self.riding else 1.)
-            self.went = self.went[0] + far * math.sin(math.radians(self.heading)), self.went[1] + far * math.cos(math.radians(self.heading))
+            self.walked, self.went = self.walked + hold, to
         if go < 0:                                  # 自己退出来的，不是它走远了
             self.backs, self.arrived = self.backs + 1, None
         self.before, self.checked = None, -math.inf             # 挪过地方，刚才在旁边、在背后的可能就到跟前了：抬头看过的不算数
@@ -1001,6 +1066,7 @@ class _Round:
         """跟住它，边跟边认字：成功率要两眼一样，张数要和看卡的时候一样。返回 (卡, 成功率, 张数)；该换一张更合适的，返回 None。"""
         self._say("正在瞄准")
         self.why, self.found, self.turns, self.before = "没看到它。", self.port.now(), 0, None
+        named = self._his_card()
         swaps, until, last, shown, told, wrong, asked, whys = self.swaps, self.found + AIM_S, self.shown.get(key), None, "", 0, -math.inf, Counter()             # last：刚才读过的，再读到一样的就行
         while self.port.now() < until:
             frame, sight = self._glance()
@@ -1010,10 +1076,16 @@ class _Round:
             spot, sure = self._sure(frame, sight, key)
             if self.swaps != swaps:
                 return None
+            doubt = self._off_limits()              # 说不准是不是点过名的：照样瞄着、读着成功率，只是不往下投
+            now = self._his_card()
+            if vague := self._undecided(now[1]):    # 说不准该用哪种卡的也一样
+                doubt, self.why = True, now[1] if sure else self.why
+            elif now != named:                      # 看清了：手里的可能不是该用的那种，回去重新挑
+                return None
             if sure and self.tower and self.port.now() - self.checked >= CHECK_S:              # 抬头看要一秒多，平常只在按下去之前看。看到过有大个子挡着的，先看清它走开没有，别白记账
                 self._towered()
                 continue
-            if sure and shown is not None:
+            if sure and shown is not None and not doubt:
                 have = self.eyes.count(frame, sight, sight.chosen)
                 if have == self.stock[key]:
                     self.signs = len(self.eyes.marks(frame))
@@ -1028,7 +1100,7 @@ class _Round:
                 told = got.why
                 if sure:
                     self.why = "成功率一直没看清，没有投。"
-                if got.ready and got.shown == last:
+                if got.ready and got.shown == last and not vague:
                     self.shown[key] = shown = last
                     choice = self._choose()
                     if (choice.do, choice.key) != ("throw", key):
@@ -1055,7 +1127,9 @@ class _Round:
         记账要等硬盘，卡起来能有好几秒，所以先记账，再连着几眼认准是它、压住了，才按。"""
         if key not in KINDS or type(shown) is not float or type(have) is not int or have < 1:
             raise _Done("left", "该看清的没有都看清，没有投。")
-        id, how = self.purse.spend(key, replace(self.target, id=self._mark()), shown, worked=self._worked(key), level=self.level, count=have), "back"        # 不许就抛出来
+        known = lambda: (self._kinds(), self._seems(), self.target.code)
+        was, named = known(), self._his_card()
+        id, how = self.purse.spend(key, replace(self.target, id=self._mark()), shown, kinds=was[0], seems=was[1], worked=self._worked(key), level=self.level, count=have), "back"        # 不许就抛出来
         until, looks, swaps = self.port.now() + LAST_S, 0, self.swaps
         try:
             while how and self.port.now() < until:
@@ -1065,6 +1139,10 @@ class _Round:
                 spot, sure = self._sure(frame, sight, key, looks == LOOKS - 1)
                 if self.swaps != swaps:             # 记的是原来那只的账
                     break
+                if self.target.special and known() != was:          # 记账以后又看清了一些：不是刚才问过的那几种了，点过名的回去重新瞄、重新问
+                    was = known()
+                    if self.purse.spared(self.target.code, was[0]) or self._his_card() != named:            # 该用的卡也可能不是这种了
+                        break
                 if sure and (began := self.port.now()) - self.checked > FRESH_S * (1 + bool(looks)):               # 按下去之前抬头看一眼跟前有没有大个子。刚挪过地方的，看过也不算数
                     if self._towered():             # 刚才读到的成功率也许是它的，重新读
                         self.shown.pop(key, None)
@@ -1116,6 +1194,7 @@ class _Round:
             self.thrown -= 1
         else:
             self.stock[key] -= 1
+            self.purse.saw(self.stock)
             self.used[key] += 1
             self.shown.pop(key, None)               # 用掉一张，下一张的机会会变，重新读
         if end:
@@ -1410,13 +1489,28 @@ def for_hunt(hunt, purse, kind, place):
         far, id = min(((math.dist((mark["x"], mark["z"]), place), mark["id"]) for mark in hunt._today()), default=(math.inf, ""))
         mine["target"] = str(id) if far <= 15. else f"{region}:{20 * round(place[0] / 20)}:{20 * round(place[1] / 20)}"
     try:
-        quick, bank = ready(hunt.hands, purse.offer.cards)
+        quick, bank = ready(hunt.hands, purse.offer.listed)
         return start(quick, bank, purse, Target(mine["target"], special=kind or "特殊"), plus=Plus(region, hunt.loop.tier or 0),
                      around=[code for code, _ in near.members], low=no_tall_ones(region, place), diary=_Page(hunt.record), halt=lambda: "你叫停了。" if hunt.loop.held else "")
     except Refused as refusal:
         return Outcome("left", str(refusal))
     finally:
-        hunt.task.info_set("正在做", "")            # 快手写着「正在瞄准」，收起来就不是了
+        try:
+            hunt.task.info_set("正在做", "")        # 快手写着「正在瞄准」，收起来就不是了
+        except Exception:                           # 卡片上一行字没写成，不能把抓到没有、用了几张弄丢
+            logger.warning("卡片上「正在做」没擦掉", exc_info=True)
+
+
+def for_route(hands, purse, mark, place, region, *, around=(), diary=None, halt=lambda: "", roam=ROAM_M):
+    """跑图路上碰到的那一只：人已经落在它十来米外，自己的奇波也收好了，把它从认准抓到底。hands 是 hunt_hands.RouteHands，mark 是它那条标记的编号
+    （身上用过几张照这个数），place 是它在哪（世界米），around 是这附近有哪几种，roam 见 catch()。拿不起快手的照旧抛 Halted，那时一个键都没按过。"""
+    try:
+        quick, bank = ready(hands, purse.offer.listed)
+        return start(quick, bank, purse, Target(mark, special="特殊"), plus=Plus(region), around=around, low=no_tall_ones(region, place), diary=diary, halt=halt, roam=roam)
+    except Refused as refusal:
+        return Outcome("left", str(refusal))
+    finally:
+        hands.task.info_set("正在做", "")            # 快手写着「正在瞄准」，收起来就不是了
 
 
 def _put_away(hands, look):
@@ -1446,6 +1540,23 @@ def _low_here():
     return bool(here and here.fix) and no_tall_ones(here.region, Atlas.world(here.region, here.x, here.y))
 
 
+def _tell_mark(end):
+    """作业抓到、跑掉的那一只，它的标记上也写明，「发现」里就看得到。身边还在的只有一条标记才写，分不清是哪一条的不猜。"""
+    from src.kibo.kibo_marks import MERGE_M, is_over
+    from src.kibo.map_service import MapService
+    try:
+        service = MapService.running()
+        here = service and service.state()
+        if not (here and here.fix and here.m_per_px):
+            return
+        near = [mark["id"] for mark in service.kibo_marks.marks(here.region)
+                if not is_over(mark) and math.dist((mark["x"], mark["y"]), (here.x, here.y)) * here.m_per_px <= MERGE_M]
+        if len(near) == 1:
+            service.kibo_marks.note_catch(near[0], end.how, end.why)
+    except TROUBLE:
+        logger.warning("这一只怎么样了，没记到标记上", exc_info=True)
+
+
 def errand(hands, ticket="", kibo="", special="", away=False):
     """作业「用星结卡抓眼前这一只」，第一次实机从这里试。ticket 是界面上点了头拿到的凭证，kibo 是只许抓哪种（名字），special 填了就按特殊奇波认。
     away 是用户说自己的奇波已经收好了：停在空中的时候画面上不写它收没收好，不说就不开始。"""
@@ -1456,7 +1567,7 @@ def errand(hands, ticket="", kibo="", special="", away=False):
         return work.Report(False, f"不认识「{kibo}」这种奇波，没有开始。")
     route = hands.task.executor.get_task_by_class_name("KiboRouteTask")
     try:                                            # 凭证只能用一次：都问清楚了、人也站好了，才拿它换卡包
-        quick, bank = ready(hands, capture_plan.peek(ticket).cards)
+        quick, bank = ready(hands, capture_plan.peek(ticket).listed)
         look = work.twice(hands, hands.look, work.riding, work.riding)
         work.clear_of_bosses(hands, look)
         riding = look is not None and work.riding(look) == "空中"
@@ -1472,6 +1583,8 @@ def errand(hands, ticket="", kibo="", special="", away=False):
         end = start(quick, bank, purse, Target(f"errand:{diary.folder and diary.folder.name}", special=special), codes=codes, diary=diary, riding=riding, low=_low_here())
     finally:
         diary.close()
+    if special and end.how in ("caught", "gone"):
+        _tell_mark(end)
     loose = end.thrown and special and end.how not in ("caught", "gone")
     return work.Report(end.how == "caught", end.why + (f"这一回用掉 {end.thrown} 张卡。" if end.thrown else "") + end.stuck +
                        ("它要是还在附近，今天先别在这里反复打奇波：打起来以后它头上没有标记，软件不一定认得出，可能把它打死。" if loose else ""),

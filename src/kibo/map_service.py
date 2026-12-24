@@ -211,14 +211,20 @@ def _map_point(region, x, y):
             and 0 <= x < 8192 and 0 <= y < 8192)
 
 
+def _edges(edge):
+    """这一拍小地图边上的几个方向。以前存下来的一拍只有一个，不是一串。"""
+    return () if edge is None else (edge,) if len(edge) and isinstance(edge[0], str) else tuple(edge)
+
+
 def _consistent_sightings(payload):
     """同拍的方向线索和精确点各走原有通道。错位或残缺的一拍不占用时刻。"""
     if len(payload) == 5:
         edge, points, alerted = payload[2:]
         if type(alerted) is not bool:
             return False
-        if edge is not None and not (isinstance(edge, (tuple, list)) and len(edge) in (5, 7, 8)
-                                     and edge[3] is True and _map_point(*edge[:3])):
+        if edge is not None and not (isinstance(edge, (tuple, list)) and all(
+                isinstance(one, (tuple, list)) and len(one) in (5, 7, 8) and one[3] is True and _map_point(*one[:3])
+                for one in _edges(edge))):
             return False
     else:
         points = payload[2]
@@ -589,7 +595,7 @@ class MapService:
             if self._pending_locator_reset is not None:
                 self._restart_worker()
                 return
-            if helpers_alive.KEEPER.broken:
+            if helpers_alive.KEEPER.broken and self._child_session is not False:      # 用自己的桌面时，画面不从它那里来
                 self._no_helper_at = time.time()     # 没有助手就没有画面，重启定位没用，还要重新加载整张地图。接上以后重新等
             stalled = (self.frame_at and self.status != "正在加载地图"
                        and time.time() - max(self.frame_at, self._no_helper_at) > WORKER_STALL_SECONDS)
@@ -670,18 +676,24 @@ class MapService:
         pairs = [] if alerts is not None else None
         if alerted:
             self._mark_feedback = None
-        if edge:
-            mark = self._apply("special_kibo_seen", edge, expected_day=day)
-            if not self._same_day(day, generation, stamp):
-                return
-            if pairs is not None:
-                pairs.append((edge, mark))
-            self._notify("special_kibo_seen", edge)
-            if not self._same_day(day, generation, stamp):
-                return
+        # 先认近处看准的：远远看着、后来飞到跟前的那条是它的，不能先被另一只的方向占了
         confirmed = self.apply_sightings(precise, stamp, pairs=pairs, expected_day=day)
         if not self._same_day(day, generation, stamp):
             return
+        said = self._mark_feedback if precise else None
+        edges = waiting = list(_edges(edge))
+        while waiting:
+            index = self.kibo_marks.next_edge(waiting, stamp) if len(waiting) > 1 else 0
+            one, waiting = waiting[index], waiting[:index] + waiting[index+1:]
+            mark = self._apply("special_kibo_seen", ((*one, None, None, None)[:8] + (stamp,)), expected_day=day)
+            if not self._same_day(day, generation, stamp):
+                return
+            if pairs is not None:
+                pairs.append((one, mark))
+            self._notify("special_kibo_seen", one)
+            if not self._same_day(day, generation, stamp):
+                return
+        self._mark_feedback = said or self._mark_feedback       # 看清了的那句比「只看到个方向」要紧
         if alerts is not None and alerts is self.special_alerts:
             try:
                 alerts.receive(generation, stamp, pairs, alerted)
@@ -691,10 +703,10 @@ class MapService:
             return
         if alerted:
             self.special_kibo_at = self.clock()
-            self._alert_unlocated = not edge and not precise
+            self._alert_unlocated = not edges and not precise
             # 仅汇总本拍证据；边缘方向和旧星标都不是本次精确坐标。
             outcome = ("有坐标，精确确认" if confirmed else "无确认坐标，候选待核" if precise else
-                       "无确认坐标，仅边缘方向" if edge else "本帧无可信定位，等待新的独立观测")
+                       "无确认坐标，仅边缘方向" if edges else "本帧无可信定位，等待新的独立观测")
             notice_log.info("特殊奇波提醒：%s，精确确认数=%d", outcome, len(confirmed))
         for mark in confirmed:
             if not self._same_day(day, generation, stamp):
@@ -977,6 +989,12 @@ class MapService:
             self._next_generation()
             self._select_worker_region(self.worker)
 
+    @staticmethod
+    def face(way: float | None):
+        """人停着、只转镜头的时候，告诉定位线程镜头朝哪边（度，北是 0，往东转为正）；转完给 None。"""
+        if app := sys.modules.get("apmap_app"):
+            app.kibo_screen.facing = way
+
     def set_locator_region(self, region: str | None):
         """同区换段保留跟踪；换图撤销旧搜索，保留最后实测区域供落地失败诊断。"""
         with self._lock:
@@ -992,6 +1010,18 @@ class MapService:
                 self._change_search()
 
     # ---- 给跑图任务 ----
+
+    def locator_facts(self) -> str:
+        """停着不动时写进日志：定位线程死了，和小地图认不出，要分得开。只写时间和分数，不写人在哪。"""
+        with self._lock:
+            now, thread, sure = time.time(), getattr(self.worker, "thread", None), self._sure
+            rows = [f"状态「{self.status}」", f"{now - self.fix_at:.1f} 秒前认出过位置" if self.fix_at else "还没认出过位置"]
+            if (score := getattr(sure, "score", None)) is not None:
+                rows.append(f"最后认准的那次 {float(score):.2f} 分")
+            rows.append(f"{now - self.frame_at:.1f} 秒前看过画面" if self.frame_at else "还没看过画面")
+            if isinstance(thread, Thread):
+                rows.append("定位线程在跑" if thread.is_alive() else "定位线程没了")
+            return "，".join(rows)
 
     def state(self) -> MapState:
         with self._lock:

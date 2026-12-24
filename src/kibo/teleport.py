@@ -7,6 +7,7 @@ import cv2
 
 from apmap.bsm.mapdata import SIZE
 from apmap.bsm.render import METERS_PER_PIXEL
+from src.kibo.no_go import hidden, pocket
 
 
 BORDER_RADIUS = 150  # 世界像素：离场景边界传送点这么近的传送点会把人送进另一个场景（如 新芽山谷「夏露露村」→ 夏露露村场景）
@@ -54,9 +55,12 @@ BOSS_PORTS = {
 
 
 def lookout(region, spots, reach_m=100.):
-    """这些地方（底图像素）从哪个首领的落点看得到最多：(BossPort, 看得到的是第几个)。一处都看不到是 (None, ())。"""
+    """这些地方（底图像素）从哪个首领的落点看得到最多：(BossPort, 看得到的是第几个)。一处都看不到是 (None, ())。隔着空气墙的不算看得到。"""
+    shut = [pocket(region, *spot) for spot in spots]
+
     def seen(port):
-        return tuple(i for i, spot in enumerate(spots) if dist(port.land, spot) * METERS_PER_PIXEL[region] <= reach_m)
+        here = pocket(region, *port.land)
+        return tuple(i for i, spot in enumerate(spots) if dist(port.land, spot) * METERS_PER_PIXEL[region] <= reach_m and not hidden(shut[i], here))
     port = max(BOSS_PORTS.get(region, ()), key=lambda port: len(seen(port)), default=None)
     return (port, seen(port)) if port is not None and seen(port) else (None, ())
 
@@ -81,6 +85,22 @@ def clickable(x, y):
     return .08 <= x <= .665 and .08 <= y <= .92 and not (.36 <= x <= .64 and y >= .85)
 
 
+def drag_step(dx, dy, short=False):
+    """还差 (dx, dy) 屏，这一下拖多少：横的最多 .45，竖的最多 .7。再长的话，往上拖的起点就压到底下的缩放条了。
+    往右下斜着拖的，起点在左上角等级按钮那里，竖的只拖 .55；换过起点的（short）也是，好多留几个地方挑。"""
+    for tall in (.55,) if short else (.7, .55):
+        much = max(1, abs(dx) / .45, abs(dy) / tall)
+        step = dx / much, dy / much
+        if step[0] <= .3 or step[1] <= .55:
+            break
+    return step
+
+
+def _on_a_button(x, y):
+    """按在这里拖不动图：左上角的等级按钮，底下的缩放条。"""
+    return x < .25 and y < .22 or .36 <= x <= .64 and y >= .85
+
+
 def drag_origin(frame, dx, dy, avoid=()):
     """在可行拖动范围内优先选局部边缘最少的位置，避开文字及图标。
 
@@ -94,7 +114,9 @@ def drag_origin(frame, dx, dy, avoid=()):
         for cy in ys:
             x, y = cx-dx/2, cy-dy/2
             # 起点和终点都要留在地图可拖动区域内（左上楼层面板和右侧面板之外）
-            if avoid and not (.1 <= x <= .64 and .12 <= y <= .9 and .1 <= x+dx <= .64 and .12 <= y+dy <= .9):
+            if not (.12 <= y <= .9 and .12 <= y+dy <= .9) or _on_a_button(x, y):
+                continue
+            if avoid and not (.1 <= x <= .64 and .1 <= x+dx <= .64):
                 continue
             if any(abs(x-ax) < .06 and abs(y-ay) < .06 for ax, ay in avoid):
                 continue
@@ -102,8 +124,8 @@ def drag_origin(frame, dx, dy, avoid=()):
             r = max(2, round(.014*h))
             patch = gray[max(0,iy-r):iy+r, max(0,ix-r):ix+r]
             candidates.append((cv2.Laplacian(patch, cv2.CV_32F).var(), x, y))
-    if not candidates:  # 全被排除：退回默认做法
-        return drag_origin(frame, dx, dy)
+    if not candidates:  # 全被排除：退回默认做法。默认的也一个都不合适，就从正中间拖
+        return drag_origin(frame, dx, dy) if avoid else (.43-dx/2, .5-dy/2)
     return min(candidates)[1:]
 
 

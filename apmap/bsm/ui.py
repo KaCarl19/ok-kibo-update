@@ -26,7 +26,7 @@ from .mapdata import clear_tiles, REGIONS, SIZE
 from . import migrate
 from .overlay import OverlayWindow, WARNING, short_tracker_status
 from .poi import POIIndex, Point, enabled
-from .regions import region_revision, regions_if_ready, set_ready_listener
+from .regions import region_revision, set_ready_listener
 from .render import (GAME_PIN_STYLE, LEGACY_PIN_STYLE, METERS_PER_PIXEL, SpawnViewport,
                      clear_region_render_cache,
                      clipped_route, pin, player_marker, preset_route_layer, scale_pill, screen_point, viewport_image)
@@ -359,15 +359,14 @@ class MapWindow:
             self.restore_game_window.pack(side="right", before=self.status_label)
         self.lan_link_button = Pill(status_bar, self.open_lan_card,
                                     "手机链接", compact=True, background=C.STATUS)
-        qualifier = Pill(status_bar, lambda: None, "点位含未开放内容", compact=True, background=C.STATUS)
-        qualifier.configure(takefocus=False, cursor="")
-        qualifier.tip = "点位来自游戏配置，可能有未开放的"
-        qualifier.pack(side="right", before=self.status_label)
+        self.points_note = Pill(status_bar, lambda: None, "点位含未开放内容", compact=True, background=C.STATUS)
+        self.points_note.configure(takefocus=False, cursor="")
+        self.points_note.tip = "点位来自游戏配置，可能有未开放的"
         self.update_link = tk.Label(status_bar, bg=C.STATUS, fg=C.ACCENT, cursor="hand2",
                                     font=("Microsoft YaHei UI", 9, "underline"))
         self.update_page = None
         self.update_link.bind("<Button-1>", lambda _: self.update_page and webbrowser.open(self.update_page))
-        self.assets_offer = Pill(status_bar, self.place_assets_card, "下载点位", compact=True,
+        self.assets_offer = Pill(status_bar, self.place_assets_card, "下载底图", compact=True,
                                  background=C.STATUS)
 
         body = self.body = ttk.Frame(root)
@@ -3829,12 +3828,12 @@ class MapWindow:
     def show_assets(self, summary):
         tiles = any(tile["missing"] for tile in summary["tiles"].values())
         poi = bool(summary["poi"]["missing"])
-        self.assets_title.configure(text="需要下载地图素材" if tiles else "可下载地图点位")
+        self.assets_title.configure(text="需要下载地图素材" if tiles else "可下载夏露露村底图")
         sources = []
         if tiles:
             sources.append("底图：B站 Wiki 社区地图，约 60 MB")
         if poi:
-            sources.append("点位：星原档案室，约 2 MB")
+            sources.append("夏露露村底图：星原档案室，约 700 KB")
         self.assets_copy.configure(text="；".join(sources) + "。素材版权归原作者，仅供个人使用，"
                                         "详见 README 免责声明。" + ("" if tiles else "可先使用底图。")
                                         + "\n" + GAME_ICON_CREDIT)
@@ -3842,14 +3841,6 @@ class MapWindow:
             self.assets_later.pack(side="left")
             self.assets_offer.pack(side="left")
         self.place_assets_card()
-
-    def offer_region_assets(self):
-        if self.maps and not self.assets_busy and not self.assets_offer.winfo_manager() and regions_if_ready() == {}:
-            self.assets_title.configure(text="可下载区域边界")
-            self.assets_copy.configure(text="区域边界：星原档案室，约 300 KB。可先使用底图。\n" + GAME_ICON_CREDIT)
-            self.assets_later.pack(side="left")
-            self.assets_offer.update_label("下载区域边界")
-            self.assets_offer.pack(side="left")
 
     def start_assets(self):
         if self.assets_busy or not self.worker.start_asset_download():
@@ -4315,7 +4306,7 @@ class MapWindow:
                         # Local maps remain usable while the download is offered.
                         self.assets_later.pack(side="left")
                         tiles_missing = any(tile["missing"] for tile in payload["tiles"].values())
-                        self.assets_offer.update_label("下载地图素材" if tiles_missing else "下载点位")
+                        self.assets_offer.update_label("下载地图素材" if tiles_missing else "下载底图")
                         self.assets_offer.pack(side="left")
                 elif event == "assets_progress":
                     self.asset_progress(*payload)
@@ -4345,17 +4336,14 @@ class MapWindow:
                     self.pin_images.clear()
                     self.dirty_layers = True
                     self.request_draw()
-                    self.offer_region_assets()
                 elif event == "regions_ready":
                     self.map_cache = None
                     self.overlay_revision += 1
                     self.dirty_layers = True
                     self.request_draw()
-                    self.offer_region_assets()
                 elif event == "maps":
                     clear_tiles()
                     self.maps = payload
-                    self.offer_region_assets()
                     if self.lan:
                         self.lan.refresh_tiles()
                     self.marker_view = None
@@ -4377,6 +4365,10 @@ class MapWindow:
                     self.pois = {}
                     for region in payload:
                         self.update_poi_index(region)
+                    if any(index.points for index in payload.values()):   # 软件不再自带点位，以前自己下过的才有
+                        self.points_note.pack(side="right", before=self.status_label)
+                    else:
+                        self.points_note.pack_forget()
                     self.refresh_extras()
                     self.dirty_layers = True
                     self.request_draw()

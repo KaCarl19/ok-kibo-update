@@ -28,8 +28,8 @@ from src.kibo.records import BEIJING, RecordBook, game_day
 
 USER = Path(__file__).resolve().parents[2] / "user_data"
 # user_data 里跟着号走的，另外还有 *_read/。截图（kibo_screenshots、catches）不挪：名字各不相同，只有各自的记录会指到它
-MINE = frozenset(("kibo_marks.json", "kibo_records.jsonl", "kibo_verified.jsonl", "eggs.json", "map_sweep.json", "battle_roster.json",
-                  "hunt_state.json", "capture_log.jsonl", "swept", "petbox", "growth", "home", "fights", "captures"))
+MINE = frozenset(("kibo_marks.json", "kibo_records.jsonl", "kibo_verified.jsonl", "eggs.json", "chests.json", "world_chests.json", "world_chests.json.bak", "map_sweep.json",
+                  "battle_roster.json", "hunt_state.json", "capture_log.jsonl", "swept", "petbox", "growth", "home", "fights", "captures"))
 TIME, SHOWN = "%Y-%m-%d %H:%M:%S", 8       # 每趟的记录里只写编号的前几位
 COST = 2 ** 14                             # 算一次编号约 50 毫秒。号码只有十来位数字，算得快就能一个个试出来
 KNOWN, NEW = 2, 4                          # 连着几眼都是同一个号才算：见过的、没见过的
@@ -428,13 +428,15 @@ class Accounts:
 
 def _join(aside, root):
     """把 aside 里这一会儿新记的并进 root。以 root 里接回来的为准，它没有的才加。断在中间再来一遍，结果一样。"""
-    from src.kibo import kibo_marks
+    from src.kibo import kibo_marks, world_chests
     load = lambda path: json.loads(path.read_text(encoding="utf-8"))
     same = set()                                                    # 和接回来的是同一只，它们的记录也不再加
     for name in Accounts._names(aside):                             # 按字母排，标点在长期记录前面
         new, old = aside / name, root / name
         try:
-            if not old.exists():
+            if name.startswith(world_chests.FILE.name):            # 正本和 .bak 是一本，一起看
+                world_chests.join(aside, root)
+            elif not old.exists():
                 _rename(new, old)
             elif new.is_dir():
                 for path in sorted(new.iterdir()):

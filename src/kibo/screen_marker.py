@@ -131,12 +131,26 @@ def marker(frame, template=None, recognize=None, minimap_circle=None):
     return locate(frame, template, recognize, minimap_circle)[0]
 
 
+def markers(frame, template=None, recognize=None, minimap_circle=None):
+    """每一处标记的 (横向比例, 米数)，最像的在前。读不出米数的也给，是 None：知道那里有一只，别的图标就不会把它的位置占了。"""
+    wide = frame.shape[1] / frame.shape[0] * REFERENCE_H if frame is not None and frame.ndim == 3 and frame.size else 1
+    return [(seen.x / wide, seen.metres) for seen in look(frame, minimap_circle)]
+
+
 class WorkerScreen:
     """仅替换内置 worker 的画面标记入口，不修改独立地图或 bsm 全局函数。"""
-    marker = staticmethod(marker)
+    marker, markers = staticmethod(marker), staticmethod(markers)
+    facing = None                # 镜头朝哪边，由跑图说（MapService.face）。没说的，当镜头和人朝一个方向
 
     def __init__(self, original):
         self.original = original
 
     def __getattr__(self, name):
         return getattr(self.original, name)
+
+    def estimate(self, fix, mini, heading, *rest, **more):
+        """heading 是小地图箭头指的方向：人站着只转镜头时它不动，画面上的浮标就和小地图上的方向对不上，读到的米数全被扔掉。"""
+        return self.original.estimate(fix, mini, heading if self.facing is None else self.facing, *rest, **more)
+
+    def pair(self, fix, minis, heading, *rest, **more):
+        return self.original.pair(fix, minis, heading if self.facing is None else self.facing, *rest, **more)

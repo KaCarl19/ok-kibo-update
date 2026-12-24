@@ -36,6 +36,7 @@ from src.kibo.petbox import data as petbox_data
 from src.kibo.petbox import plan as petbox_plan
 from src.kibo.petbox import rules, store
 from src.kibo.records import BEIJING
+from src.kibo.work_score import TOP, span
 
 logger = logging.getLogger(__name__)
 LIMIT, MORE = 400, 900          # 一次最多回多少字；加了 more=true 放宽到后一个
@@ -405,13 +406,17 @@ def _best_for(desk, data, place):
         return _no(f"家园里没有「{K.say(place)}」。能问的有：{'、'.join(posts)}。", "not_found")
     facts = petbox_data.load(desk.packs)
     mine = _box(desk, facts, lambda book: [(p.known("species"), p.known("labour") or (), f"{p.words('species', facts)}（{p.where}）") for p in book.pets()])
+    opened = max((no for row in desk.tiers().values() for no in row["can"]), default=0)      # 他解锁到第几档。没看过就照最高的说
+    world = min(opened or TOP, TOP)
+    basis = f"世界等级开到第 {world} 档{'以后' if world == TOP else ''}得到的，更早的低一些" if world > 1 else "世界等级第 1 档得到的"
     lines = []
     for label, jobs, sizes in posts[names[0]]:
         fits = {s.id for s in data.species.values() if s.size in sizes}
         picky = set(sizes) < set(data.sizes)            # 有的建筑大个子进不去
         for job in jobs:
-            able = sorted((s for s in data.species.values() if job in s.labors and s.id in fits), key=lambda s: (*(-n for n in s.labors[job][::-1]), s.id))
-            lines.append(f"{label}，{data.labors[job]}评分能到最高的：" + "、".join(f"{s.name} {s.labors[job][0]}–{s.labors[job][1]} 分" for s in able[:5]))
+            able = sorted((-high, -low, s.id, s.name) for s in data.species.values() if job in s.labors and s.id in fits for low, high in (span(*s.labors[job], world),))
+            said = "、".join(f"{name}固定 {-high} 分" if low == high else f"{name} {-low}–{-high} 分" for high, low, _id, name in able[:5])
+            lines.append(f"{label}，{data.labors[job]}评分能到最高的{'' if lines else f'（按{basis}）'}：{said}")
             own = sorted(((now, who) for sid, rows, who in mine or () if not picky or sid in fits for kind, now, _ in rows if kind == job), reverse=True)[:3]
             lines += [f"用户手里最好的：{'、'.join(f'{who}{now} 分' for now, who in own)}"] if own else []
     if not mine:
@@ -525,7 +530,8 @@ _ROWS = (
          "用户说「刷某某」「帮我蹲某某」时用。先用 special_odds 说清大概要多久。它先把世界等级调低，刷完再调回来；半路会停下来问用户，用 get_state 看它问什么，用 hunt_answer 回。",
          "刷水灵仔，出了特殊的叫我", {"name": "水灵仔"},
          (Arg("name", "string", "奇波的名字，或者群落编号，如 群落12"), Arg("region", "string", "在哪张图刷：新芽山谷、弗利斯城邦。不填由软件挑有它的那张", default=""),
-          Arg("minutes", "number", "最多刷多久", "分钟", 60)), risk=CHANGE, confirm=guard.FIRST, groups=(OUT,)),
+          Arg("minutes", "number", "最多刷多久", "分钟", 60),
+          Arg("who", "number", "让队伍里的几号位上场打，1 到 3。用户没说谁打就别填，谁在场谁打", "号位", 0)), risk=CHANGE, confirm=guard.FIRST, groups=(OUT,)),
     Tool("hunt_answer", "替用户回话", "打群落停下来问用户时，把用户选的那一项告诉它；不想刷了，也用它收尾。",
          "get_state 写着「在等用户回话」时：先把它问的和能选的念给用户，等他选了再填，别替他选。它没在问的时候只认三句：用户说「等一下」就填 暂停，要接着打填 继续，说「不刷了」填 收尾结束，世界等级会调回去；stop 是马上放手，等级不会调回去。",
          "抓到了", {"answer": "抓到了"}, (Arg("answer", "string", "用户选的那一项，照 get_state 里列的原样写"),),

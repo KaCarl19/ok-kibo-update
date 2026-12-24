@@ -1857,7 +1857,8 @@ def _given(ask) -> str:
     """它填了什么：水灵仔，60 分钟。"""
     from src.kibo.channel.tools import TOOLS
     units = {param.name: param.unit for param in TOOLS[ask.tool].params} if ask.tool in TOOLS else {}
-    return "，".join(f"{str(value)[:LONG]}{f' {units[key]}' if units.get(key) else ''}" for key, value in ask.args.items() if value not in ("", None, 0) and not isinstance(value, bool))
+    tidy = lambda value: str(int(value) if isinstance(value, float) and value.is_integer() else value)[:LONG]         # 有的模型把 2 填成 2.0
+    return "，".join(f"{tidy(value)}{f' {units[key]}' if units.get(key) else ''}" for key, value in ask.args.items() if value not in ("", None, 0) and not isinstance(value, bool))
 
 
 def _nods_said(asks) -> str:

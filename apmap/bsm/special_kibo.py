@@ -295,20 +295,29 @@ class SpecialKiboMonitor(_DailySamples):
         super().__init__()
 
     def reset(self):
-        self.last_ray = None
+        self.last_rays = []
         self.last_hit = None
         self.alerted = False
 
-    def stable_edge(self, region, angle):
+    def stable_edges(self, region, angles):
+        """这一拍边上的每个方向，上一拍有没有差不到 5 度的。一个对一个、差得小的先认：两只各记各的，轮流最像也不互相打断。"""
+        stable = [False] * len(angles)
         if not self._current_day():
-            return False
-        previous = self.last_ray
-        self.last_ray = region, angle
-        return (previous is not None and previous[0] == region and
-                abs(remainder(angle-previous[1], tau)) < radians(5))
+            return stable
+        before, self.last_rays = self.last_rays, [(region, angle) for angle in angles]
+        used = set()
+        for gap, i, j in sorted((abs(remainder(angle-old, tau)), i, j) for i, angle in enumerate(angles)
+                                for j, (where, old) in enumerate(before) if where == region):
+            if gap < radians(5) and not stable[i] and j not in used:
+                stable[i] = True
+                used.add(j)
+        return stable
+
+    def stable_edge(self, region, angle):
+        return self.stable_edges(region, [angle])[0]
 
     def interrupt(self):
-        self.last_ray = None
+        self.last_rays = []
         # An invisible HUD breaks an unconfirmed pair of hits, but does not
         # restart the cooldown for an icon we already announced.
         if not self.alerted:
@@ -316,7 +325,7 @@ class SpecialKiboMonitor(_DailySamples):
 
     def update(self, hit, now, *, confirmed=False):
         if not self._current_day(now):
-            self.last_ray = None  # stable_edge 先于 update 调用，撤下迟到帧的方向票
+            self.last_rays = []  # stable_edges 先于 update 调用，撤下迟到帧的方向票
             return False
         if not hit:
             return False

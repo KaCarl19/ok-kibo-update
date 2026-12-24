@@ -435,9 +435,9 @@ class Workbench(QWidget):
                     board.pages.pop(key, None)
             self.lay()
 
-    def keep(self, page: str, key: str) -> None:
-        """放回去时，它原来那一栏已经没了、被收起来了，就加到最后一栏最下面。没动过的页照默认的摆，总有它的地方。"""
-        columns = self.board().pages.get(page)
+    def keep(self, page: str, key: str, board=None) -> None:
+        """放回去时，它原来那一栏已经没了、被收起来了，就加到最后一栏最下面。没动过的页照默认的摆，总有它的地方。board：不说就是眼前这一份。"""
+        columns = (board or self.board()).pages.get(page)
         if columns and not any(key in keys for _w, keys in columns):
             columns[-1][1].append(key)
 

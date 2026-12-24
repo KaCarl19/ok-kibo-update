@@ -8,21 +8,22 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from math import ceil
 from functools import lru_cache
 import os
 import re
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImageReader, QPainter, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QListView, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QListView, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget
 from ok.ui.qt.kit.inputs import ComboBox
 from ok.ui.qt.kit.layout import FlowLayout
 
-from src.kibo import place_text, snap
-from src.kibo.kibo_marks import CROSSED, is_confirmed
+from src.kibo import place_text, snap, stats_cloud
+from src.kibo.kibo_marks import CROSSED, OVER, is_confirmed, outcome
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import HELP
-from src.kibo.records import BEIJING, game_day
+from src.kibo.records import BEIJING, RESET_HOUR_BEIJING, game_day
 from src.kibo.run_index import ASIDE, TIME, day_of
 from src.kibo.run_recorder import KEEP_RUNS
 from src.ui import look
@@ -52,15 +53,29 @@ class Find:
     mark: bool = False                 # 今天地图上有它的标记，能说「看错了」，也能找回来
     wrong: str = ""                    # 不算数的原因：you 你说看错了、auto 软件后来没再看到、old 以前哪天标的
     said: str = ""                     # 列表里那一行念出来是什么
+    caught: str = ""                   # 怎么样了，kibo_marks.outcome：他点过的、软件去抓过的；以前的照记录
+    told: str = ""                     # 那时候说的那一整句
+    last: datetime | None = None       # 最后一次在近处看到，到分钟。以前的没记这一项
+    maybe: bool = False                # 没飞近看清过、但像真的。不算进只数，也不能标
+
+    @property
+    def over(self) -> bool:
+        """不在了：抓到了、它跑了、他去了没有。"""
+        return self.caught in OVER
 
 
-def _find(id, region, x, y, at, got, *, how, raw, kind=None, **more) -> Find:
+def _when(at, last) -> str:
+    """列表里写的几点。以前的只记了头一次看到的时候。"""
+    return t("found.last", time=f"{last:%H:%M}") if last else f"{at:%H:%M}"
+
+
+def _find(id, region, x, y, at, got, *, how, raw, kind=None, last=None, **more) -> Find:
     kibo = (got or {}).get("kibo") or ()
     guess = "，".join(filter(None, (kind, t("today.maybe", kind=kibo[0][0]) if kibo else "")))
     place = place_text.near(region, x, y)
-    said = "，".join(filter(None, (place, f"{at:%H:%M}", MAPS.get(region, ""), guess)))
+    said = "，".join(filter(None, (place, _when(at, last), MAPS.get(region, ""), guess)))
     kinds = snap.words(got)
-    return Find(id, region, x, y, at, day_of(at), place, guess, t("found.special", kind=kind, words=kinds) if kind else kinds, how, raw, said=said, **more)
+    return Find(id, region, x, y, at, day_of(at), place, guess, t("found.special", kind=kind, words=kinds) if kind else kinds, how, raw, said=said, last=last, **more)
 
 
 def _how(source: str, off, got) -> str:
@@ -74,21 +89,59 @@ def _how(source: str, off, got) -> str:
     return t(f"found.how_{way}", n=max(1, round(off)))
 
 
+CAUGHT = {"caught": "found.caught", "gone": "found.ran", "away": "found.away", "spared": "found.yours", "left": "found.yours", "unsure": "found.yours"}         # 那一行挂什么牌子
+
+
+def _order(one: Find) -> tuple:
+    """还在的在前，最后看到的最前；没看清的在后，标过的更后，看错了的最后。"""
+    return bool(one.wrong), one.over, one.maybe, -(one.last or one.at).timestamp()
+
+
+def renew_left(now: datetime, short: bool = False) -> str:
+    """离下一次换新的一批还有多久。short 是只写几小时。"""
+    past = now.astimezone(BEIJING) - timedelta(hours=RESET_HOUR_BEIJING)
+    hours, minutes = divmod(ceil(24 * 60 - past.hour * 60 - past.minute - past.second / 60), 60)
+    return t("found.left_m", m=minutes) if not hours else t("found.left_h", h=hours) if short or not minutes else t("found.left_long", h=hours, m=minutes)
+
+
+def today_words(finds, now: datetime) -> str:
+    """今天几只、还在几只、标过的各几只，什么时候换新的一批。"""
+    today = [one for one in finds or () if one.day == day_of(now) and not one.wrong and not one.maybe]
+    over = Counter(CAUGHT[one.caught] for one in today if one.over)
+    some = [t("found.today_count", n=len(today), k=len(today) - sum(over.values())), *(t("found.part", what=t(key), n=n) for key, n in over.most_common())]
+    return ("，".join(some) + "。" if today else "") + t("found.renew", left=renew_left(now))
+
+
 def _from_mark(mark: dict, wrong: str = "") -> Find:
-    got, (x, y) = mark.get("snap") or {}, spot(mark)
+    got, (x, y), caught = mark.get("snap") or {}, spot(mark), outcome(mark)
     off = mark.get("radius", 55 if mark.get("edge") else 8)
+    told = t(f"found.you_{caught}") if caught and (mark.get("mine") or {}).get("how") == caught else (mark.get("catch") or {}).get("text") if caught else ""
+    last = max(mark.get("near_at") or mark.get("last") or 0, mark.get("first") or 0)            # 只在边上闪过的不算看到它：那可能是同一个方向上的另一只
     return _find(mark["id"], mark["region"], x, y, datetime.fromtimestamp(mark.get("first") or 0, BEIJING), got, how=_how(mark.get("source"), off, got),
-                 raw=t("found_adv.spot", x=round(mark["x"]), y=round(mark["y"])), mark=True, wrong=wrong)
+                 raw=t("found_adv.spot", x=round(mark["x"]), y=round(mark["y"])), mark=True, wrong=wrong, caught=caught, told=str(told or ""),
+                 last=datetime.fromtimestamp(last, BEIJING).replace(second=0, microsecond=0))
 
 
 def today_of(store) -> tuple:
-    """今天的发现，新的在前：确认了的，加上说过看错了的（列表里划掉，找得回来）。标记变了才叫，一二十只，不用放后台。"""
+    """今天的发现，次序见 _order：确认了的，加上说过看错了的（列表里划掉，找得回来）。标记变了才叫，一二十只，不用放后台。"""
     store.ensure_day()
     with store.lock:
+        near = {}                                                # 算成同一只的几条，最后看到照最晚的
+        for mark in store.data["marks"]:
+            if mark.get("same_as"):
+                near[mark["same_as"]] = max(near.get(mark["same_as"], 0), mark.get("near_at") or 0)
         marks, gone = ([dict(mark) for mark in store.data[key] if mark.get("id") and "first" in mark and not mark.get("same_as")] for key in ("marks", "deleted"))
+    for mark in marks:
+        if near.get(mark["id"], 0) > (mark.get("near_at") or 0):
+            mark["near_at"] = near[mark["id"]]
     finds = [_from_mark(mark) for mark in marks if is_confirmed(mark) and not mark.get("doubt")]
     finds += [_from_mark(mark, "you") for mark in gone] + [_from_mark(mark, "auto") for mark in marks if mark.get("doubt")]
-    return tuple(sorted(finds, key=lambda one: one.at, reverse=True))
+    return tuple(sorted(finds, key=_order))
+
+
+def maybes_of(store) -> tuple:
+    """今天没看清、但像真的那几只，和地图上的问号是同样几只。和 today_of 分开放：别处数今天几只，不能把它们数进去。"""
+    return tuple(replace(_from_mark(mark), mark=False, maybe=True, how=t("found.how_maybe", n=max(25, round(mark.get("radius") or 0)))) for mark in store.likely())
 
 
 def twins_of(store) -> frozenset:
@@ -110,16 +163,16 @@ def old_of(records) -> tuple:
         x, y = snap.where(record.x, record.y, record.snap)
         finds.append(_find(record.mark_id or f"r{number}", record.region, x, y, at, record.snap, how=_how(record.note, record.accuracy_m, record.snap),
                            raw=t("found_adv.spot", x=round(record.x), y=round(record.y)), kind=record.kind, shot=record.screenshot or "",
-                           wrong="old" if record.wrong else ""))
+                           wrong="old" if record.wrong else "", caught=record.over or ""))
     return tuple(finds)
 
 
 def together(old: tuple, today: tuple, twins: frozenset = frozenset()) -> tuple:
-    """以前的加上今天的，新的在前。同一只按标记的编号认：今天的照标记，截图从记录里拿。"""
+    """以前的加上今天的，近的日子在前，同一天的次序见 _order。同一只按标记的编号认：今天的照标记，截图从记录里拿。"""
     marks, shots = {one.id: one for one in today}, {one.id: one.shot for one in old}
     rows = [one for one in old if one.id not in marks and one.id not in twins]
     rows += [replace(one, shot=shots.get(one.id, "")) for one in today]
-    return tuple(sorted(rows, key=lambda one: one.at, reverse=True))
+    return tuple(sorted(sorted(rows, key=_order), key=lambda one: one.day, reverse=True))
 
 
 def load_shot(path: str):
@@ -346,7 +399,7 @@ class List(QListView):
 
 
 class FindPaint(_Paint):
-    """每只两行：星、在哪；几点、哪张图、可能是谁。新的挂「新」，看错了的变灰。"""
+    """每只两行：星、在哪；几点、哪张图、可能是谁。新的挂「新」，标过的、看错了的变灰。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -368,21 +421,23 @@ class FindPaint(_Paint):
         lit = self.back(painter, option)
         side = 18
         painter.drawPixmap(rect.left() + 8, rect.center().y() - side // 2,
-                           _star(look.color("text3" if one.wrong else "found"), side, painter.device().devicePixelRatioF()))
+                           _star(look.color("text3" if one.wrong or one.over or one.maybe else "found"), side, painter.device().devicePixelRatioF()))
         body = rect.adjusted(self.LEFT + 4, 7, -8, -7)
-        word, ink = (t("found.wrong"), "text3") if one.wrong else (t("today.new"), "warn") if one.id in self.fresh else ("", "")
+        word, ink = (t("found.wrong"), "text3") if one.wrong else (t("found.unclear"), "text2") if one.maybe else (t(CAUGHT[one.caught]), "good" if one.caught == "caught" else "text2") if one.caught in CAUGHT else \
+            (t("today.new"), "warn") if one.id in self.fresh else ("", "")
         if word:
             body.setRight(body.right() - self.tag(painter, body, word, "text2" if lit and ink == "text3" else ink))
         half = QRect(body.left(), body.top(), body.width(), body.height() // 2)
-        self.line(painter, half, one.place, "panel", "text2" if one.wrong else "text")
-        note = "　".join(filter(None, (f"{one.at:%H:%M}", MAPS.get(one.region, ""), one.guess)))
+        self.line(painter, half, one.place, "panel", "text2" if one.wrong or one.over else "text")
+        note = "　".join(filter(None, (_when(one.at, one.last), MAPS.get(one.region, ""), one.guess)))
         self.line(painter, half.translated(0, half.height()), note, "note", "text2")
         painter.restore()
 
 
 def find_list(name: str) -> List:
     paint = FindPaint()
-    made = List(paint, lambda one: f"{one[0]}，{one[1]}" if isinstance(one, tuple) else one.said + (f"，{t('found.wrong')}" if one.wrong else ""), name)
+    tag = lambda one: "found.wrong" if one.wrong else "found.unclear" if one.maybe else CAUGHT.get(one.caught)
+    made = List(paint, lambda one: f"{one[0]}，{one[1]}" if isinstance(one, tuple) else one.said + (f"，{t(tag(one))}" if tag(one) else ""), name)
     paint.setParent(made)
     return made
 
@@ -391,20 +446,22 @@ ROWS = "QListView#rows {background:transparent; border:0; border-radius:0; outli
 
 
 class HistoryPanel(Body):
-    """发现记录：一只一行，今天的在最上面。能按哪张图、哪一天、还在不在来筛。"""
+    """发现记录：一只一行，今天还在的在最上面，标过的收到后面。能按哪张图、哪一天来筛，勾一下只看还在的。"""
 
     def __init__(self):
         super().__init__()
         self.finds, self.today, self.picked = None, "", ""
-        self.total = Text("", "body", "text")
-        self.maps, self.days, self.still = (ComboBox() for _ in range(3))
-        for box, name in ((self.maps, "found.pick_map"), (self.days, "found.pick_day"), (self.still, "found.pick_still")):
+        self.total, self.now = Text("", "body", "text"), Text("", "small", "text2")
+        self.chart = Link(t("found.chart"))
+        self.chart.clicked.connect(lambda: self.ask(Press("", "see_chart")))
+        self.maps, self.days, self.still = ComboBox(), ComboBox(), QCheckBox(t("found.only_here"))
+        for box, name in ((self.maps, "found.pick_map"), (self.days, "found.pick_day")):
             box.setAccessibleName(t(name))
             box.setSizeAdjustPolicy(ComboBox.SizeAdjustPolicy.AdjustToContents)
             box.activated.connect(self._sift)
-        for value, name in (("", "found.any_still"), ("still", "found.still"), ("gone", "found.gone")):
-            self.still.addItem(t(name), value)
-        self.still.setToolTip(t("found.still_tip"))
+        self.still.setMinimumHeight(look.BUTTON_SMALL)
+        self.still.setToolTip(t("found.only_tip"))
+        self.still.clicked.connect(self._sift)
         self.list = find_list(t("found.title"))
         self.list.pressed_row.connect(lambda one: self.ask(Press("", "pick_find", one.id)))
         self.list.selectionModel().currentChanged.connect(self._walked)
@@ -416,7 +473,12 @@ class HistoryPanel(Body):
         column = QVBoxLayout(self)
         column.setContentsMargins(*look.PANEL_PAD)
         column.setSpacing(look.ROW_GAP)
-        for widget in (self.total, picks, self.empty):
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(self.total, 1)
+        top.addWidget(self.chart, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        column.addLayout(top)
+        for widget in (self.now, picks, self.empty):
             column.addWidget(widget)
         column.addWidget(self.list, 1)
         self.gap = QWidget()                                    # 没有列表的时候把上面几行顶上去
@@ -431,22 +493,24 @@ class HistoryPanel(Body):
         return ROWS
 
     def cares(self, feed: Feed):
-        return feed.finds, feed.find, feed.facts and (day_of(feed.facts.now), frozenset(one.id for one in feed.facts.fresh))
+        return feed.finds, feed.find, feed.facts and (renew_left(feed.facts.now), day_of(feed.facts.now), frozenset(one.id for one in feed.facts.fresh))
 
     def fill(self, feed: Feed) -> None:
         before, self.today = self.today, day_of(feed.facts.now)
         self.picked = getattr(feed.find, "id", "")
+        self.chart.setVisible(stats_cloud.opened())             # 没参加的也能看
         self.list.itemDelegate().fresh = frozenset(one.id for one in feed.facts.fresh)
         if feed.finds is not self.finds or before != self.today:
             self.finds = feed.finds
             self._options()
+        self.now.say(today_words(self.finds, feed.facts.now) if self.finds else "")
         self._sift()
         self.list.viewport().update()
         self.others.sync(self.today)
 
     def _options(self) -> None:
         """有哪几张图、哪几天，每样后面写几只。选过的还在就接着选着。"""
-        finds = [one for one in self.finds or () if not one.wrong]
+        finds = [one for one in self.finds or () if not one.wrong and not one.maybe]
         maps, days = Counter(one.region for one in finds), Counter(one.day for one in finds)
         for box, first, rows in (
                 (self.maps, "found.any_map", [(region, t("found.day_count", day=MAPS[region], n=n)) for region, n in maps.most_common()]),
@@ -463,24 +527,28 @@ class HistoryPanel(Body):
         self.total.say(t("found.total" if len(maps) > 1 else "found.total_one", n=len(finds), map=MAPS[top[0][0]], k=top[0][1]) if top else "")
 
     def _keeps(self, one: Find) -> bool:
-        region, day, still = (box.currentData() for box in (self.maps, self.days, self.still))
-        here = one.day == self.today and not one.wrong
-        return (not region or one.region == region) and (not day or one.day == day) and (not still or here == (still == "still"))
+        region, day = self.maps.currentData(), self.days.currentData()
+        return ((not region or one.region == region) and (not day or one.day == day)
+                and (not self.still.isChecked() or one.day == self.today and not one.wrong and not one.over))
 
     def _sift(self, *_args) -> None:
-        rows, day = [], None
+        """今天的分三段：还在的，没看清的，和标过的（连同看错了的）。以前的都不在了，一天一段。"""
+        rows, was = [], None
         finds = [one for one in self.finds or () if self._keeps(one)]
-        counts = Counter(one.day for one in finds if not one.wrong)
+        part = lambda one: (one.day, "" if one.day != self.today else "found.told" if one.wrong or one.over else "found.maybe" if one.maybe else "")
+        counts = Counter(part(one) for one in finds if one.day == self.today or not one.wrong)
         for one in finds:
-            if one.day != day:
-                day = one.day
-                rows.append((day_words(day, self.today), t("today.count", n=counts[day])))
+            if part(one) != was:
+                was, n = part(one), counts[part(one)]
+                rows.append((t(was[1]), t("today.count", n=n)) if was[1] else
+                            (day_words(one.day, self.today), t("found.here_count" if one.day == self.today else "today.count", n=n)))
             rows.append(one)
         self.list.show_rows(rows, self.picked)
         self.picks.setVisible(bool(self.finds))
         self.list.setVisible(bool(rows))
         self.gap.setVisible(not rows)
-        self.empty.say("" if rows else t("found.reading") if self.finds is None else t("found.no_match") if self.finds else t("found.empty"))
+        self.empty.say("" if rows else t("found.reading") if self.finds is None else t("found.empty") if not self.finds else
+                       t("found.none_here" if self.still.isChecked() else "found.no_match"))
 
     def _walked(self, now, _before) -> None:
         """用方向键走到哪只，旁边就写哪只。"""
@@ -489,7 +557,7 @@ class HistoryPanel(Body):
 
 
 class OnePanel(Body):
-    """这一只：在哪、可能是谁、几点看到的、位置怎么来的。看错了能说一声，也能找回来。截图放在最下面，剩多少地方就多大。"""
+    """这一只：在哪、可能是谁、几点看到的、位置怎么来的。抓到了、去了没有、看错了都能说一声，也都能改回来。截图放在最下面，剩多少地方就多大。"""
 
     ROOM = 60                          # 截图至少要有这么高的地方才摆出来
 
@@ -502,49 +570,62 @@ class OnePanel(Body):
         self.image.setToolTip(t("found.shot"))
         self.place, self.kinds, self.when = Text(face="line"), Text(face="small"), Text(face="small", ink="text2")
         self.how, self.wrong, self.raw = Text(face="small", ink="text2"), Text(face="small", ink="bad"), Text(face="note", ink="text3")
-        self.hint = Text(t("found.pick"), "small", "text2")
+        self.hint, self.told = Text(t("found.pick"), "small", "text2"), Text(face="small")
         self.see, self.bad, self.back = Button(t("found.on_map"), variant="primary"), Button(t("found.wrong")), Button(t("found.back"))
-        for button, do in ((self.see, "see_find"), (self.bad, "wrong_find"), (self.back, "back_find")):
+        self.got, self.none, self.here = Button(t("found.got")), Button(t("found.away")), Button(t("found.here"))
+        buttons = QWidget()
+        row = FlowLayout(buttons, spacing=8)                    # 最窄的时候一行放不下，自己折行
+        for button, do in ((self.see, "see_find"), (self.got, "caught_find"), (self.none, "away_find"), (self.here, "here_find"),
+                           (self.bad, "wrong_find"), (self.back, "back_find")):
             button.clicked.connect(lambda _=False, do=do: self.ask(Press("", do, self.one.id)))
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        for button in (self.see, self.bad, self.back):
-            buttons.addWidget(button)
-        buttons.addStretch(1)
+            row.addWidget(button)
         column = QVBoxLayout(self)
         column.setContentsMargins(*look.PANEL_PAD)
         column.setSpacing(6)
-        for widget in (self.hint, self.place, self.kinds, self.when, self.how, self.wrong, self.raw):
+        for widget in (self.hint, self.place, self.told, self.kinds, self.when, self.how, self.wrong, self.raw):
             column.addWidget(widget)
         column.addSpacing(4)
-        column.addLayout(buttons)
+        column.addWidget(buttons)
         column.addSpacing(6)
         column.addWidget(self.image)
         column.addStretch(1)
         self.paint_style()
 
     def cares(self, feed: Feed):
-        return feed.find, feed.shot, feed.advanced, day_of(feed.facts.now)
+        return feed.find, feed.shot, feed.advanced, day_of(feed.facts.now), feed.finds == ()
 
     def fill(self, feed: Feed) -> None:
         one = self.one = feed.find
         self.hint.setVisible(one is None)
+        self.hint.setText(t("found.pick_none" if feed.finds == () else "found.pick"))          # 一只都还没有，不叫人去点
         self.place.say(place_text.full(one.region, one.x, one.y) if one else "")
+        self.told.say(one.told if one else "")
         self.kinds.say(one.kinds if one else "")
-        self.when.say(t("found.seen_at", day=day_words(one.day, day_of(feed.facts.now)), time=f"{one.at:%H:%M}") if one else "")
+        day, time, last = (day_words(one.day, day_of(feed.facts.now)), f"{one.at:%H:%M}", f"{one.last or one.at:%H:%M}") if one else ("", "", "")
+        self.when.say("" if one is None else t("found.seen_at", day=day, time=time) if last == time else t("found.seen_span", day=day, time=time, last=last))
         self.how.say(one.how if one else "")
         self.wrong.say(t(f"found.wrong_{one.wrong}") if one and one.wrong else "")
         self.raw.say(one.raw if one and feed.advanced else "")
         self.see.setVisible(one is not None)
-        self.bad.setVisible(bool(one and one.mark and not one.wrong))
+        free = bool(one and one.mark and not one.wrong)
+        for button in (self.got, self.none, self.bad):
+            button.setVisible(free and not one.over)
+        self.here.setVisible(free and one.over)
         self.back.setVisible(bool(one and one.mark and one.wrong))
         self.source = QPixmap() if feed.shot is None else QPixmap.fromImage(feed.shot)
         self._show()
 
     def _show(self) -> None:
-        """字和按钮先占好，剩下的地方够高才摆截图。"""
+        """字和按钮先占好，剩下的地方够高才摆截图。太矮的时候先收起位置怎么来的、可能是谁，按钮一定要点得到。"""
         self.gives = 0
         self.image.setVisible(False)
+        extra = self.how, self.raw, self.kinds
+        for line in extra:
+            line.setVisible(bool(line.text()))
+        for line in extra:
+            if self.layout().minimumHeightForWidth(self.width()) <= self.height():
+                break
+            line.setVisible(False)
         spare = self.height() - self.layout().minimumHeightForWidth(self.width()) - self.layout().spacing()
         if self.source.isNull() or spare < self.ROOM:
             return
@@ -579,7 +660,7 @@ def run_why(run) -> str:
     if run.ended == "help":
         return t(f"case.{run.why if run.why in HELP else 'other'}.short")
     if run.ended == "stopped":
-        return t({"found": "state.resume.why_found", "taken": "state.resume.why_taken"}.get(run.why, "state.resume.why_stop"))
+        return t({"found": "state.resume.why_found", "taken": "state.resume.why_taken", "left": "state.resume.why_left"}.get(run.why, "state.resume.why_stop"))
     return t("found_adv.why_error") if run.ended == "error" else ""
 
 

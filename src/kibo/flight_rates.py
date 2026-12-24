@@ -19,13 +19,15 @@ from pathlib import Path
 
 from src.kibo import flight_motion as motion
 from src.kibo.flight_motion import FIXED, FIXED_MPS, HANG
-from src.kibo.still_watch import SLOWED
+from src.kibo.sky_view import sees_sky
+from src.kibo.still_watch import SETTLE_S, SLOWED
 
 LEVEL_DEFAULT_MPS = 10.
 MIN_CM, MAX_CM = 200, 2500
 FIXED_BAND_CM = 12
 READ_LAG_S = .9          # 按下这么久以后读数才跟得上（画面上的数字是慢慢变过去的）
-STOP_CONFIRM_S = .12     # 往下降：画面停住（或者慢到刚才的四分之一）这么久就算碰到了
+STOP_CONFIRM_S = .12     # 往下降：画面停住这么久就算碰到了
+SLOW_CONFIRM_S = .35     # ……只是慢到刚才的四分之一，要这么久：眼前晃过近的东西以后也会一下子慢下来。2026-12-23 实飞这样错过几次，一次把高度改低二十多米
 UP_CONFIRM_S = .2        # 往上升：慢下来不算，要真的停住、停这么久
 NEVER_MOVED_S = 1.2      # 按了这么久画面一直没动过：本来就顶着东西、站在地上
 IDLE_CM = 100            # 读数不到这么多：游戏没让人动（卡在枝叶里、按键没生效）
@@ -179,6 +181,8 @@ class Hold:
     idle: bool = False       # 这一按没起作用：从一开始读数就是 0，人没动
     last: int | None = None  # 松键前最后看到的读数：落地后掉到 0，说明游戏让人站住了
     moved: bool | None = None    # 这一按里画面明显动过没有；没看、看不出来是 None
+    sky: bool | None = None      # 停着按的：看出镜头朝着天没有（sky_view.sees_sky），说不准是 None
+    went: float | None = None    # 真升降了多少米：碰到东西以后还按着的那一截不算；None 就是 metres
 
 
 class HoldWatch:
@@ -193,16 +197,17 @@ class HoldWatch:
         self.confirm_s, self.slowed = (UP_CONFIRM_S, 0.) if direction > 0 else (STOP_CONFIRM_S, SLOWED)
         self.looks = not self.forward and (direction < 0 or bool(roof))
         self.steady = deque(maxlen=3)
-        self.reading = None
+        self.reading, self.log = None, []        # log：一眼一行 (按下多久, 读数, 画面停住多久, 挪了几像素)，叫它的那边记
         self.blocked = self.idle = self._ended = False
         self.still, self._low, self._low_t = 0., 0, 0.
         self.lost = 0.                   # 其中游戏卡住、不算数的秒数
         self.last = self._level = None   # 最后看到的读数；读数现在稳在多少
         self.moved = None
+        self._going = False              # 这一按里人动起来过：读数到过 100
         self._even = EVEN_S              # 从什么时候稳住的；一直读不到数，就当按下一会儿以后才稳
 
-    def sample(self, reading, t, still=None, moved=False):
-        """reading 速度读数；still 画面已经停住多少秒（看不出来是 None）；moved 这一按里画面动过没有。"""
+    def sample(self, reading, t, still=None, moved=False, stopped=True):
+        """reading 速度读数；still 画面已经停住多少秒（看不出来是 None）；moved 这一按里画面动过没有；stopped 是真停死了，不只是慢下来。"""
         if type(reading) is int and MIN_CM <= reading <= MAX_CM and t >= READ_LAG_S:
             self.steady.append(reading)
             if list(self.steady) == [reading] * 3 and reading != self.reading:
@@ -211,11 +216,13 @@ class HoldWatch:
         if type(reading) is int:
             if self._level is None or abs(reading - self._level) > EVEN_SHARE * max(reading, self._level):
                 self._even, self._level = 0. if self._level is None else t, reading
-            self.last = reading
+            self.last, self._going = reading, self._going or reading >= IDLE_CM
         if still is not None:
             self.moved = bool(moved)
         rising = self.direction < 0 or t - self._even >= EVEN_S and (self._level is None or self._level >= IDLE_CM)
-        if self.looks and rising and still is not None and still >= (self.confirm_s if moved else NEVER_MOVED_S):
+        # 只是慢下来的多等一会儿；读数也掉下去了，是游戏已经让人站住，不用等
+        slowing = moved and not stopped and not (self._going and self.last < IDLE_CM)
+        if self.looks and rising and still is not None and still >= (NEVER_MOVED_S if not moved else SLOW_CONFIRM_S if slowing else self.confirm_s):
             self.blocked, self.still = True, still
         if type(reading) is int:
             self._low, self._low_t = (self._low + 1, self._low_t if self._low else t) if reading < IDLE_CM else (0, 0.)
@@ -231,4 +238,9 @@ class HoldWatch:
     def finish(self, held):
         held = max(0., held - self.lost) if type(held) in (int, float) and math.isfinite(held) else 0.
         gain = 0. if self.idle else self.rates.gain(self.direction, held, self.forward, self.rest)
-        return Hold(gain, self.blocked, self.reading, self.forward, self.still, self.idle, self.last, self.moved)
+        went = gain
+        if self.blocked:                         # 画面动过的，碰到以后镜头还要一会儿才停稳
+            free = held - self.still - (SETTLE_S if self.moved else 0.)
+            went = self.rates.gain(self.direction, free, self.forward, self.rest) if free > 0. else 0.
+        return Hold(gain, self.blocked, self.reading, self.forward, self.still, self.idle, self.last, self.moved,
+                    sees_sky(self.log, held, self.forward), went)

@@ -4,14 +4,16 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QMessageBox
 
-from src.kibo import consent, data_pack, egg_sightings
+from src.kibo import consent, data_pack, egg_sightings, game_version
+from src.kibo.game_locale import SERVERS
 from src.kibo.place_text import MAPS
 from src.kibo.run_index import BOTH
 from src.ui import actions
+from src.ui.texts import t
 
 ICON = "UI/Atlas/MapNode/tex_icon_mapnode_kiboegg.png"
 SIZE = 30                     # 图标多大（屏幕像素）
-MINUTES = .75                 # 一个蛋大约几分钟，连飞过去带捡
+MINUTES = 1.2                 # 一个蛋大约几分钟，连飞过去带捡。照真跑过的：16 个 20 分钟，20 个 23 分钟
 GO = "好，马上开始。想停就点「停止」。"
 REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说什么、带他去哪里（line_layer.DOORS）
     "risk": ("「我已了解键鼠模拟的封号风险」还没打勾，软件不会替你打。去首页看清楚，同意就自己打勾，再回来点「去捡蛋」。", "risk"),
@@ -20,15 +22,23 @@ REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说
     "busy": ("软件正忙着，先停下才能去捡蛋。", ""),
     "update": ("正在更新软件，更新好会自己重开，到时候再点。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能去捡。", ""),
+    "admin": ("游戏是用管理员身份开的，软件不是，捡不了。用管理员身份重开软件，再回来点「去捡蛋」。", "admin"),
     "none": ("软件还没准备好，等几秒再点。", "")}
 NOWHERE = ("现在还不知道哪里有蛋。\n\n先跑一趟图：路过蛋巢时，软件会认出里面有没有蛋，画在大地图上。跑完再点「去捡蛋」，它就一个一个飞过去捡。\n\n"
            "大部分蛋巢每周三凌晨 4 点换一批蛋。")
 ELSEWHERE = "{here}现在没有要去捡的，{there}蛋巢有蛋。\n\n先把地图换过去，再点「去捡蛋」。"
+ABROAD = "\n\n你上回玩的是{server}，那边现在还不能捡蛋，要在国服捡。"
 WAIT = "游戏资料正在准备，等十来秒再点。"
 
 
+def first_words(where: str, count: int) -> str:
+    """第一次去捡之前说清楚的那段话，「每天刷新」那一页也用。count 是 0：要先跑图，还不知道有几处。"""
+    ahead = t("daily.first_egg", where=where, n=count, min=max(1, round(count * MINUTES))) if count else t("daily.first_egg_later")
+    return ahead + "\n\n" + t("daily.first_egg_do")
+
+
 class EggLayer:
-    """on 关掉就不画。文件变了、换了图、过了换蛋的时候才重新读。"""
+    """on 关掉就不画。文件变了、换了图、过了换蛋的时候、游戏数据重装过，才重新读。"""
 
     def __init__(self, canvas):
         self.canvas, self.on, self._key, self._nests = canvas, True, None, []
@@ -40,7 +50,7 @@ class EggLayer:
             stamp = egg_sightings.FILE.stat().st_mtime_ns
         except OSError:
             stamp = None
-        key = self.canvas.region, stamp, egg_sightings.week_of(egg_sightings.now())
+        key = self.canvas.region, stamp, egg_sightings.week_of(egg_sightings.now()), data_pack.changes()
         if key != self._key:
             self._key, self._nests = key, egg_sightings.todo(self.canvas.region)
         return self._nests
@@ -101,13 +111,17 @@ class EggGo(Button):
         name, count = BOTH if len(counts) > 1 else MAPS.get(*counts, ""), sum(counts.values())
         says = "和".join(MAPS[region] for region in counts)
         if not consent.given(*actions.PICKING):
-            if not self.ask(f"{says}有 {count} 处蛋巢有蛋，全捡一遍大约 {max(1, round(count * MINUTES))} 分钟。\n\n"
-                            "软件会操作游戏：一个一个传送、飞过去，下坐骑，把蛋捡进背包。首领旁边的、从上面下不去的会跳过。\n"
-                            "随时能点「停止」。\n\n以后点「去捡蛋」就直接去，不再问。在「设置」的「我同意过的事」里能收回。"):
+            if not self.ask(first_words(says, count)):
                 return
             if not consent.agree(*actions.PICKING):
                 return self.tell("没存下来，这次先不去。请再点一次。")
-        refused = actions.fetch_eggs(name, self.window())
+        self.off(name)
+
+    def off(self, name, ask=True):
+        refused = actions.fetch_eggs(name, self.window(), ask=ask)
+        if refused == "tested":
+            from src.ui.line_layer import check_first
+            return check_first(self, lambda: self.off(name, ask=False))
         self.tell(*(REFUSED.get(refused, REFUSED["none"]) if refused else (GO, "")))
 
     def nowhere(self):
@@ -115,9 +129,10 @@ class EggGo(Button):
         data = data_pack.state()
         if data.kind == "none":
             return data.words
+        abroad = ABROAD.format(server=SERVERS.get(game_version.server(), "外服")) if data.kind == "abroad" else ""
         here = self.layer.canvas.region
         there = [f"{name}有 {count} 处" for region, name in MAPS.items() if region != here and (count := len(egg_sightings.todo(region)))]
-        return ELSEWHERE.format(here=MAPS.get(here, "这张图"), there="、".join(there)) if there else NOWHERE
+        return (ELSEWHERE.format(here=MAPS.get(here, "这张图"), there="、".join(there)) if there else NOWHERE) + abroad
 
     def ask(self, text):
         return QMessageBox.question(self, "去捡蛋", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes

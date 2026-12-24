@@ -70,7 +70,7 @@ class Species:
     id: int
     name: str
     size: int
-    labors: dict        # 工种 → (刚抓到时最低分, 最高分)
+    labors: dict        # 工种 → (得到时最低分, 最高分)，世界 1 的；再高的用 work_score.span 加
     graze: tuple        # 放养在牧场的产物
     recommended: bool   # 游戏自带的推荐名单里有没有它
 

@@ -14,8 +14,8 @@ import sys
 from threading import Thread
 import time
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QCursor, QGuiApplication, QPainter, QPen
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal, Slot
+from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor, QCursor, QDesktopServices, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 from ok import Logger
 from ok.core.events import communicate
@@ -30,31 +30,34 @@ from ok.ui.qt.shell.lazy_page import LazyPage
 from ok.ui.qt.tasks import tasks_page
 from shiboken6 import isValid
 
-from src.kibo import child_apps, consent, data_pack, game_version, place_text, run_recorder, watch
+from src.kibo import account, chest_book, child_apps, consent, data_pack, game_version, place_text, run_recorder, stats_cloud, tested, watch
 from src.kibo.ai import providers
+from src.kibo.game_locale import SERVERS
 from src.kibo.map_service import MapService
 from src.kibo.plain_words import classify
 from src.kibo.records import BEIJING, DEFAULT_PATH, RecordBook
-from src.ui import actions, hunting, look, native, ui_state
+from src.ui import actions, desk, hunting, look, native, ui_state
 from src.ui.floating import ATTRIBUTES, LAYOUT, MARK, FloatingWindow, StopStrip, _OneLine, doing, glyph
 from src.ui.layout_store import Board, LayoutStore, fit
 from src.ui.mode import ModeSwitch
 from src.ui.ok_patches import bad_settings
-from src.ui.panels import Body, Button, Feed, Text, name_all, named, p_ai, p_auto, p_found, p_raise, p_stats, registry, style
+from src.ui.panels import Body, Button, Feed, Text, name_all, named, p_ai, p_auto, p_desk, p_found, p_raise, p_stats, p_tested, registry, style
 from src.ui.panels.bench import PageBench, Workbench, in_order
 from src.ui.panels.drag import Carry, Line
 from src.ui.panels.drawer import Drawer
 from src.ui.panels.edit import Editor
 from src.ui.panels.host import PanelHost
 from src.ui.panels.p_box import Behind, Reading, changed_at
+from src.ui.panels.p_daily import DailyPanel, cards_for, picked_this_week, working
 from src.ui.panels.p_home import SMALL_H, SMALL_W, StartPanel
-from src.ui.panels.p_hunt import HuntPanel
+from src.ui.panels.p_hunt import HuntPanel, LOOK_S, grounds
 from src.ui.panels.p_set import HotkeyPanel
 from src.ui.panels.pages import Pages
+from src.ui.panels.shell_guide import Guide
 from src.ui.panels.toasts import Toasts
 from src.ui.panels.tray import Tray, mark
 from src.ui.texts import t
-from src.ui.ui_state import Alert, UiState
+from src.ui.ui_state import Alert, FULL_ORDER, UiState, nothing_words
 from src.ui.ui_state import Button as Press
 
 logger = Logger.get_logger(__name__)
@@ -63,17 +66,20 @@ NAV_WIDE, NAV_FROM = 148, 960          # 左栏多宽；主窗口窄于这么多
 LINK_FROM = 760                        # 主窗口窄于这么多，省掉「已连上游戏」那几个字
 SHOWN = 2                              # 提醒条同时最多露几条
 NARROW_ALERT = 400                     # 小窗窄于这么多，提醒条上的按钮换到第二行
+LOOKED_MS = 1500                       # 请框架找一眼游戏窗口，等这么久再看找到没有
 WAIT_MS = 3000                         # 说了一句像要帮忙的话，等这么久看任务停没停，停了由状态机说
 SAME_S = 60.                           # 同一句小提示隔这么久才再弹
 AWAY_S = 600.                          # 离开这么久，回来时说一声这期间跑了什么
 LOCK_S = 120.                          # 调整界面时这么久没动，自己锁上
 LEAVE_S, LEAVE_HUNT_S = 8., 120.       # 退出时在跑的任务最多等它这么久；反复打奇波的要先离开战斗、把世界等级调回去
 AGAIN_S = 30.                          # 「看错了」没写进长期记录，隔这么久再写
+ASK_PC_S = 10.                         # 这台电脑什么样、上次读到的游戏设置，隔这么久在后台问一次
 ROUTE, CHANNEL = "KiboRouteTask", "AIControlTask"
+SHARE = "share"                        # 要不要匿名参加「大家的统计」那句话，在 notes、seen、_busy 里都叫这个
 TO_TRAY = "Minimize Window to System Tray when Closing"       # 框架的基本设置，点叉时收到右下角
 VARIANTS = {"primary": "primary", "stop": "primary", "plain": "secondary"}       # 按钮的语气 → 框架里的哪种按钮
 KINDS = {  # 提醒条的种类 → (图案, 颜色, 底色)
-    "out": ("alert", "bad", "bad_soft"), "help": ("alert", "bad", "bad_soft"), "ask": ("pause", "warn", "warn_soft"), "tier": ("alert", "warn", "warn_soft"), "still": ("info", "text3", "soft"), "found": ("star", "found", "found_soft"), "owner": ("link", "warn", "warn_soft"),
+    "out": ("alert", "bad", "bad_soft"), "help": ("alert", "bad", "bad_soft"), "ask": ("pause", "warn", "warn_soft"), "pad": ("alert", "warn", "warn_soft"), "apart": ("alert", "warn", "warn_soft"), "tier": ("alert", "warn", "warn_soft"), "still": ("info", "text3", "soft"), "found": ("star", "found", "found_soft"), "owner": ("link", "warn", "warn_soft"),
     "reopen": ("spin", "accent", "soft"), "rejoin": ("spin", "accent", "soft"), "maybe": ("maybe", "text3", "soft"), "say": ("info", "text3", "soft")}
 
 
@@ -177,6 +183,9 @@ class StatusStrip(QFrame):
         self.stop = Button(t("tray.stop"), "stop", "primary")
         self.stop.setObjectName("stopNow")
         self.stop.clicked.connect(lambda: shell.stop() if self.settled else None)       # 「去处理」刚变成「停止」的那一下不算
+        self.how = Button(icon="help", name=t("tip.again"))          # 按下去做什么，shell_guide 接
+        self.how.setToolTip(t("tip.again"))
+        self.how.hide()
         self.row = QHBoxLayout(self)
         self.row.setContentsMargins(6, 0, 12, 0)
         self.row.setSpacing(8)
@@ -609,7 +618,7 @@ class _Reader(ui_state.Reader):
         return replace(raw, setup={"where": "back" if raw.back else "desk", "game": True, "risk": True})
 
 
-class Shell(QObject):
+class Shell(Guide, QObject):
     """一个主窗口一个，挂在 window._kibo_shell。"""
 
     _back = Signal(object, object)             # 后台做完了：(做完叫谁, 结果)
@@ -624,12 +633,14 @@ class Shell(QObject):
         self._said, self._away, self._ask = {}, None, None
         self._busy = set()                     # 后台正在做哪几件事
         self._marks = None, (), frozenset()    # 今天的标记：(哪一版, 今天的发现, 和别的是同一只的)
+        self._unsure = None, ()                 # 今天没看清的那几只：(哪一版, 几只)
         self._old, self._old_at, self._joined = None, None, (None, None, None)     # 以前的发现、读的是哪一份文件、和今天的合起来
         self._wrong, self._wrong_at = (None, None), 0.          # 看错了的写到标记的第几版了，写的是哪几只；没写成的，到这时候再试
         self._find = self._run = ""            # 正在看哪一只、哪一趟
         self._shot = "", None                  # 读好的截图：(哪一张, QImage)
         self._places = None, ""                # 今天看过多少：(数到哪了, 那句话)
-        self._eggs = None, ()                  # 哪里有蛋：(数到哪了, ((哪张图, 几处), ...))
+        self._eggs = None, (), {}              # 哪里有蛋：(数到哪了, ((哪张图, 几处), ...), {图: 这一轮捡到几个})
+        self._chests, self._ground = (None, ()), (float("-inf"), (), "")         # 今天的宝箱：(数到哪了, ((哪张图, Tally), ...))；地形：(几时看的, 哪几张图用不了, 是外服的话叫什么)
         self._retired = {}                     # 换成新样子的旧页面 → 现在去哪一页
         self._disk, self._disk_at, self._asking, self._cleaning = None, None, (), False
         self._leaving = None                   # 点了退出，最晚等到什么时候
@@ -647,6 +658,15 @@ class Shell(QObject):
         self._led = None                       # 为了点头带他去过 AI 页的那一回，带过就不再带
         self._told_locked = float("-inf")      # 上次说「锁着呢，拖不动」是什么时候
         self._lit = None                       # 刚闪的是哪一块
+        self._cards = None                     # 正摊着用卡清单的那一份「开始跑图」
+        self._asker = None                     # 正摊着「开始前先问」的那一份「开始跑图」
+        self._pc, self._pc_at = None, float("-inf")          # 后台问来的 p_tested.Looked，和几时问的
+        self._ended = ""                       # 上一拍看到的，那一趟怎么停的
+        self.guide = None                      # 「后台桌面」页顶上那一块（p_desk）。没有那一页的机器上没有
+        self._parted = float("-inf")           # 上次看游戏开在哪边是什么时候
+        self._looked = float("-inf")           # 上次看自己的桌面上开没开着游戏是什么时候
+        self._located = False                  # 后台里的游戏开着以后，替他开过一次认位置
+        self._located_here = False             # 用自己的桌面、还没跑过的，也替他开过一次
 
     # ---- 装上去、卸下来 ----
     STEPS = ("_make", "_place", "_take_over", "_listen", "_begin")
@@ -696,13 +716,14 @@ class Shell(QObject):
         self.host.strip.add_button.clicked.connect(self.drawer.toggle)
         self.nav.new.clicked.connect(lambda _on=False: self.pages.make())
         self.switch = ModeSwitch(self.mode)
-        self.strip.finish(self.host.lock_button, self.switch)
+        self.strip.finish(self.strip.how, self.host.lock_button, self.switch)
+        self._make_tip()
         home = self.bench.pages.get("home")
         self.card = None if home is not None and any("start" in keys for _w, keys in home.wide) else NowCard(self)
 
     def _drop_widgets(self) -> None:
         """造到哪一样就扔到哪一样。"""
-        things, host = [getattr(self, name, None) for name in ("card", "top", "frame", "nav", "bench", "drawer", "strip", "stack")], self.host
+        things, host = [getattr(self, name, None) for name in ("card", "top", "frame", "nav", "bench", "drawer", "strip", "stack", "tip")], self.host
         if host is not None:
             host.quitting = True
             self.window.removeEventFilter(host)
@@ -722,7 +743,7 @@ class Shell(QObject):
         window, body = self.window, self.window.body.layout()
         layer, middle = ContentLayer(), QWidget()
         for box, widgets in ((QVBoxLayout(self.top), (self.strip, self.stack)), (QHBoxLayout(middle), (self.bench, self.drawer)),
-                             (QVBoxLayout(layer), (self.host.strip, middle)), (QHBoxLayout(self.frame), (self.nav, layer))):
+                             (QVBoxLayout(layer), (self.host.strip, self.tip, middle)), (QHBoxLayout(self.frame), (self.nav, layer))):
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(0)
             for widget in widgets:
@@ -736,6 +757,10 @@ class Shell(QObject):
         body.insertWidget(0, self.top)
         body.insertWidget(1, self.frame, 1)
         shown = [widget for widget in (window.run_bar, window.navigation, window.content_layer) if not widget.isHidden()]
+        if p_desk.fits(tab := getattr(window, "child_session_tab", None)):
+            self.guide = p_desk.DeskGuide(tab)
+            self.guide.pressed.connect(self.do)
+            self._undo.append(self.guide.leave)
         self._undo.append(lambda: [widget.show() for widget in shown])
         for widget in shown:
             widget.hide()
@@ -743,7 +768,7 @@ class Shell(QObject):
         set_toast_anchor(window, self.top, gap=0)
         self.toasts = Toasts(window, self.top)
         self._undo.append(self.toasts.release)
-        in_order([self.strip, self.stack, self.nav, self.host.strip])
+        in_order([self.strip, self.stack, self.tip, self.nav, self.host.strip])
         ticking = window.run_bar.timer.isActive()
         self._undo.append(lambda: window.run_bar.timer.start() if ticking else None)
         window.run_bar.timer.stop()            # 顶栏藏着，不用每秒刷它。停止键在另一个线程里听，不靠这个
@@ -810,6 +835,8 @@ class Shell(QObject):
             signal.connect(call)
         self._undo.append(lambda: (self.mode.changed.disconnect(self._mode_changed),
                                    application.applicationStateChanged.disconnect(self._app_state)))
+        window.run_bar.toggle_requested.connect(self._key_heard)            # 排在真正去停的那一处后面（window_fixes.stop_key）
+        self._undo.append(lambda: window.run_bar.toggle_requested.disconnect(self._key_heard))
         self.tray = Tray(self)
         self._undo.append(self.tray.close)
         actions.before_start.append(self._lock)
@@ -836,11 +863,12 @@ class Shell(QObject):
             raise RuntimeError("现在是什么状态算不出来，状态条会是空的，连停止按钮都没有")
         self.state.timer.timeout.connect(self.beat)         # 排在它自己那一拍后面，整个外壳只有这一个定时器
         Thread(target=place_text.portals, name="KiboPlaceNames", daemon=True).start()     # 头一次要读盘，别等发现了一只才读
-        self._version_at = changed_at(game_version.STORE)
+        self._version_at = max(map(changed_at, (game_version.STORE, game_version.SERVER)))
         self.look_at_data()
         start = self.host.slot(self.window.stack.currentWidget())
         self.window._sync_kit_theme()                       # 主色换成固定的，见 ok_patches.install_theme_defaults
         self._fit()
+        self._begin_guide()
         self._first(self.page_with(start) or next(iter(self.bench.pages)))
         self.refresh()                                      # 信号里出的错 Qt 只打印不往外抛，所以自己先画一遍，画不出来就退回旧界面
         self._greet()
@@ -872,6 +900,7 @@ class Shell(QObject):
             elif self.bench.board() != Board():             # 头一回带着自己摆的样子打开，说一声怎么改回去
                 self.note("as_left", t("edit.as_left"), "", Press(t("edit.reset"), "reset_look", tone="plain"), once=True)
             self.host.restore()
+            self._greet_daily()
             from ok import og
             if og.device_manager is not None and self.window.executor is not None:
                 from src.ui.capture_guard import GuardTimer
@@ -1116,7 +1145,7 @@ class Shell(QObject):
     def _flying(self) -> bool:
         """正在跑图，等游戏打开、倒数也算。作业、录制、只量一次的、去捡蛋的、反复打奇波的、去一个地方的也停得掉，可那不是跑图，别说错。"""
         facts = self.state.facts
-        return facts.phase != "idle" and not (facts.testing or facts.picking or facts.flown in ("hunt", "goto"))
+        return facts.phase != "idle" and not (facts.testing or facts.picking or facts.flown in ("hunt", "goto", "chest"))
 
     def _hunting(self) -> bool:
         return self.state.facts.phase != "idle" and self.state.facts.hunt is not None
@@ -1140,14 +1169,15 @@ class Shell(QObject):
         if self.state is not None and self.state.view is not None:
             self._feed()
             self._show_alerts()
+            self._show_tip()
 
     def refresh(self) -> None:
         """照着现在的状态画一遍，没变的不动。"""
         view = self.state.view
         if view is None:
             return
-        said = (alert for alert in view.alerts if self.mode.advanced or alert.kind != "maybe")       # 没看清的那几只简易里不提，软件最后自己会去看
-        before, self.now, self.alerts = self.now, self._read(view), (*said, *p_ai.alerts(), *self.notes.values())
+        said = (alert for alert in view.alerts if self.mode.advanced or alert.kind != "maybe")       # 没看清的那几只，简易里不弹提醒，软件最后自己会去看；地图上和发现记录里都有
+        before, self.now, self.alerts = self.now, self._read(view), (*said, *p_ai.alerts(), *(note for key, note in self.notes.items() if key != SHARE))
         if self.now.stop and not before.stop or self.now.help and not before.help:
             self._lock()                                    # 跑起来了（旧的那几页开始时不经过 actions.before_start），或者停下来要人帮忙：盖着薄纱的话，三步和大按钮都点不动
         elif self.host.unlocked and self.now.stop != before.stop:
@@ -1160,9 +1190,10 @@ class Shell(QObject):
         self._feed()
         if (before.stop and self.state.facts.ending or before.help) and not (self.now.stop or self.now.stopping or self.now.help):
             self._tidy()                                    # 跑完一趟，看看旧画面要不要清。正等人处理的时候不问，处理完再说
+            self._invite()
 
     def _show_alerts(self) -> None:
-        self.stack.show_alerts(self._alerts_beside(self._has_start(self.bench)))
+        self.stack.show_alerts((*self._alerts_beside(self._has_start(self.bench)), *self._invited()))
 
     def _has_start(self, bench) -> bool:
         """这个台面上现在真摆着「开始跑图」：没被收起来，也没被拿出去。反复打奇波的时候，那一页的单子换成了一样的一块，也算。"""
@@ -1181,10 +1212,15 @@ class Shell(QObject):
         p_stats.beat(self.now.stop or self.now.stopping)    # 参加了统计的，没翻到那一页也照样每天传；手上有事做就先不数、不传
         p_ai.mind().beat()                                  # 那一页没露出来也要叫：有事等人点头，要靠它说
         self._note_wrong()
-        busy, seen = data_pack.busy(), changed_at(game_version.STORE)
-        if seen != self._version_at or self._unpacking and not busy:       # 刚看过一眼游戏是哪一版（软件打开以后、开游戏之前、游戏关上以后）；别的页上点「再找一次」，可能装好了
+        self._mind_desk()
+        self._mind_guide()
+        busy, seen = data_pack.busy(), max(map(changed_at, (game_version.STORE, game_version.SERVER)))
+        if seen != self._version_at or self._unpacking and not busy:       # 刚看过一眼游戏是哪一版（软件打开以后、开游戏之前、游戏关上以后），或者认出是外服；别的页上点「再找一次」，可能装好了
             self.look_at_data()
         self._version_at, self._unpacking = seen, busy
+        self._keep_cards()
+        self._keep_asked()
+        self._mind_sheet()
         self.refresh()
         for stack in (self.stack, *(frame.alerts for frame in self.host.windows())):
             stack.spin(self.turn)
@@ -1243,7 +1279,8 @@ class Shell(QObject):
         """小窗顶上那一条：有事在做、要人帮忙时才有，和状态条说同一句话。"""
         now, page = self.now, frame.page
         start = isinstance(page, StartPanel) or isinstance(page, HuntPanel) and hunting.on(self.state.facts)
-        words = "" if start else now.say if now.stop or now.help or now.stopping else ""       # 小窗里就是「开始跑图」，它自己写着
+        mine = start or isinstance(page, DailyPanel) and working(self.state.facts) and not now.help       # 「每天刷新」正在做的时候，下面那个大按钮就是停止，不摆两个
+        words = "" if mine else now.say if now.stop or now.help or now.stopping else ""       # 小窗里就是「开始跑图」，它自己写着
         frame.show_state(words, now.key, stop=now.stop, help=now.help, paid=now.paid, halt=now.halt)
         # 摆下两条就要缩成小条的「开始跑图」，一次只多一条，小窗临时撑高。照整个小窗多大算：看它此刻是不是小条的话，
         # 露一条它变大、露两条又变小，每一拍翻一次，「停止」跟着换地方
@@ -1254,6 +1291,8 @@ class Shell(QObject):
     # ---- 喂给每一块的 ----
     def _feed(self) -> None:
         """喂给看得见的每一块。没变的部分还是同一个对象，块自己比一下就知道不用重画。藏着的不喂，翻到再喂。"""
+        if self.guide is not None:                          # 藏着也喂：从首页点开始去登录的，画面要先露出来，翻过去才看得到
+            self.guide.feed(Feed(self.state.view, self.state.facts))
         bodies = [(slot, body) for slot, body in self.widgets.items() if isinstance(body, Body) and body.isVisible()]
         if not bodies:
             return
@@ -1263,12 +1302,25 @@ class Shell(QObject):
         if "disk" in seen:
             self._count_disk()
         find = next((one for one in finds or () if one.id == self._find), None) if self._find else None
-        feed = Feed(self.state.view, self.state.facts, today=today, doubted=sum(one.wrong == "auto" for one in today), places=self._places_words(), eggs=self._eggs_known(),
+        feed = Feed(self.state.view, self.state.facts, today=today, doubted=sum(one.wrong == "auto" for one in today), places=self._places_words(), eggs=self._eggs_known(), daily_here=self._daily_here(),
                     finds=finds, find=find, shot=self._picture(find) if "one" in seen else None, runs=self.state.index.recent(10 ** 6), run=self._run,
                     disk=self._disk, asking=self._asking, cleaning=self._cleaning, clean=self._clean_answer(), advanced=self.mode.advanced,
-                    changed=p_auto.changed() if "start" in seen and not self.now.stop else (), undo=bool(p_auto.plan().before))
+                    tested=self._tested() if "start" in seen and not self.now.stop else None, guide=self._guide_items() if "newbie" in seen else ())
         for _slot, body in bodies:
             body.feed(feed)
+
+    def _tested(self):
+        """和测过的样子比出来什么。软件设置每一拍都算；这台电脑和游戏设置放到后台问。游戏没连上的先忘掉，连上了重新看。"""
+        from ok import og
+        linked = self.state.facts.link == "on"
+        self._pc = self._pc if linked else None
+        if linked and time.monotonic() - self._pc_at >= ASK_PC_S:
+            def got(looked):
+                self._pc = p_tested.keep(self._pc, looked) if looked is not None else self._pc
+            manager, executor = og.device_manager, self.window.executor
+            if self._later("tested", lambda: p_tested.look(manager, executor), got):
+                self._pc_at = time.monotonic()
+        return p_tested.read(self.state.facts, self._pc, self.state.index.recent(10 ** 6), bool(p_auto.plan().before))
 
     def _today(self) -> tuple:
         """今天的发现，标记变了才重算。"""
@@ -1291,7 +1343,7 @@ class Shell(QObject):
         return self._places[1]
 
     def _eggs_known(self) -> tuple:
-        """知道有蛋、还没捡的：((哪张图, 几处), ...)。跑图路过时认出来的，文件变了、过了换蛋的时候才重新数。"""
+        """知道有蛋、还没捡的：((哪张图, 几处), ...)。跑图路过时认出来的，文件变了、过了换蛋的时候、游戏数据重装过，才重新数。"""
         from src.kibo import data_pack, egg_sightings
         if data_pack.busy():
             return self._eggs[1]
@@ -1299,10 +1351,27 @@ class Shell(QObject):
             stamp = egg_sightings.FILE.stat().st_mtime_ns
         except OSError:
             stamp = 0
-        key = stamp, egg_sightings.week_of(egg_sightings.now())
+        key = stamp, egg_sightings.week_of(egg_sightings.now()), data_pack.changes()
         if key != self._eggs[0]:
-            self._eggs = key, tuple((region, count) for region in place_text.MAPS if (count := len(egg_sightings.todo(region))))
+            self._eggs = key, tuple((region, count) for region in place_text.MAPS if (count := len(egg_sightings.todo(region)))), picked_this_week()
         return self._eggs[1]
+
+    def _daily_here(self) -> bool:
+        """首页那一小块「每天刷新」现在真摆着：在台面上，或者拿成了小窗。被他收起来、换到别的页上的不算。"""
+        block = self.widgets.get("home/daily_home")
+        return block is not None and block.isVisible()
+
+    def day_books(self) -> dict:
+        """「每天刷新」要的几本账，状态机每一拍来拿（ui_state.Raw 里同名的几项）。文件没变、没过凌晨 4 点就不重读；资料正在展开时先用旧的。"""
+        busy, clock, mimic = data_pack.busy(), time.monotonic(), actions.mimic()
+        if not busy and clock - self._ground[0] >= LOOK_S:
+            self._ground = clock, tuple(grounds()), SERVERS.get(game_version.server(), "")
+        key = chest_book.READY, chest_book.stamp(), mimic == "leave"
+        if key != self._chests[0]:
+            self._chests = key, tuple((region, chest_book.tally(region, leave=key[-1])) for region in FULL_ORDER) if chest_book.READY else ()
+        left, took = dict(self._eggs_known()), self._eggs[2]
+        return dict(stock=self._chests[1], nests=tuple((region, left.get(region, 0), took.get(region, 0)) for region in FULL_ORDER if left.get(region) or took.get(region)),
+                    bare=self._ground[1], server=self._ground[2], unpacking=busy, mimic=mimic)
 
     def _finds(self, today: tuple, twins: frozenset):
         """从以前到现在的每一只。以前的在后台读，文件变了再读一遍；还没读出来是 None。"""
@@ -1315,6 +1384,10 @@ class Shell(QObject):
             self._old_at = stamp
         if self._old is None:
             return None
+        store = MapService.instance().kibo_marks
+        if store.version != self._unsure[0]:
+            self._unsure = store.version, p_found.maybes_of(store)
+        today += self._unsure[1]
         if (self._old, today) != self._joined[:2]:
             self._joined = self._old, today, p_found.together(self._old, today, twins)
         return self._joined[2]
@@ -1326,19 +1399,19 @@ class Shell(QObject):
         self._feed()
 
     def _note_wrong(self) -> None:
-        """今天看错了的（他说的、软件后来认定的）写进长期记录，找回来的去掉；他亲手找回来、以前没写过的，补上一条。
-        标记过了凌晨 4 点就清空，不写的话，看错了的明天又算进只数，找回来的整个没了。"""
+        """今天看错了的（他说的、软件后来认定的）写进长期记录，找回来的去掉；他亲手找回来、以前没写过的，补上一条。抓到了、去了没有的也写。
+        标记过了凌晨 4 点就清空，不写的话，看错了的明天又算进只数，找回来的整个没了，昨天抓到了哪几只也看不出来。"""
         store = MapService.instance().kibo_marks
         if store.version == self._wrong[0] or time.monotonic() < self._wrong_at:
             return
         with store.lock:
+            version, wrong, over = store.version, p_stats.wrong_today(store), store.over_today()
             back = {mark["id"]: dict(mark) for mark in store.data["marks"] if mark.get("restored") and mark.get("id")}
-        version, wrong = store.version, p_stats.wrong_today(store)
-        now = *wrong, frozenset(back)
+        now = *wrong, frozenset(back), frozenset(over.items())
 
         def write():
             book = RecordBook()
-            return book.mark_wrong(*wrong) + book.bring_back(back.values())
+            return book.mark_wrong(*wrong) + book.bring_back(back.values()) + book.mark_over(wrong[0], over)
         if now == self._wrong[1] or self._later("wrong", write, self._noted_wrong):
             self._wrong = version, now
 
@@ -1417,6 +1490,58 @@ class Shell(QObject):
                           Press(t("alert.clean_no"), "clean_always", False, "plain"), ok=False)
         self._count_disk(look_at)
 
+    # ---- 要不要匿名参加「大家的统计」 ----
+    def _invite(self) -> None:
+        """跑完一整张图，记下的真够装一包了，在首页说一次。答过、以前点过头的都不再问；记在电脑上，换了游戏号也不重问。问之前什么都不发，编号也不造。"""
+        run = self.state.facts.last
+        if run is None or not run.whole or run.route or run.ended != "done" or self._seen().get(SHARE) is True or not p_stats.may_ask():
+            return
+
+        def got(enough):
+            if enough and self._seen().get(SHARE) is not True:
+                self.note(SHARE, t("alert.share"), t("alert.share_line"), Press(t("alert.share_see"), "share_see", tone="plain"), Press(t("alert.share_join"), "share_join", tone="plain"),
+                          Press(t("alert.share_no"), "share_no", tone="plain"), ok=False)
+        self._later(SHARE, lambda: p_stats.enough(run.day, run.ended_day), got)
+
+    def _invited(self) -> tuple:
+        """那句话现在露不露。只在主窗口的首页，手上没事的时候；正问着旧画面留不留的，等他答完。在别处点过头了就收掉。"""
+        if SHARE in self.notes and not p_stats.may_ask():
+            del self.notes[SHARE]
+        quiet = self.bench.current == "home" and not (self.now.stop or self.now.stopping or self.now.help or "clean" in self.notes)
+        return (self.notes[SHARE],) if quiet and SHARE in self.notes else ()
+
+    def _answered(self) -> None:
+        self.notes.pop(SHARE, None)
+        self.prefs.put(seen={**self._seen(), SHARE: True})
+
+    def _do_share_see(self, _arg) -> None:
+        self._answered()
+        if (block := self._lead("share", 1)) is not None:
+            block.lead(False)
+
+    def _do_share_join(self, _arg) -> None:
+        """点了首页的「参加」不等于点了头：带他到写明会传什么的地方，勾他自己打。"""
+        self._answered()
+        if (block := self._lead("share", 1)) is not None:
+            block.lead(True)
+
+    def _do_share_no(self, told) -> None:
+        """told：他就在那一块上点的，知道在哪，不用再说。"""
+        self._answered()
+        if told is not True:
+            self.toast(t("toast.share_later" if self.mode.advanced else "toast.share_later_simple"))
+
+    def _do_see_share(self, _arg) -> None:
+        """「我同意过的事」里点「传过什么」「去删掉」。"""
+        block = self._lead("share", 1)
+        if block is not None and p_stats.desk().share.sent():
+            block.turn("sent")
+
+    def _do_see_chart(self, _arg) -> None:
+        """大家的概率图，用他自己的浏览器打开。软件自己不去要，参没参加都一样。"""
+        if not QDesktopServices.openUrl(QUrl(stats_cloud.chart())):
+            self.toast(t("toast.no_browser", url=stats_cloud.chart()), "warning")
+
     def _clean(self, asked: tuple) -> None:
         """清掉 asked 那几趟的画面。清之前再数一遍，和当时列出来的不一样就不清，重新问。"""
         root = Path(run_recorder.ROOT).resolve()
@@ -1474,7 +1599,7 @@ class Shell(QObject):
             self.notes.pop("data", None)
             self.refresh()
         else:
-            line = t("alert.data_ahead_line") if data.kind == "ahead" else ""          # 看到的是上次拉起它以前的版本，他可能早就更新了
+            line = t(f"alert.data_{data.kind}_line") if data.kind in ("ahead", "abroad") else ""          # 看到的是上次拉起它以前的版本，他可能早就更新了
             self.note("data", t(f"alert.data_{data.kind}"), line, Press(t("alert.data_see"), "see_block", "about"))
 
     def _data_came(self) -> None:
@@ -1576,6 +1701,14 @@ class Shell(QObject):
         elif self._seen().get("hello") is not True:
             self.prefs.put(seen={**self._seen(), "hello": True})
 
+    def _greet_daily(self) -> None:
+        """升级以后第一次打开，说一声捡蛋也放进「每天刷新」了；宝箱开通的那一版再说一次。第一次装的人本来就看得到，不说。"""
+        for key, words, on in (("daily", "toast.daily_new", True), ("chest", "toast.daily_chest", chest_book.READY and game_version.server() not in SERVERS)):
+            if on and self._seen().get(key) is not True:
+                self.prefs.put(seen={**self._seen(), key: True})
+                if self.state.index.ran_before:
+                    self.toast(t(words))
+
     def _app_state(self, state) -> None:
         """你不在的时候跑完了、发现了什么，回来时说一声。"""
         if state != Qt.ApplicationState.ApplicationActive:
@@ -1587,14 +1720,24 @@ class Shell(QObject):
             self.note("away", words, "", Press(t("away.see"), "see_away"))
 
     # ---- 按钮 ----
-    def do(self, press: Press) -> None:
-        """按下 View 里的一个按钮。actions 管的交给它，其余是下面的 _do_xxx，名字就是 press.do。"""
-        refused = actions.press(press, self.window)
+    def do(self, press: Press, ticket: str | dict | None = None, asked: bool = False) -> None:
+        """按下 View 里的一个按钮。actions 管的交给它，其余是下面的 _do_xxx，名字就是 press.do。ticket 是看过用卡清单以后拿到的，asked 是没有地方先问，见 actions。"""
+        refused = actions.press(press, self.window, ticket, asked)
         if refused is None:
             getattr(self, f"_do_{press.do}")(press.arg)
+        elif refused == "tested":
+            self._show_tested(press, ticket)
+        elif press.do in ("do_daily", "look_again") and (refused == "cards" or refused.startswith("first_")):
+            self._ask_daily(press, refused)
+        elif refused == "cards":
+            self._show_cards(press)
+        elif refused == "nothing":
+            self.state.tick()                                # 说为什么以前，先照刚变过的账看一眼
+            name, want, _again = actions.order_of(press)
+            self.toast(nothing_words(self.state.facts, name, want), "warning")
         elif refused:
             self._refused(refused)
-        elif press.do in ("start_run", "resume_run") and "risk" not in self.state.facts.setup:
+        elif press.do in ("start_run", "resume_run", "do_daily", "look_again") and "risk" not in self.state.facts.setup:
             self._setup(risk=True)                          # 三步走完了，以后打开直接是「准备好了」。风险勾本身永远看任务设置
         self.state.tick()
         self.refresh()
@@ -1606,12 +1749,195 @@ class Shell(QObject):
         elif why == "hotkey":
             self.toast(t("start.hotkey_need_note", key=self.state.facts.hotkey) if self.state.facts.hotkey else t("state.need.hotkey_none"), "warning")
             self._do_pick_hotkey(None)
+        elif why == "admin":                                # 清单里那一行带着「用管理员身份重开」
+            self._pc = replace(old := self._pc or p_tested.Looked({}, "", {}), pc={**old.pc, "child": False, "higher": True})
+            start = self._lead("start")
+            if isinstance(start, StartPanel):
+                if start.tiny:
+                    self._do_enlarge(start)
+                self._feed()
+            if not isinstance(start, StartPanel) or not start.open_tested():
+                self.toast(tested.STOPS["p.admin"], "warning")
         elif why == "first":                                # 「让软件去捡蛋」那次点头后来收回了，再去地图上点一次，那里会先问
             self._take_to(self.widgets.get("map"))
             self.toast(t("state.egg.ask"), "warning")
-        elif words := {"soon": t("toast.wait_a_sec"), "busy": t("toast.one_only"), "none": t("toast.not_ready"),
+        elif words := {"wait": t("daily.wait"), "soon": t("toast.wait_a_sec"), "busy": t("toast.one_only"), "none": t("toast.not_ready"),
                        "owner": t("toast.remote"), "update": t("set.updating"), "day": t("toast.new_day")}.get(why):
             self.toast(words, "warning")
+
+    def _ask_daily(self, press: Press, why: str) -> None:
+        """「每天刷新」的那一趟还差他点头，什么都没开始：翻到那一页，一样一样问出来。首页、状态条、小窗、重连以后按的都到这里。"""
+        block = self._lead("daily")
+        if not isinstance(block, DailyPanel):               # 那一页没造出来，没有地方问
+            self.toast(t("state.egg.ask" if why == "first_egg" else "state.chest.ask" if why == "first_chest" else "toast.not_ready"), "warning")
+            return
+        self._feed()                                        # 刚翻到的那一页，先让它有东西可画
+        block.begin(press)
+
+    def _do_daily_go(self, arg) -> None:
+        """该问的都答过了。用卡的清单这一刻再列一遍，和他看到的不一样就不算，重新给他看。凭证只在这里、在他点了同意以后才拿。"""
+        press, answers = arg
+        if any(offer is not None and cards_for(kind)[0] != offer for kind, offer in answers.items()):
+            self.widgets["daily"].begin(press, t("cards.changed"))
+            return
+        from src.kibo import capture_plan
+        self.do(press, {kind: capture_plan.agree(offer) if offer is not None else "" for kind, offer in answers.items()})
+
+    # ---- 和测过的不一样、有人跑坏过的，要他自己对的：开始之前先问 ----
+    def _show_tested(self, press: Press | None, ticket=None) -> None:
+        """摊在「开始跑图」那一块里。什么都还没开始，答完了照同一个 press 再来一次；空的 press 是他自己要再对一遍。没有地方摊，就不问了：任务开跑时自己还会看一次。"""
+        start = self._lead("start")
+        if not isinstance(start, StartPanel):
+            if press is not None:
+                self.do(press, "" if ticket == "" else None, asked=True)
+            return
+        if start.tiny:
+            self._do_enlarge(start)
+        self._feed()                                        # 刚翻到的那一页，先让它有东西可画
+        if self._asker is not None and self._asker is not start and isValid(self._asker):
+            self._asker.drop_ask()                          # 别的页上那一份也摊着的，只留眼前这份
+        self._asker = start
+        rows, lang = actions.to_ask(press.do in p_tested.OWN) if press is not None else ((), self._sheet_lang())
+        start.show_ask(press, rows, lang)
+
+    def check_first(self, again) -> None:
+        """别的页上开始的（大地图上的「去这里」「去捡蛋」「飞这条」、反复打奇波）：先请他自己对那三样，对过了接着做 again。"""
+        self.do(Press("", "check_first", again))
+
+    @staticmethod
+    def _sheet_lang() -> str:
+        from ok import og
+        return p_tested.tongue(og.device_manager) or "zh-CN"
+
+    def _keep_asked(self) -> None:
+        """摊着的时候他在别处改了设置、换了在哪里跑：不用问了的收起来，变了的换成新的。"""
+        start = self._asker
+        if start is None or not isValid(start) or start.opened != "ask":
+            self._asker = None
+            return
+        press, rows, lang = start.asking
+        now = actions.to_ask(press.do in p_tested.OWN) if press is not None else (rows, lang)
+        if not any(now):
+            start.drop_ask()
+        elif now[0] != rows or not rows and now[1] != lang:
+            start.show_ask(press, *now)
+
+    def _mind_sheet(self) -> None:
+        """对过了还是叫不出坐骑、认不出位置停下来的：白对了，下次再请他对。只在刚停下的那一拍作废，不然他重新对过的又没了。"""
+        ended = getattr(self.state.facts, "ending", "")
+        if ended != self._ended and ended in ("help:mount", "help:lost"):
+            tested.notes().uncheck(account.at().tag)
+        self._ended = ended
+
+    def _answer(self, press: Press | None) -> None:
+        if self._asker is not None and isValid(self._asker):
+            self._asker.drop_ask()
+        self._asker = None
+        if press is not None:
+            self.do(press)
+
+    def _same_asked(self, press, rows) -> bool:
+        """离上一拍的这一会儿也可能变了：和他看到的不一样就不算，换上新的给他重看。"""
+        self._keep_asked()
+        return self._asker is not None and self._asker.asking is not None and self._asker.asking[:2] == (press, rows)
+
+    def _do_ask_put(self, arg) -> None:
+        if self._same_asked(*arg):
+            press, rows = arg
+            self._do_put_tested({key: value for row in rows for key, value in row.put.items()})
+            self._answer(press)
+
+    def _do_ask_keep(self, arg) -> None:
+        if self._same_asked(*arg):
+            press, rows = arg
+            tested.notes().add("asked", rows)
+            self._answer(press)
+
+    def _do_sheet_done(self, press) -> None:
+        """他说三样都对过了。只有他亲手点才走到这里。"""
+        tested.notes().check(account.at().tag)
+        self._answer(press)
+
+    def _do_see_sheet(self, _arg) -> None:
+        self._show_tested(None)
+
+    def _do_check_first(self, again) -> None:
+        if actions.to_ask(own=False)[1] and isinstance(self.start, StartPanel):
+            self._show_tested(Press("", "check_first", again))
+        else:
+            again()
+
+    def _do_see_tested(self, _arg) -> None:
+        """点开了清单。里头有要在游戏里改的，下次开始重看一遍：不然他改好了，这里还一直写着不一样。"""
+        told = p_tested.read(self.state.facts, self._pc, self.state.index.recent(10 ** 6), False)
+        if told is not None and told.again and any(row.id.startswith("g.") for row in told.rows):
+            tested.notes().look_again(True)
+
+    def _do_ok_tested(self, rows) -> None:
+        """知道了：同样的值以后不再亮。要重看一遍的照样重看：清单上写着「改好直接点开始，软件会再看一遍」，能收起它的只有这一个钮。任务看完自己会清。"""
+        tested.notes().add("known", rows)
+
+    def _do_put_tested(self, values) -> None:
+        """换成测过的：只写这几个键，能撤销。一行一行点的攒在一起撤销，早先记下的才是他原来的。跑着的时候先记下，停了再写。"""
+        plan = p_auto.plan()
+        plan.put(values, before={key: plan.get(key) for key in values} | plan.before)
+
+    # ---- 用卡的清单：路上会去抓的，开始之前先给他看 ----
+    def _show_cards(self, press: Press) -> None:
+        """摊在「开始跑图」那一块里。什么都还没开始，点完了照同一个 press 再来一次。"""
+        if p_auto.no_ground():                              # 哪张图都落不了地，一张卡都用不上，不拿清单烦他。为什么抓不了，那一块上写着
+            self.do(press, "")
+            return
+        start = self._lead("start")
+        if not isinstance(start, StartPanel):               # 没有地方摊给他看，就当没点头
+            self.do(press, "")
+            return
+        if start.tiny:
+            self._do_enlarge(start)
+        self._feed()                                        # 刚翻到的那一页，先让它有东西可画
+        if self._cards is not None and self._cards is not start and isValid(self._cards):
+            self._cards.drop_cards()                        # 别的页上那一份也摊着的，只留眼前这份
+        self._cards = start
+        start.show_cards(press, *self._offer())
+
+    def _offer(self) -> tuple:
+        """照现在的设置、名单、账列一份：(清单, "")。列不出来是 (None, 为什么)。"""
+        from src.kibo import capture_plan as plan
+        try:
+            return plan.offer(t("cards.who"), None, plan.rules(self._task(ROUTE).config), plan.Book(), kibos=plan.MOST_DAY), ""
+        except plan.Refused as error:
+            return None, str(error)
+
+    def _keep_cards(self) -> None:
+        """摊着的时候设置、名单、账变了，照新的重列，不能让他照旧的点头。改成不去抓了的，收起来。"""
+        start = self._cards
+        if start is None or not isValid(start) or start.opened != "cards":
+            self._cards = None
+        elif not actions.wants_cards(self._task(ROUTE)):
+            start.drop_cards()
+        elif (now := self._offer()) != (start.listed, start.refused):
+            start.show_cards(start.wanted, *now)
+
+    def _do_cards_yes(self, arg) -> None:
+        """本人看完清单点了同意。只有这里换得到凭证。"""
+        press, offer = arg
+        self._keep_cards()                                  # 离上一拍的这一会儿也可能变了
+        if self._cards is not None and self._cards.listed == offer:
+            from src.kibo import capture_plan
+            self._begin_with(press, capture_plan.agree(offer))
+
+    def _do_cards_only(self, press) -> None:
+        self._begin_with(press, "")
+
+    def _begin_with(self, press: Press, ticket: str) -> None:
+        if self._cards is not None:
+            self._cards.drop_cards()
+            self._cards = None
+        self.do(press, ticket)
+
+    def _do_cards_change(self, _arg) -> None:
+        """去改名单、改张数。简易的左栏里没有那一页，也直接翻过去，不替人换模式。清单先留着，改了它自己会变。"""
+        self._lead("catchset", 1)
 
     def stop(self) -> None:
         """停止。状态条、小窗、右下角图标和停止键，走的都是同一个 stop_all。上面写着「马上放手」的，就马上。"""
@@ -1779,23 +2105,189 @@ class Shell(QObject):
         self._come()
         self.open_connection()
 
+    def _in_hand(self) -> bool:
+        """正在做事的说一句先停下。换桌面、重开软件都会把手上这一趟弄没。"""
+        if busy := bool(self.now.stop) or any(one.enabled for one in getattr(self.window.executor, "onetime_tasks", ())):
+            self.toast(t("start.where_busy"), "warning")
+        return busy
+
     def _do_set_where(self, where) -> None:
         """在后台跑，还是用我现在的桌面。换的是框架的截图方式，操作方式它自己跟着换。跑着、接口开着时换不了。"""
         from ok import og
-        manager, executor, plan = og.device_manager, self.window.executor, p_auto.plan()
-        if self.now.stop or any(one.enabled for one in executor.onetime_tasks):
-            self.toast(t("start.where_busy"), "warning")
+        if self._in_hand():
             return
+        manager, plan = og.device_manager, p_auto.plan()
+        was, more = manager.uses_child_session() is True, {}
         if where == "back":
             if why := child_apps.allow_desktop():           # 选的时候就说，别等点了开始再干等
                 self.toast(t(f"start.back_{why}"), "warning")
                 return
             manager.set_capture(actions.BACK)
-        elif manager.uses_child_session():
-            manager.set_capture(next(name for name in manager.available_capture_methods({"device": "windows"}) if name != actions.BACK))
+            if not was and self._steps().get("desk") is None:                  # 头一次换成后台，那几步要摆出来
+                more = {"desk": False}
+        elif was:
+            if not self.state.facts.desk_new and self._steps().get("desk") is None:                  # 早就在后台跑的，换走再换回来不从头来
+                more = {"desk": True}
+            self._own_desktop(manager)
+            if self.state.facts.desk.live:
+                self.toast(t("child.still_toast"))
         if not self.state.facts.ran_before and "where" not in self.state.facts.setup and plan.get(actions.MAP) == plan.default(actions.MAP):
             plan.put({actions.MAP: ui_state.FIRST_MAP})     # 第一次先跑短的那张，首页上写着，也能换
-        self._setup(where=where)
+        self._setup(where=where, **more)
+
+    @staticmethod
+    def _own_desktop(manager) -> None:
+        manager.set_capture(next(name for name in manager.available_capture_methods({"device": "windows"}) if name != actions.BACK))
+
+    # ---- 头一次在后台跑 ----
+    def _mind_desk(self) -> None:
+        """跟着拍子看：四步都好了记下来，以后不再摆；自己的桌面上开没开着游戏；里面的游戏开了，替他把认位置开起来，不然最后一步永远打不上勾。"""
+        facts, tab = self.state.facts, getattr(self.window, "child_session_tab", None)
+        if facts is not None and facts.phase in ("boot", "run") and not facts.asks and self._steps().get("hands") is True:
+            # 替他关掉的「仅查看」，跑起来就替他打开：鼠标划过画面会碰到游戏。关了软件再开也记着。只是开着 AI 通道、停着等他动手的，不收回来
+            if (switch := getattr(tab, "view_only_switch", None)) is not None:
+                switch.setChecked(True)
+            self._setup(hands=False)
+        self._mind_own()
+        self._mind_apart()
+        if facts is None or not facts.desk_new:
+            return
+        if facts.phase == "run" or all(step.done for step in ui_state.desk_steps(facts)):
+            self._setup(desk=True)
+            return
+        shown = self._steps_shown()
+        if shown and facts.desk.stage in ("password", "saved") and callable(quiet := getattr(tab, "_clear_error_toast", None)):
+            quiet()                                         # 眼前就写着怎么办了，框架自己弹的那条就不用了。没摆在眼前的留着，那条上有「填密码」
+        if not facts.desk.game:
+            self._located = False
+            if facts.desk.stage == "in" or shown and not facts.desk.stage:          # 正要他在里面开游戏，或者正要登录
+                self._look_here()
+        elif not self._located and MapService.running() is None:
+            self._located = True
+            MapService.ensure_running(timeout=0)
+
+    def _mind_apart(self) -> None:
+        """选了在后台跑、软件这边没有游戏：看一眼游戏是不是开在他自己的桌面上了。正在跑、正在开的时候不看。"""
+        facts, clock = self.state.facts, time.monotonic()
+        if facts is None or facts.where != "back" or facts.phase != "idle" or facts.link != "none":
+            desk.HERE.apart = False
+            return
+        if clock - self._parted < desk.APART_S:
+            return
+        self._parted = clock
+        from src.kibo import game_launcher
+
+        def done(got):
+            if got and not desk.HERE.apart:
+                logger.info("选了在后台跑，后台桌面里没有游戏，游戏开在用户自己的桌面上")
+            desk.HERE.apart = bool(got)
+        self._later("看游戏开在哪边", game_launcher.only_on_own_desktop, done)
+
+    def _mind_own(self) -> None:
+        """用自己的桌面、还没跑过图的，走到第 2 步或者准备好了：替他把认位置开起来，小地图对不对才看得出来。只看画面；同一次打开软件只开一次，开了不关，和地图页一样。"""
+        facts, view = self.state.facts, self.state.view
+        if (self._located_here or facts is None or facts.where != "desk" or facts.link != "on" or facts.ran_before or facts.phase != "idle"
+                or not (view.id == "ready" or view.id == "first" and view.step > 1)):
+            return
+        self._located_here = True
+        if MapService.running() is None:
+            MapService.ensure_running(timeout=0)
+
+    @Slot()
+    def _key_heard(self) -> None:
+        """请他试按停止键的时候收到了。有事在做的时候按，是真的要停，不算试。"""
+        if self.state.view.try_key == "ask" and not self.now.stop:
+            self._setup(key=self.state.facts.hotkey)
+            self.state.tick()
+
+    def _do_look_game(self, _arg) -> None:
+        """他说游戏打开了：请框架再找一眼窗口，它自己放在后台找。还没有的，说一声没看到。"""
+        from ok import og
+        og.device_manager.refresh()
+        QTimer.singleShot(LOOKED_MS, self, self.state.looked)
+
+    def _do_see_today(self, _arg) -> None:
+        self._lead("history")
+        self._turn_over()
+
+    def _steps_shown(self) -> bool:
+        """头一次那几步，现在是不是就摆在他眼前。"""
+        return self.guide is not None and self.guide.isVisible() and self.guide.page is not None and bool(self.guide.page.todo) or (
+            self.start is not None and self.start.isVisible() and self.start.view is not None and bool(self.start.view.todo))
+
+    def _look_here(self, again: bool = False) -> None:
+        """看一眼他自己的桌面上开没开着游戏。要数一遍所有程序，放后台。"""
+        from ok import og
+        clock = time.monotonic()
+        if not again and clock - self._looked < desk.LOOK_S:
+            return
+        self._looked, manager = clock, og.device_manager
+
+        def done(own):
+            desk.HERE.own = own or ""
+        self._later("看自己的桌面", lambda: desk.look_here(manager), done)
+
+    def _desk_tab(self, signing: bool = False):
+        """带他去「后台桌面」那一页。signing：要登录了，先把画面露出来。"""
+        tab = self.widgets.get("screen")
+        self._take_to(tab)
+        if signing and self.guide is not None:
+            self.guide.open_up()
+        return tab
+
+    def _do_see_desk(self, _arg) -> None:
+        self._desk_tab()
+
+    def _do_go_home(self, _arg) -> None:
+        self.go("home")
+
+    def _do_home_desk(self, _arg) -> None:
+        """用自己现在的桌面，回首页。正在做事换不了的，留在原地，那句话已经弹出来了。"""
+        if self.state.facts.where != "desk":
+            self._do_set_where("desk")
+            self.state.tick()
+        if self.state.facts.where == "desk":
+            self.go("home")
+
+    def _do_desk_allow(self, _arg) -> None:
+        if why := child_apps.allow_desktop():
+            self.toast(t(f"start.back_{why}"), "warning")
+        if (tab := self.widgets.get("screen")) is not None:
+            tab.refresh()
+
+    def _do_desk_login(self, how) -> None:
+        """how 是 blank：存着的密码不管用，先忘掉，这回不带密码。"""
+        tab = self._desk_tab(signing=True)
+        if how == "blank":
+            tab.forget_password()
+        tab.start_session()
+
+    def _do_desk_password(self, _arg) -> None:
+        """要他填一次密码。存着的那个进不去的先忘掉，不然又拿它去登录：错几次，Windows 会把账号锁上一阵。"""
+        tab = self._desk_tab(signing=True)
+        if self.state.facts.desk.stage == "saved":
+            tab.forget_password()
+        tab.start_session(ask_password=True)
+
+    def _do_desk_hands(self, _arg) -> None:
+        """他要自己动手：带到那一页，把「仅查看」关掉，鼠标才点得进画面。他自己又拨过的，就归他管了。"""
+        switch = getattr(self._desk_tab(), "view_only_switch", None)
+        if switch is not None and switch.isChecked():
+            switch.setChecked(False)
+            self._setup(hands=True)
+            switch.toggled.connect(lambda _on: self._setup(hands=False), Qt.ConnectionType.SingleShotConnection)
+
+    def _do_desk_check(self, _arg) -> None:
+        desk.HERE.own = ""
+        self._look_here(again=True)
+
+    def _do_desk_helper(self, _arg) -> None:
+        """再起一次后台桌面里的助手，和那一页上的「再试一次」是同一条路。"""
+        from src.ui.ok_patches import _try_again
+        _try_again(self._desk_tab())
+
+    def _do_desk_done(self, _arg) -> None:
+        self._setup(desk=True)
 
     def _do_set_risk(self, on) -> None:
         """只有用户亲手点那个框才走到这里。"""
@@ -1825,22 +2317,27 @@ class Shell(QObject):
         self._come()
         self.window.goto_global_config(HotkeyPanel.KEY)
 
-    def _do_reset_plan(self, controls) -> None:
-        """自动跑图的设置改回默认。controls 是列出来的哪几项，p_auto.Control。"""
-        p_auto.plan().reset(controls)
-
     def _do_undo_plan(self, _arg) -> None:
         p_auto.plan().take_back()
 
     def _setup(self, **steps) -> None:
-        old = self.prefs.data.get("setup")
-        self.prefs.put(setup={**(old if isinstance(old, dict) else {}), **steps})
+        self.prefs.put(setup={**self._steps(), **steps})
+
+    def _steps(self) -> dict:
+        return old if isinstance(old := self.prefs.data.get("setup"), dict) else {}
 
     def _do_game_done(self, _arg) -> None:
+        tested.notes().check(account.at().tag)              # 第 2 步就是那张单子，点开始的时候不再问一遍
         self._setup(game=True)
 
     def _do_first_back(self, _arg) -> None:
-        self._setup(**({"game": False} if self.state.facts.setup >= {"where", "game"} else {"where": None}))
+        if self.state.facts.setup >= {"where", "game"}:
+            self._setup(game=False)
+            return
+        from ok import og
+        if og.device_manager.uses_child_session() is True:          # 退回「还没选」：不换回来的话，下次打开软件会自己去开后台桌面
+            self._own_desktop(og.device_manager)
+        self._setup(where=None)
 
     def _turn_over(self) -> None:
         """刚结束的那一趟翻篇。要人帮忙的不翻：他还要回来点「好了，接着跑」。世界等级没调回去的也不翻，留到他点「知道了」。"""
@@ -1877,6 +2374,20 @@ class Shell(QObject):
     def _do_see_block(self, key: str) -> None:
         """带人去看某一块。"""
         self._lead(key, 1)
+
+    def _do_see_day_chests(self, region: str) -> None:
+        """「每天刷新」里的「看在哪」：大地图上画出每日宝箱。只是看，什么都不开始。"""
+        page = self.widgets.get("map")
+        if page is not None and chest_book.READY:
+            self._take_to(page)
+            page.show_day_chests(region)
+
+    def _do_see_chests(self, arg) -> None:
+        """「小工具」里的「在地图上看」：arg 是 (哪张图, 哪几种宝箱)。"""
+        page = self.widgets.get("map")
+        if page is not None:
+            self._take_to(page)
+            page.open_chests(*arg)
 
     def _do_see_accounts(self, _arg) -> None:
         """设置里「用过的游戏号」，在「更新和关于」那一块的下半截。只用过一个号的没有这一处，就停在那一块。"""
@@ -1953,8 +2464,12 @@ class Shell(QObject):
         self._take_to(page)
         if one is not None:
             mark, today = {"region": one.region, "x": one.x, "y": one.y}, ui_state.day_of(datetime.now(BEIJING))
-            gone = getattr(one, "wrong", "") or getattr(one, "day", today) != today          # 每天 4 点换一批，以前的已经没了；看错的本来就没有
-            page._focus_mark(mark, "") if gone else page._focus_mark(mark)
+            gone = getattr(one, "wrong", "") or getattr(one, "over", False) or getattr(one, "day", today) != today          # 每天 4 点换一批，以前的已经没了；标过不在了的也是；看错的本来就没有
+            if getattr(one, "maybe", False):
+                page.hint_toggle.setChecked(True)               # 问号被他关着的话，跳过去什么都没有
+                page._focus_mark(mark, "那只没看清的奇波")
+            else:
+                page._focus_mark(mark, "") if gone else page._focus_mark(mark)
         else:
             page.focus_today()
 
@@ -1968,22 +2483,30 @@ class Shell(QObject):
     def _do_ok_tier(self, region) -> None:
         self.state.forget_tier(region)
 
+    def _do_ok_pad(self, _arg) -> None:
+        self.state.ok_pad()
+
     def _do_ok_still(self, _arg) -> None:
         self.state.ok_still()
 
     def _do_reconnect(self, seg) -> None:
-        """重连后台桌面再接着跑。开始跑图时本来就会先连，要输密码的话在那一页上问。seg 是第几段；去捡蛋的是哪张图；hunt 是反复打奇波，goto 是去一个地方。"""
+        """重连后台桌面再接着跑。开始跑图时本来就会先连，要输密码的话在那一页上问。seg 是第几段；去捡蛋的是哪张图；hunt 是反复打奇波，goto 是去一个地方；
+        ("daily", 做哪张图, 勾着的几样…) 是从「每天刷新」开始的，照当时的账接着做；开头是 "again" 的是「再跑一遍」「再去看看」。"""
         from src.kibo import helpers_alive
         if helpers_alive.KEEPER.failed:                     # 截图助手起过两次没起来，在等人点头：点了这一下就算，和「后台桌面」页上的「再试一次」一样
             helpers_alive.KEEPER.again()
         self._take_to(self.widgets.get("screen"))
+        if isinstance(seg, tuple):
+            self.do(Press("", "look_again" if seg[0] == "again" else "do_daily", seg[1:]))
+            return
         if again := {"hunt": "hunt_again", "goto": "go_again"}.get(seg):
             self.do(Press("", again))
             return
         self.do(Press("", "fetch_eggs" if isinstance(seg, str) else "resume_run", seg) if seg else Press("", "start_run"))
 
     def _do_restart_admin(self, _arg) -> None:
-        communicate.restart_admin.emit()
+        if not self._in_hand():
+            communicate.restart_admin.emit()
 
     def _do_watch_on(self, _arg) -> None:
         why = watch.shared().start()
@@ -1996,15 +2519,17 @@ class Shell(QObject):
     def _do_go_help(self, _arg) -> None:
         self.open_card()
 
-    def _do_start_hunt(self, order) -> None:
+    def _do_start_hunt(self, order, ask: bool = True) -> None:
         """反复打奇波，照单子开始，空的就照上次那一张。和跑图、捡蛋走的是同一条路。单子哪里不对，流程那边写得最清楚，原样写在单子那一页上。"""
         try:
-            why = actions.hunt(self.window, **order)
+            why = actions.hunt(self.window, ask=ask, **order)
         except ValueError as error:
             why = ""
             self._show_order(str(error))
         if why in ("first", "risk"):                        # 点头、风险勾后来收回了：单子那一页上自己会先问、先让人勾
             self._show_order("")
+        elif why == "tested":
+            self.check_first(lambda: self._do_start_hunt(order, ask=False))
         elif why:
             self._refused(why)
 
@@ -2020,18 +2545,18 @@ class Shell(QObject):
             return
         region = order.region
         left = p_hunt.left_of(self._today()[0], region) if order.tiers else frozenset()
-        if why := p_hunt.barred(region, self.state.facts, p_hunt.grounds())[0]:
+        if why := p_hunt.barred(region, self.state.facts, p_hunt.grounds())[0] or p_hunt.unfit(order.special == "capture")[0]:
             self.toast(why, "warning") if hunting.on(self.state.facts) else self._show_order(why)
         elif left <= hunting.passed:
             self._do_start_hunt({})
         else:
             self._ask_left(region, left)
 
-    def _do_go_again(self, _arg) -> None:
+    def _do_go_again(self, _arg, ask: bool = True) -> None:
         """再去刚才那一处。要去哪读不出来的，带他回大地图上再点一次。"""
         from src.kibo import goto
         try:
-            why = actions.go_to(goto.read_order(), self.window)
+            why = actions.go_to(goto.read_order(), self.window, ask=ask)
         except ValueError:
             self._take_to(self.widgets.get("map"))
             self.toast(t("state.goto.lost"), "warning")
@@ -2039,7 +2564,9 @@ class Shell(QObject):
         except OSError:
             self.toast(t("hunt.not_kept"), "warning")
             return
-        if why:
+        if why == "tested":
+            self.check_first(lambda: self._do_go_again(None, ask=False))
+        elif why:
             self._refused(why)
 
     def _ask_left(self, region: str, left: frozenset) -> None:
@@ -2069,10 +2596,11 @@ class Shell(QObject):
 
     def _do_pack(self, pictures) -> None:
         """打包发给作者。和「遇到问题」那一块用同一份 pack：先抹掉私人信息，只存进「下载」并打开它，不替人发出去。"""
-        from src.ui.panels.p_help import pack
+        from src.ui.panels.p_help import pack, report, version
+        words, page = report(self.state.facts, self.state.view, version()), self.bench.current          # 首页写着什么，照点的这一刻
 
-        def got(path):
-            self.toast(t("help.pack_failed" if path is None else "help.pack_done"), "danger" if path is None else "success")
+        def got(packed):
+            self.toast(t("help.pack_failed"), "danger") if packed is None else self._packed(packed, words, page)
         if self._later("pack", lambda: pack(pictures is True), got):
             self.toast(t("toast.packing"))
 
@@ -2096,6 +2624,15 @@ class Shell(QObject):
 
     def _do_back_find(self, id) -> None:
         self._after_mark(MapService.instance().kibo_marks.restore(id), "found.back_done")
+
+    def _do_caught_find(self, id) -> None:
+        self._after_mark(MapService.instance().kibo_marks.say(id, "caught"), "found.caught_done")
+
+    def _do_away_find(self, id) -> None:
+        self._after_mark(MapService.instance().kibo_marks.say(id, "away"), "found.away_done")
+
+    def _do_here_find(self, id) -> None:
+        self._after_mark(MapService.instance().kibo_marks.say(id, ""), "found.here_done")
 
     def _after_mark(self, done: bool, words: str) -> None:
         self.toast(t(words if done else "found.gone_today"), "neutral" if done else "warning")
@@ -2158,8 +2695,9 @@ class Shell(QObject):
             self._clean(self._disk.old)
 
     def _do_see_place(self, one) -> None:
+        """提醒条上的「在地图上看」：看哪只收哪只，还有别的，下一拍接着说。"""
         self._see_map(one)
-        self.state.ok_found(tuple(found.id for found in self.state.facts.fresh))
+        self.state.ok_found((one.id,))
 
     def _do_ok_found(self, ids) -> None:
         self.state.ok_found(ids)

@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from threading import Event, Lock, Thread, current_thread
 
 LIMIT_SECONDS = 180.0
+ASLEEP_SECONDS = 30.0      # 平时 5 秒查一次。两次隔了这么久，是整台电脑停过（睡眠、卡死），不是跑图没动
 _log = logging.getLogger(__name__)
 MESSAGE = ("跑图已经 {seconds:.0f} 秒没有任何进展，已自动松开按键并停止。"
            "多半是游戏弹出了窗口或画面卡住了。请看一眼游戏，回到大世界后重新点「开始跑图」。")
@@ -42,11 +43,12 @@ def control_turn(task):
 
 
 class StallWatch:
-    def __init__(self, on_stall, *, paused=lambda: False, limit=LIMIT_SECONDS, clock=time.monotonic):
+    def __init__(self, on_stall, *, paused=lambda: False, limit=LIMIT_SECONDS, clock=time.monotonic, look=lambda: None):
         self.on_stall, self.paused, self.limit, self.clock = on_stall, paused, float(limit), clock
+        self.look = look                       # 每次检查以前叫一声：主线程卡在一步里的时候，由这条线替它说话
         if not math.isfinite(self.limit) or self.limit <= 0:
             raise ValueError("看门狗等待时间必须为正数")
-        self.last = clock()
+        self.last = self._checked = clock()
         self.fired = False
         self.reason = ""
         self._motion = self._origin = None
@@ -55,7 +57,9 @@ class StallWatch:
         self._thread = None
 
     def beat(self) -> None:
-        """普通状态和日志仅证明任务线程还在响应。"""
+        """普通状态和日志仅证明任务线程还在响应。看门狗自己这条线说的话不算。"""
+        if current_thread() is self._thread:
+            return
         with self._lock:
             self.last = self.clock()
 
@@ -112,6 +116,18 @@ class StallWatch:
         self.on_stall(idle)
         return True
 
+    def tick(self) -> bool:
+        """定时检查走这里。离上次隔得太久，就当电脑停过：停着的时间不算，从现在重新计时。"""
+        with self._lock:
+            now = self.clock()
+            gap, self._checked = now - self._checked, now
+            if gap >= ASLEEP_SECONDS:
+                self.last = now
+                self._motion = self._origin = None
+        if gap >= ASLEEP_SECONDS:
+            _log.warning("电脑刚才停了 %s，重新开始计时", f"{gap / 60:.0f} 分钟" if gap >= 60 else f"{gap:.0f} 秒")
+        return self.check()
+
     def start(self, interval=5.0) -> "StallWatch":
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("看门狗检查间隔必须为正数")
@@ -119,7 +135,11 @@ class StallWatch:
         def loop():
             while not self._stop.wait(interval):
                 try:
-                    if self.check():
+                    self.look()
+                except Exception:
+                    _log.exception("停着的时候没能说清在等什么")
+                try:
+                    if self.tick():
                         return
                 except Exception:
                     _log.exception("跑图看门狗检查或停止回调异常")
@@ -127,10 +147,14 @@ class StallWatch:
                         return
         with self._lock:
             if self._thread is None and not self.fired and not self.stopped:
-                self.last = self.clock()
+                self.last = self._checked = self.clock()
                 self._thread = Thread(target=loop, name="KiboStallWatch", daemon=True)
                 self._thread.start()
         return self
+
+    def wait_stopped(self, seconds) -> bool:
+        """最多等这么久，任务退出来了返回真。"""
+        return self._stop.wait(seconds)
 
     def stop(self) -> None:
         with self._lock:

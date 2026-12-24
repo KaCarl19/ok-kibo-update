@@ -7,7 +7,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from bsm import assets
-from r18_fixtures import POINT, SVG, image_bytes, poi_bytes
+from r18_fixtures import image_bytes
+
+VILLAGE = "native/tex_minimap_200000.webp"
 
 
 class AssetTests(unittest.TestCase):
@@ -35,16 +37,28 @@ class AssetTests(unittest.TestCase):
         self.write("tiles/xysg/-1_-1.png.404")
         self.write("tiles/xysg/0_0.png.404")
         self.write("tiles/xysg/1_1.png.part")
-        self.write("poi/tc-100000.js", poi_bytes([POINT]))
-        self.write("poi/icons/boss.svg", SVG)
         summary = assets.missing_assets(self.root)
         self.assertEqual(summary["tiles"]["xysg"],
                          {"present": 1, "expected": 1024, "marked": 1, "missing": 1022})
         self.assertEqual(summary["tiles"]["fls"]["missing"], 1024)
-        self.assertEqual(summary["poi"]["present"], 2)
-        self.assertEqual(summary["poi"]["expected"], 24)
-        self.assertIn("tc-101000.js", summary["poi"]["missing"])
-        self.assertNotIn("icons/boss.svg", summary["poi"]["missing"])
+        self.assertEqual(summary["poi"], {"present": 0, "expected": 1, "missing": [VILLAGE]})
+        self.write(VILLAGE, image_bytes((2048, 2048), "WEBP"))
+        self.assertEqual(assets.missing_assets(self.root)["poi"], {"present": 1, "expected": 1, "missing": []})
+
+    def test_what_is_shipped_is_complete(self):
+        """点位拿掉以后，老窗口不能一打开就说缺素材，也不能自己去原站下回来。"""
+        with patch.object(assets, "TILE_REGIONS", ()), patch.object(assets, "urlopen") as network:
+            self.assertEqual(assets.missing_assets()["poi"]["missing"], [])
+            self.assertEqual(assets.download_all(lambda *_: None, self.stop, regions=()), 0)
+        network.assert_not_called()
+
+    def test_nothing_of_the_website_is_asked_for(self):
+        """缺点位、缺轮廓都不去原站下：只剩夏露露村那张底图。"""
+        asked = []
+        with patch.object(assets, "urlopen", side_effect=lambda url, **_: asked.append(url) or BytesIO(image_bytes((2048, 2048), "WEBP"))):
+            self.assertEqual(self.download(regions=()), 1)
+        self.assertEqual(asked, ["https://promilia.wiki/interactive-map/native/tex_minimap_200000.webp"])
+        self.assertFalse((self.root / "poi").exists())
 
     def test_tiles_skip_existing_and_mark_404(self):
         self.write("tiles/xysg/-1_-1.png", image_bytes())
@@ -68,9 +82,8 @@ class AssetTests(unittest.TestCase):
         self.assertEqual((tiles / "0_0.png").read_bytes(), image_bytes())
         self.assertEqual([entry[:2] for entry in self.progress], [(0, 2), (1, 2), (2, 2), (0, 0)])
 
-    def test_atomic_poi_write(self):
-        payloads = {".js": poi_bytes([POINT]), ".svg": SVG,
-                    ".png": image_bytes((81, 61)), ".webp": image_bytes((2048, 2048), "WEBP")}
+    def test_atomic_write(self):
+        payloads = {".webp": image_bytes((2048, 2048), "WEBP")}
 
         def open_asset(url, **kwargs):
             return BytesIO(payloads[Path(url).suffix])
@@ -88,10 +101,10 @@ class AssetTests(unittest.TestCase):
 
         with patch.object(assets, "urlopen", side_effect=open_asset), patch.object(
                 Path, "replace", inspect_replace):
-            self.assertEqual(self.download(regions=()), 24)
-        self.assertEqual(len(replacements), 24)
+            self.assertEqual(self.download(regions=()), 1)
+        self.assertEqual(len(replacements), 1)
         self.assertFalse(list(self.root.rglob("*.part")))
-        self.assertEqual([entry[:2] for entry in self.progress], [(i, 24) for i in range(25)])
+        self.assertEqual([entry[:2] for entry in self.progress], [(0, 1), (1, 1)])
 
     def test_cancel_during_request(self):
         def cancel(*args, **kwargs):
@@ -101,12 +114,12 @@ class AssetTests(unittest.TestCase):
         with patch.object(assets, "urlopen", side_effect=cancel) as network:
             self.assertEqual(self.download(regions=()), 0)
             network.assert_called_once()
-        self.assertEqual([entry[:2] for entry in self.progress], [(0, 24)])
+        self.assertEqual([entry[:2] for entry in self.progress], [(0, 1)])
         self.assertFalse(list(self.root.rglob("*")))
 
     def test_retries_network_error(self):
         with patch.object(assets, "urlopen", side_effect=URLError("offline")) as network:
             with self.assertRaises(URLError):
                 self.download(regions=())
-        self.assertEqual(network.call_count, 24 * 3)
+        self.assertEqual(network.call_count, 3)
         self.assertFalse(list(self.root.rglob("*")))

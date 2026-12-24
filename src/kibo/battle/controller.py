@@ -110,6 +110,7 @@ class Controller:
         self.swapped_at = self.target_at = -math.inf
         self.wanted = 0                 # 连续几次觉得该换目标
         self.saving_since = None        # 星决技从什么时候开始攒着
+        self.absent = 0                 # 几号位本来就没指望她上场：她倒着，不算「倒下几个人就撤」里的
 
     # ------------------------------------------------------------ 两个循环
 
@@ -293,7 +294,7 @@ class Controller:
 
     def down(self):
         """倒下的是几号位。"""
-        return [i for i in range(1, len(self.team) + 1) if (hp := self._hp(i)) is not None and hp <= 0]
+        return [i for i in range(1, len(self.team) + 1) if i != self.absent and (hp := self._hp(i)) is not None and hp <= 0]
 
     # ------------------------------------------------------------ 快循环：应付下一次攻击
 

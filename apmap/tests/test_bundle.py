@@ -54,6 +54,8 @@ class BundleTests(unittest.TestCase):
             "maps/tiles/fls/-3_2.png.404": b"",
             "maps/poi/tc-100000.js": poi_bytes([POINT]),
             "maps/poi/icons/chest.png": image_bytes((81, 61)),
+            "maps/poi/region-exploration-data.js": b"window.RegionExplorationData={}",
+            "maps/poi/icons/game/mapnode_box.png": image_bytes((64, 64)),
             "maps/native/tex_minimap_200000.webp": image_bytes((2048, 2048), "WEBP"),
             "素材来源与免责声明.txt": b"notice",
             "../evil.txt": b"x",
@@ -63,13 +65,12 @@ class BundleTests(unittest.TestCase):
         })
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "maps"
-            (root / "poi").mkdir(parents=True)
-            (root / "poi" / "tc-100000.js").write_bytes(poi_bytes([POINT]))
             progress = []
             written = assets.download_bundle(lambda *a: progress.append(a), Event(), root=root,
                                              opener=fake_opener(RELEASE, archive))
             self.assertEqual(written, 4)
-            self.assertEqual((root / "poi" / "tc-100000.js").read_bytes(), poi_bytes([POINT]))  # 已有文件不覆盖
+            # 老素材包里星原档案室的点位、图标、轮廓不解出来
+            self.assertEqual([p.name for p in (root / "poi").rglob("*") if p.is_file()], ["mapnode_box.png"])
             self.assertEqual((root / "tiles" / "xysg" / "0_0.png").read_bytes(), image_bytes())
             self.assertTrue((root / "native" / "tex_minimap_200000.webp").is_file())
             self.assertFalse((Path(directory) / "evil.txt").exists())
