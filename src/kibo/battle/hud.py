@@ -70,7 +70,7 @@ class Enemy:
 
 @dataclass(frozen=True, slots=True)
 class Tag:
-    """没招惹过的奇波头上的名牌：一行「Lv.9」加一个圆标，下面一行名字。离得远近，它都差不多大。"""
+    """没招惹过的奇波头上的名牌：一行「Lv.9」加一个圆标，下面一行名字。隔得远的都差不多大，走到跟前会放大到两三倍。"""
     x: float                        # 「Lv.」左上角在哪，1920×1080 坐标
     y: float
     size: float                     # 字有多大。1 是「L」高 10 个像素
@@ -764,6 +764,8 @@ def _lone_star(view, field, foes):
 
     星的个头不随远近变：上下左右四条臂亮，臂和臂之间暗。红晕是半透明叠上去的，蓝的、绿的身子上只是没那么蓝、没那么绿，所以也和外面一圈比。
     真星那一圈本身就红 57 到 68，采集物的闪光、伤害数字、任务图标不到 20。
+    外面看四圈，拿最不红的一圈比：蓝身子小，最外那一圈常落在沙地上，沙地自己就偏红，只比它就认不出（12-25，水灵仔一系按了锁定，过半认不到星）。
+    量过：13 张真星拿 6 张算，差 68 到 109；不是星、四条臂又像的 216 处最多差 38。
     """
     small, s = field[:2]
     white = cv2.inRange(small, (205, 205, 205), (255, 255, 255))
@@ -777,11 +779,11 @@ def _lone_star(view, field, foes):
         at = round(FIELD[0] + (cx + .5) / s), round(FIELD[1] + (cy + .5) / s)
         if any(e.box[0] - 8 <= at[0] <= e.box[2] and e.box[1] - .28 * (e.box[2] - e.box[0]) <= at[1] <= e.box[3] for e in foes):
             continue                                # 血条上火属性的圆标也是红底白心
-        r = np.array([13, 16, 38])[:, None] * s
+        r = np.array([13, 16, 20, 23, 26, 38])[:, None] * s
         p = small[np.rint(cy - r * np.cos(a)).astype(int).clip(0, small.shape[0] - 1), np.rint(cx + r * np.sin(a)).astype(int).clip(0, small.shape[1] - 1)].astype(int)
         red = p[..., 2] - np.maximum(p[..., 0], p[..., 1])
         near = np.median(np.maximum(red[0], red[1]))
-        if (near >= 30 or near - np.median(red[2]) >= 50) and (best is None or near > best[0]) and _starry(view, *at):
+        if (near >= 30 or near - np.median(red[2:], axis=1).min() >= 50) and (best is None or near > best[0]) and _starry(view, *at):
             best = near, at
     return best and best[1]
 
@@ -796,6 +798,45 @@ def _starry(view, x, y):
     ray = lambda off: low[np.rint(16 + shift[0] - 9 * np.cos(a + off)).astype(int), np.rint(16 + shift[1] + 9 * np.sin(a + off)).astype(int)]
     arms, gaps = ray(0.), np.concatenate([ray(np.pi / 8), ray(-np.pi / 8)], axis=1)
     return bool(((arms.min(axis=1) >= 150) & (arms.mean(axis=1) - gaps.mean(axis=1) >= 50)).any())
+
+
+def _stub(view, star, foes=()):
+    """只剩一丝血的：红的不到 8% 就认不出血条，可那条灰槽还在。白星上方有一条横槽，长短又和它上面那个「Lv.」配得上，就当它是一条锁着的血条，好把最后一刀补上。没有是 None。
+    只在有白星、没有血条认领它的时候找，foes 是已经认出来的血条，不重复算。它就是一条普通血条：上面写没写 SPECIAL 照样一眼一眼看满。
+    两张 1080p 真图：槽长 139、118，比上下亮 70 以上，两头齐齐断开；「Lv.」离左头 .37、.36 个槽长，在槽上面 21 到 24 点。真名牌底下是名字，一笔一笔断开的，连不成这么长。
+    """
+    x0, x1, y0, y1 = max(FIELD[0], star[0] - 240), min(FIELD[2], star[0] + 240), max(FIELD[1], star[1] - 436), star[1] - 12
+    if x1 - x0 < 120 or y1 - y0 < 60:
+        return None
+    part = view.crop(x0, y0, x1, y1)
+    small = cv2.cvtColor(part, cv2.COLOR_BGR2GRAY)
+    thick, gray = cv2.dilate(small, np.ones((3, 1), np.uint8)).astype(np.int16), small.astype(np.int16)
+    lit = np.zeros_like(small)
+    lit[6:-6] = (thick[6:-6] - np.maximum(gray[:-12], gray[12:]) > 10) * np.uint8(1)          # 和 _slotted 一样：比上面、下面都亮
+    lines = cv2.morphologyEx(cv2.morphologyEx(lit, cv2.MORPH_CLOSE, np.ones((1, 9), np.uint8)), cv2.MORPH_OPEN, np.ones((1, 80), np.uint8))       # 断开八格以内算连着；不到八十点长的不是
+    boxes = [cv2.boundingRect(c) for c in cv2.findContours(lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]]
+    for x, y, w, h in sorted(boxes, key=lambda box: -int(lit[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].sum(axis=1).max()))[:8]:
+        row = y + int(lit[y:y + h, x:x + w].sum(axis=1).argmax())
+        b, g, r = cv2.split(part[row:row + 4])
+        level, middle, red = np.median(thick[row, x:x + w]), x + w // 2, (cv2.subtract(r, cv2.max(g, b)) > 60).any(axis=0)
+        on = ((abs(thick[row] - level) <= 28) | red) & (lit[row] > 0)          # 除了红的那一点，一条槽从头到尾一个深浅，旁边接着的草叶、树枝不是
+        a, z = middle + 1 - _run(on[middle::-1], 8), middle + _run(on[middle:], 8)
+        wide = z - a
+        sizes = [size for size in _TAG_SIZES[:7] if .6 <= size * 125 / max(1, wide) <= 1.25]          # 小一截的也比一比：精英的槽长，上面的字按小怪算只有七成半大，让它挑中真正的大小，下面才去得掉
+        off = abs(x0 + (a + z) / 2 - star[0])
+        if not sizes or a <= 1 or z >= x1 - x0 - 1 or off > .5 * wide or star[1] - y0 - row > 380 or any(
+                e.box[0] - 8 <= x0 + (a + z) / 2 <= e.box[2] + 8 and abs(e.box[1] - y0 - row) < 14 for e in foes):
+            continue
+        left, top = max(0, round(a + .08 * wide) - 2), max(0, round(row - 27 * sizes[-1]))
+        marks = _levels(small[top:max(0, round(row - 14 * sizes[0])) + round(14 * sizes[-1]), left:round(a + .5 * wide + 20 * sizes[-1]) + 2], sizes)
+        size = next((size for u, v, size, _ in marks if .08 * wide <= left + u - a <= .5 * wide and 14 * size <= row - top - v <= 27 * size), 0.)          # 最像的那一处
+        if size * 125 / wide < .87:         # 没有；或者照精英的 165 点算更配：精英的不报，报成小怪就会当成要打的
+            continue
+        hp = 100 * _run(red[a:z], 4) / wide
+        if hp > 20:                     # 红的这么长，平常那样就认得出：没认出来的是别的东西
+            continue
+        return Enemy("小怪", Seen(max(3., round(hp, 1)), .65), locked=True, box=(x0 + a, y0 + row, x0 + z, y0 + row + max(4, round(.045 * wide))), star=star)
+    return None
 
 
 # 以下都在 1/4 大小的图上数：一条臂多长、离开线多远就不该再有颜色、和两侧多远处比亮
@@ -914,10 +955,10 @@ def _joined(line, x0, y0, x1, y1):
 # ---------------------------------------------------------------- 没招惹过的奇波：头上的名牌
 
 TAGS = 60, 60, 1902, 800            # 名牌在这里找
-_TAG_SIZES = .8, .9, 1., 1.12
+_TAG_SIZES = .8, .9, 1., 1.12, 1.35, 1.6, 1.9, 2.3, 2.8       # 后五档是贴近的
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _letters(size):
     """「Lv.」的样板，用几条线画出来，和 37 处真名牌的平均像到 0.97。"""
     img, at = np.zeros((14 * 16, 20 * 16), np.uint8), lambda x, y: (round(16 * x), round(16 * y))
@@ -925,6 +966,25 @@ def _letters(size):
         cv2.line(img, at(*a), at(*b), 255, 22, cv2.LINE_AA)
     cv2.rectangle(img, at(16.42, 9.59), at(18.23, 11.4), 255, -1)
     return cv2.resize(cv2.GaussianBlur(img, (0, 0), 5.3), (round(20 * size), round(14 * size)), interpolation=cv2.INTER_AREA)
+
+
+def _levels(gray, sizes):
+    """这一小块灰图里哪几处写着「Lv.」：[(左, 上, 多大, 几分像)]。"""
+    best, found = [], []
+    for size in sizes:
+        glyph = _letters(size)
+        if gray.shape[0] >= glyph.shape[0] and gray.shape[1] >= glyph.shape[1]:
+            best.append((cv2.matchTemplate(gray, glyph, cv2.TM_CCOEFF_NORMED), size))
+    for _ in range(4 * len(best)):                      # 挨着的几块名牌会圈在一起
+        top, (u, v), k = max((cv2.minMaxLoc(m)[1], cv2.minMaxLoc(m)[3], k) for k, (m, _) in enumerate(best))
+        if top < TAG_SURE:
+            break
+        size = best[k][1]
+        wide, tall = round(9 * max(1., size)), round(7 * max(1., size))
+        for m, _ in best:
+            m[max(0, v - tall):v + tall + 1, max(0, u - wide):u + wide + 1] = -1
+        found.append((u, v, size, round(float(top), 2)))
+    return found
 
 
 def tags(frame):
@@ -945,30 +1005,52 @@ def tags(frame):
     gray, found = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY), []
     for x, y, w, h, _ in cv2.connectedComponentsWithStats(cv2.inRange(share, 36, 255))[2][1:]:
         a, b = max(0, 4 * x - 18), max(0, 4 * y - 12)
-        part, best = gray[b:4 * (y + h) + 14, a:4 * (x + w) + 22], []
-        for size in _TAG_SIZES:
-            glyph = _letters(size)
-            if part.shape[0] >= glyph.shape[0] and part.shape[1] >= glyph.shape[1]:
-                best.append((cv2.matchTemplate(part, glyph, cv2.TM_CCOEFF_NORMED), size))
-        for _ in range(4 * len(best)):                      # 挨着的几块名牌会圈在一起
-            top, (u, v), k = max((cv2.minMaxLoc(m)[1], cv2.minMaxLoc(m)[3], k) for k, (m, _) in enumerate(best))
-            if top < TAG_SURE:
-                break
-            for m, _ in best:
-                m[max(0, v - 7):v + 8, max(0, u - 9):u + 10] = -1
-            found.append(Tag(float(x0 + a + u), float(y0 + b + v), best[k][1], round(float(top), 2)))
+        found += [Tag(float(x0 + a + u), float(y0 + b + v), size, sure) for u, v, size, sure in _levels(gray[b:4 * (y + h) + 14, a:4 * (x + w) + 22], _TAG_SIZES)]
     found.sort(key=lambda tag: -tag.sure)
-    return tuple(tag for i, tag in enumerate(found) if not any(abs(tag.x - other.x) < 9 and abs(tag.y - other.y) < 7 for other in found[:i]))
+    same = lambda one, other, k: abs(one.x - other.x) < 9 * k and abs(one.y - other.y) < 7 * k
+    return tuple(tag for i, tag in enumerate(found) if not any(same(tag, other, max(1., tag.size, other.size)) for other in found[:i]))
+
+
+def fits_bar(tag, wide, kind):
+    """这个「Lv.」的大小，像不像写在这么宽的血条上的：血条上的字跟着血条变大变小，小怪的血条宽 125 点时和一倍的名牌一样大（12 条真的量到 .95 至 1.16），精英的 165 点（照圆标比例推的，真画面上三条量到 .92 至 1.03）。
+    比血条该有的小一截的，是站在后面那只的名牌；放大了的又比它大得多，是贴近那只的名牌，正好盖住了远处一条小血条。"""
+    much = tag.size * (165. if kind == "精英" else 125.) / wide
+    return much >= .8 and (tag.size <= 1.2 or much <= 1.6)
+
+
+def _slotted(view, tag):
+    """「Lv.」下面有没有一条横槽：有就是血条，不是名牌。只剩一丝血的，血条认不出来，槽还在。只看放大了的：一倍上下的照旧只靠旁边的血条分。
+    2006 张小图里放大了的 259 处，一处一处看过：134 块真名牌只错丢一块（.56，后面正好一道横着的石头沿），125 条血条只漏一条让石头挡掉一半的（.45），特效盖住的最低 .51。
+    槽只在那几行里找：真画面上都落在 15 到 26，再往上往下的是地上、水边的横线。有一截在画面外面的说不准，按名牌算。"""
+    k = tag.size
+    x0, y0, x1, y1 = (round(v) for v in (tag.x - 34 * k, tag.y + 12 * k, tag.x + 66 * k, tag.y + 34 * k))
+    if k <= 1.2 or x0 < 0 or x1 > 1920 or y1 > 1080:
+        return False
+    gray = cv2.cvtColor(view.crop(x0, y0, x1, y1, (200, 44)), cv2.COLOR_BGR2GRAY)
+    rows, thick, gray = np.arange(14, 27), cv2.dilate(gray, np.ones((3, 1), np.uint8)).astype(np.int16), gray.astype(np.int16)
+    return bool((thick[rows] - np.maximum(gray[rows - 6], gray[rows + 6]) > 10).mean(axis=1).max() >= .5)          # 比上面、下面都亮的，占这一行几成
 
 
 def plates(frame):
-    """只要没招惹过的那些的名牌。血条上面也写着「Lv.」，字跟着血条变大变小：血条宽 97 到 146 点的时候和名牌一样大，会混进 tags 里。"""
+    """只要没招惹过的那些的名牌。血条上面也写着「Lv.」，会混进 tags 里：旁边有一条大小配得上的血条的（fits_bar）、下面有一条横槽的（_slotted），都去掉。
+    去掉以前先看上面写没写 SPECIAL，写着的一律留下：名字长的特殊奇波（前面多「异色」两个字），那行字也会占得像一条槽，丢了就没人看它了；真是血条上的字，留下来也只是停手。
+    那一行让画面的边、图标挡着，看不到的：旁边真认出了血条的照去，血条自己会看、看不到也不挥；只是像有槽的留着，算一块没看清的名牌，停手等它露出来。
+    正锁着、只剩一丝血的（_stub）也算认出了血条：不然它上面那个「Lv.」成了一块叫不出名字的名牌，挡着不许挥。"""
     found = tags(frame)
     if not found:
         return found
     view = _View(frame, frame_box(frame))
-    bars = [(e.box[0], e.box[1], w) for e in _enemies(view, _field(view))[0] if (w := e.box[2] - e.box[0]) < 155]
-    return tuple(tag for tag in found if not any(.08 * w <= tag.x - x <= .5 * w and .08 * w <= y - tag.y <= .27 * w for x, y, w in bars))
+    field = _field(view)
+    foes = _enemies(view, field)[0]
+    if not any(e.locked for e in foes) and (star := _lone_star(view, field, foes)) and (stub := _stub(view, star, foes)):
+        foes = [stub, *foes]
+    bars = [(e.box[0], e.box[1], e.box[2] - e.box[0], e.kind) for e in foes]
+    kept = []
+    for tag in found:
+        barred = any(.08 * w <= tag.x - x <= .5 * w and .08 * w <= y - tag.y <= .27 * w and fits_bar(tag, w, kind) for x, y, w, kind in bars)
+        if not (barred or _slotted(view, tag)) or (said := special(frame, tag)) or said is False and not barred:
+            kept.append(tag)
+    return tuple(kept)
 
 
 def label(frame, tag, ocr):
@@ -992,7 +1074,7 @@ def _strokes(gray):
     return gray - cv2.GaussianBlur(gray, (0, 0), 4)
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=16)
 def _word(size):
     """「SPECIAL」的样板，用现成的衬线字写，头一个字母大一号。和 122 处真的像到 0.48 至 0.7；普通名牌上方、随便哪里的三千处最多 0.4。"""
     img, x = np.zeros((352, 1200), np.uint8), 8
@@ -1007,7 +1089,9 @@ def _word(size):
 
 
 def special(frame, one):
-    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 (几分像, 在哪)，没有是 None，那一行有一截在画面外面、看不到的是 False，哪怕只切掉一点点。一次不到一毫秒。
+    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 (几分像, 在哪)，没有是 None，那一行有一截在画面外面、看不到的是 False，哪怕只切掉一点点；名牌的那一行压在右上角图标这些界面底下的，也是 False。一次不到一毫秒。
+    名牌多大只认成九档，差得到一成，所以多试几档字的大小；字像、颜色让背景冲淡了的，颜色对得上、字不够像的，都说看不到：
+    1257 张真画面上随便摆的三万多处，前一种两处，后一种两处；真名牌的上方都没有。
 
     打起来以后，小地图图标、画面上的标记、名字都没了，只剩这一行。它跟着血条、名牌一起变大变小，位置是定死的；左边泛青、右边泛紫，
     白字、草叶碰巧像这几个字母的，颜色对不上。
@@ -1023,14 +1107,18 @@ def special(frame, one):
         return False
     part = _View(frame, frame_box(frame)).crop(x0, y0, x1, y1, (wide, tall))
     gray, tries = _strokes(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY)), []
-    for glyph in map(_word, (.92, 1., 1.08)):
+    for glyph in map(_word, (.88, .92, .96, 1., 1.04, 1.08, 1.12) if isinstance(one, Tag) else (.92, 1., 1.08)):
         _, sure, _, at = cv2.minMaxLoc(cv2.matchTemplate(gray, glyph, cv2.TM_CCOEFF_NORMED))
         tries.append((sure, at, glyph.shape))
     sure, (u, v), (h, w) = max(tries)
     b, g, r = (part[v:v + h, u:u + w, i].astype(np.int16) for i in range(3))
     warm, third = r - g, w // 3
-    if sure < .42 or warm[:, -third:].mean() - warm[:, :third].mean() < 20:         # 真的两头差 45 以上，盖住一角的 27
-        return None if min(x, y, 1920 - x - 82 * k) >= 2 * k else False          # 字顶着画面的边，切掉一点点就怎么都比不上样板了：是看不到，不是没有
+    tinted = warm[:, -third:].mean() - warm[:, :third].mean() >= 20         # 真的两头差 45 以上，盖住一角的 27
+    if isinstance(one, Tag) and (sure >= .42 and not tinted or .35 <= sure < .42 and tinted):
+        return False
+    if sure < .42 or not tinted:
+        covered = isinstance(one, Tag) and any(x < c and x + 82 * k > a and y < d and y + 22 * k > b for a, b, c, d in PANELS)
+        return None if min(x, y, 1920 - x - 82 * k) >= 2 * k and not covered else False          # 字顶着画面的边，切掉一点点就怎么都比不上样板了：是看不到，不是没有
     return round(sure, 2), (round(x0 + (u + w / 2) * k), round(y0 + (v + h / 2) * k))
 
 
@@ -1139,6 +1227,8 @@ def look(frame, t=0., fast=True, slow=True, names=True):
         if star and (under := [e for e in others if off(e) <= .5 * (e.box[2] - e.box[0]) and 12 <= star[1] - e.box[3] <= 380]):
             one = min(under, key=off)               # 白身子、红身子上的，_star 认不出来
             others, star = [replace(one, locked=True, star=star), *(e for e in others if e is not one)], None
+        elif star and (stub := _stub(view, star, others)):
+            others, star = [stub, *others], None
         foes = tuple(others if boss is None else [replace(boss, locked=not any(e.locked for e in others)), *others])
         if not foes and (view.k < .5 or menu.value or doubt):       # 小图上远处的血条不到两个像素高；图标说在打首领却没看到血条，是被挡住了
             foes = None

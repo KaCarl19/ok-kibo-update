@@ -34,6 +34,7 @@ CHESTS, ON_MIMIC = "去捡宝箱", "碰到宝箱怪"              # 前一个也
 MIMIC_CODE = "500602"                  # 宝箱怪是哪种奇波
 MIMICS = {"leave": "不管它", "hit": "打掉", "catch": "抓"}
 CHESTING, HITTING, CATCHING = ("first_r2", "捡宝箱"), ("first_r2", "打宝箱怪"), ("first_r2", "抓宝箱怪")
+CLEAR, CLEARING = "被奇波缠上先打掉", ("first_r2", "打掉缠上来的奇波")          # 捡蛋、捡宝箱共用。没点过这一条的照旧捡，只是不还手
 BACK = "ChildSession"                  # 截图方式里的一个值：游戏在后台桌面里跑
 PAID = "允许操作氪金内容"              # AI 操控通道的一项设置，这里只会关掉它，绝不打开
 COUNT_S = 5                            # 用我现在的桌面跑，先数这么久，让人把手拿开
@@ -266,12 +267,9 @@ def _unsettled(own: bool = True) -> bool:
 
 def why_no_catch(task) -> str:
     """「发现以后」选了去抓，可是这一趟抓不了：为什么，文字编号。抓得了、没选去抓的是空串。有没有地形由界面另外看。"""
-    from ok import og
-    config, manager = getattr(task, "config", None) or {}, getattr(og, "device_manager", None)
+    config = getattr(task, "config", None) or {}
     if not catch_skips.READY or config.get(ON_FOUND) != CATCH:
         return ""
-    if manager is None or manager.uses_child_session() is not True:
-        return "start.note_desk"
     if (config.get(SOURCE) or WHOLE) != WHOLE:
         return "start.note_route"
     return "" if config.get(FOLLOW) is True and config.get(CLIMB) is True else "start.note_low"
@@ -342,6 +340,13 @@ def fly_line(path, window=None, ask: bool = False) -> str:
     return _start(window, 1, {SOURCE: REPLAY, FILE: str(path), FOLLOW: True, CLIMB: True, REFILL: 0})
 
 
+def offers_clear() -> bool:
+    """要不要顺带说一句「被奇波缠上时可以先帮你打掉」：以前点过头去捡、还没看过这一条说明的才说。开关关着的不说。"""
+    from src.kibo import consent
+    return ((getattr(_task(), "config", None) or {}).get(CLEAR) is not False and not consent.given(*CLEARING)
+            and any(consent.given(*who) for who in (PICKING, CHESTING)))
+
+
 def fetch_eggs(name: str, window=None, ask: bool = False) -> str:
     """把这张图（或「两图都跑」）上知道有蛋的蛋巢都去捡一遍。第一次用还没点过头返回 first，由界面去问。只借这一趟的设置。"""
     from src.kibo import consent
@@ -392,8 +397,8 @@ def day_ahead(name: str, want, again=False) -> tuple:
     from src.kibo.run_index import day_of
     from src.ui.panels.p_hunt import grounds
     index, today, maps, bad = run_index(), day_of(datetime.now(BEIJING)), day_plan.maps_of(name), grounds()
-    safe, back = [region for region in maps if region not in bad], og.device_manager.uses_child_session() is True
-    kinds = tuple(kind for kind in day_plan.ALL if not day_plan.barred(kind, back=back, ground=bool(safe), abroad=game_version.server() in SERVERS, ready=chest_book.READY))
+    safe = [region for region in maps if region not in bad]
+    kinds = tuple(kind for kind in day_plan.ALL if not day_plan.barred(kind, ground=bool(safe), abroad=game_version.server() in SERVERS, ready=chest_book.READY))
     fits = lambda kind: safe if kind in kinds and kind in want else ()
     chests = {region: chest_book.tally(region, leave=mimic() == "leave") for region in fits(day_plan.CHEST)}
     if again:
@@ -409,7 +414,7 @@ def day_ahead(name: str, want, again=False) -> tuple:
     given = [kind for kind, who in ((day_plan.CHEST, CHESTING), (day_plan.EGG, PICKING)) if consent.given(*who)]
     config = getattr(_task(), "config", None) or {}
     low = bool(day.chest or day.egg) or config.get(FOLLOW) is True and config.get(CLIMB) is True         # 捡蛋、捡宝箱的，这一趟会替他把贴地开起来
-    catches = catch_skips.READY and config.get(ON_FOUND) == CATCH and back and low and any(region in safe for region in day.runs)
+    catches = catch_skips.READY and config.get(ON_FOUND) == CATCH and low and any(region in safe for region in day.runs)
     return day, (*(f"first_{kind}" for kind in day_plan.asks(day, given)), *(("cards_run",) if catches else ()), *(("cards_chest",) if day.chest and mimic() == "catch" else ()))
 
 
@@ -471,14 +476,20 @@ def pause_run() -> None:
         task.pause()
 
 
+def on_hold() -> bool:
+    """有一趟暂停着、还没停：点「接着跑」是接着同一趟，不是另开一趟。"""
+    from ok import og
+    task = _task()
+    return task is not None and bool(task.enabled and (task.paused or getattr(og.executor, "paused", False)))
+
+
 def resume_run(seg: int | None = None, window=None, ticket=None, asked: bool = False) -> str:
     """接着跑。暂停着就继续，还是同一趟，什么都不再问；停下了就从第 seg 段再开始，只在同一个游戏日里管用。"""
     from ok import og
     task = _task()
-    held = lambda: task.enabled and (task.paused or getattr(og.executor, "paused", False))
-    if task is not None and held():
+    if on_hold():
         _take_back(ticket)
-        return "soon" if _run.due is not None else when_ready(lambda: held() and task.unpause())
+        return "soon" if _run.due is not None else when_ready(lambda: on_hold() and task.unpause())
     if refusal := _refusal(task):
         _take_back(ticket)
         return refusal

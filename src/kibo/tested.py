@@ -31,7 +31,7 @@ LIVE, PLAYER, OFFLINE, CODE, GUESS = "实机", "玩家", "离线", "代码", "�
 UNSURE = "说不准"                        # 最近一趟是哪天查不到
 SERVERS = {"zh-CN": "国服", "ja": "日服", "zh-TW": "繁中服"}
 BACK, DESKTOP = "后台桌面", "自己的桌面"
-DESK = False                            # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。实机过了才打开
+DESK = True                             # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。2026-12-25 19:26 实机过了：四页全读对
 
 FULL, MINE, MY_REPLAY, AUTO = "整图全覆盖", "路线文件", "回放我的录制", "自动规划未扫奇波"      # 「路线来源」的几个值
 LENT = "去捡蛋", "反复打一种奇波", "去一个地方"                      # 这几件事的路线是软件自己借好的，不是用户选的
@@ -149,7 +149,7 @@ ITEMS = (
     _game("g.digits", PICTURE, "伤害跳字", (Tried("中", 22, D23, (HUNT,)),), NOTE, GUESS, "", odd={"大": (WARN, GUESS, "数字太大，可能会盖住血条")}, **FOUGHT),
     _game("g.snap.on", OTHER, "星结瞄准模式准心吸附", (Tried(ON, 3, UNSURE, (CATCH,), "主号，自动抓的 3 次"),), WARN, GUESS, "卡可能会投偏", jobs=(CATCH,)),
     _game("g.snap.how", OTHER, "准心吸附强度", (Tried("低", 3, UNSURE, (CATCH,), "主号，自动抓的 3 次"),), WARN, GUESS, "卡可能会投偏", jobs=(CATCH,)),
-    _game("g.recenter", CONTROL, "战斗镜头自动回正", (), NOTE, GUESS, ""),        # 12-22 的真图是开启，打群落那 22 趟在 12-23，中间改没改过查不到
+    _game("g.recenter", CONTROL, "战斗镜头自动回正", (), NOTE, GUESS, ""),        # 游戏默认是开启（选项表默认值 2）。12-24 起的记录都是关着的；12-25 20:42 开着打了一圈，和关着一样快
     _game("g.mode", PICTURE, "显示模式", (Tried("全屏", 132, D24, note="都是在后台桌面里"),), NOTE, LIVE, ""),     # 有事由画面比例、大小那两行说
     _game("g.quality", PICTURE, "画质", tuple(Tried(value, None, UNSURE) for value in ("极致", "平衡", "性能")), NOTE, LIVE, ""),
     _game("g.fps", PICTURE, "帧数", tuple(Tried(value, None, UNSURE) for value in ("60帧", "30帧")), NOTE, LIVE, ""),      # 30 帧、60 帧量到的转速只差 0.14%
@@ -434,6 +434,16 @@ def stop_sheet(lang) -> str:
     rows = "；".join(f"{tab} → {name}，选「{want}」" for tab, name, want, _bad in sheet(lang))
     who = f"认出是{SERVERS[lang]}，" if lang in SERVERS and lang != "zh-CN" else ""
     return f"{who}软件看不到游戏里的设置。请先对好这三样：{rows}，都对好了，再点开始。"
+
+
+def stop_mount(lang, known) -> str:
+    """这一趟一次都没骑上过。known 是这一趟在游戏设置里看到「空中骑乘快捷操作」选着什么，没看过是 None：看过、是对的，就别再叫他去改。
+    「召唤坐骑都没成功」这几个字首页要认（plain_words.CASES）。"""
+    tab, name, want, _bad = sheet(lang)[0]
+    look = "长按 T 看看轮盘里有没有会飞的坐骑，站到空旷的平地上"
+    if known is not None and str(known) == want:
+        return f"这一趟召唤坐骑都没成功，飞不起来。请{look}，再点开始。"
+    return f"这一趟召唤坐骑都没成功，飞不起来。请在游戏的 设置 → {tab} → {name} 里选「{want}」；本来就是的，{look}，再点开始。"
 
 
 # ---- 点过、弹过、问过的 ----

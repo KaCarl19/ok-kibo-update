@@ -16,7 +16,7 @@ from math import dist
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.kibo import capture_plan, catch_skips, goto, hunt_loop, hunt_plan
+from src.kibo import capture_plan, catch_skips, goto, hunt_loop, hunt_plan, screen_marker
 from src.kibo.battle import play
 from src.kibo.catch_skips import SAYS, Catch
 from src.kibo.channel import work
@@ -33,9 +33,10 @@ from src.tasks.hunt_hands import CLOSE_M, ENOUGH, KIBO_OUT, LATE_S, PAUSED, TROU
 logger = logging.getLogger(__name__)
 GO = "记录并去抓"           # 「发现后」里的这一项
 LAND = 12., 20.             # 落点离它多远。21 米以外看不清它旁边挨没挨着别的，不投
-ROUNDS, MOST_S, SEE_S, FLY_S = 2, 420., 8., 120.       # 一只最多来几回；过了这么久不再开新的一回；落下来以后最多等它露面多久；一程最多飞多久
+ROUNDS, MOST_S, SEE_S, FLY_S = 2, 420., 25., 120.      # 一只最多来几回；过了这么久不再开新的一回；落下来以后最多等它露面多久；一程最多飞多久
 NEAR_M, AGAIN_M = 150., 400.                # 这么近看准的才算眼前这只，和跑图记特殊奇波时一样；排着队的离这么近才在路线上断开
 FRESH_S = 2.                # 标记这么久以内又看到过，才算它还在
+FLOAT_M = 8.                # 画面上浮标写的米数和它该有多远差这么多以内，就是它：它自己会走动，标的地方也有几米误差
 TIRED = 3                   # 连着这么多只没走成，这一趟后面的只提醒
 HIGH_M = 8.             # 它脚下离地面比这还高的不去：两张图 2209 处里有 96 处，会飞的居多
 SPARE_M = 10.               # 首领领地外面多留这么多：投卡前还要走几步
@@ -54,8 +55,6 @@ def not_agreed(task, ticket):
     """不管哪张图，这一趟为什么抓不了，能抓是空串。只看，不用掉凭证。还没起飞就问得出来：开跑前核对游戏设置要先知道。"""
     if not ticket:
         return "没有在软件里看过用卡的清单、点过同意。"
-    if vars(task).get("_child") is None:
-        return "只有在后台跑的时候才会去抓，现在游戏开在你自己的桌面上。"
     try:
         capture_plan.peek(ticket)
     except capture_plan.Refused as refusal:
@@ -76,14 +75,7 @@ def _wall():
 
 class Record(hunt_hands.Record):
     """去抓的记录，和打群落的分开放：catch.md 给人看，catch.jsonl 找毛病用。"""
-
-    def __init__(self, folder, clock=time.perf_counter):
-        self.clock, self.began, self.last, self.shot_at, self.pictures = clock, clock(), None, -math.inf, 0
-        self._begin(Path(folder), "catch.jsonl", "frames/catch_")
-
-    def _tell(self, line):
-        with (self.folder / "catch.md").open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(line)
+    stem = "catch"
 
 
 class _Loop:
@@ -105,23 +97,29 @@ class RoutePort(hunt_hands.HuntPort):
 
     def __init__(self, task, nav, state, fly, region, *, record, hands=None, wings=None, senses=None, marks=None, clock=time.perf_counter):
         from src.kibo import snap, susu, teleport
+        data = self._bare(task, nav, state, fly, region, "去抓路上的特殊奇波", record=record, hands=hands, wings=wings, senses=senses, marks=marks, clock=clock)
+        book = hunt_plan.load(region)
+        self.spots = hunt_plan.with_stands(book.spots, snap.table_for(region), data) if book else ()
+        crowd = tuple(at for spot in self.spots for at in spot.stands or ((spot.x, spot.z, None),))
+        ports = tuple(data.world(*at) for at in teleport.transfers(susu.load(), region))
+        self.land = replace(self.land, crowd=crowd, ports=ports)
+
+    def _bare(self, task, nav, state, fly, region, title, *, record, hands, wings, senses, marks, clock):
+        """不去什么地方也用得上的那几样：手、眼睛、地形、首领的领地。返回地形。捡东西被缠上的时候也用这一份（clear_hands）。"""
         from src.kibo.kibo_marks import KiboMarks
         self.task, self.nav, self.state, self.fly, self.record, self.clock, self.told = task, nav, state, fly, record, clock, lambda: False
         self.hands, self.senses, self.marks = hands or hunt_hands.RouteHands(task, record), senses or hunt_hands.Senses(), marks or KiboMarks.shared()
         if hands is None:
-            self.hands.errand.title = "去抓路上的特殊奇波"
+            self.hands.errand.title = title
         self.wings = wings or self._wings
         self.zero, self.quick, self.fight, self.aim, self.said, self.passed = time.time() - clock(), None, None, None, [], []
         self.off_at = self.blow_at = -math.inf
         self.flew, self.way = False, None           # 这一只离开过原来的地方没有；这一程怎么飞
         ground, self.grounds = nav.exact_source(region), goto._grounds(region)          # grounds：首领的领地，(底图上在哪, 半径几米)
         self.data = data = ground.data
-        book = hunt_plan.load(region)
-        self.spots = hunt_plan.with_stands(book.spots, snap.table_for(region), data) if book else ()
-        crowd = tuple(at for spot in self.spots for at in spot.stands or ((spot.x, spot.z, None),))
-        ports = tuple(data.world(*at) for at in teleport.transfers(susu.load(), region))
-        self.land = hunt_hands.Land(data, hunt_hands.no_landing(task, region, data, SPARE_M), crowd, ports=ports, ground=ground)
+        self.land = hunt_hands.Land(data, hunt_hands.no_landing(task, region, data, SPARE_M), ground=ground)
         self.plan, self.loop = SimpleNamespace(region=region, pace=hunt_plan.Pace(), spots=(), others=()), _Loop()
+        return data
 
     def _new(self):
         return []                                   # 路上又冒出来的由 Catcher 排队，不在半路掉头
@@ -129,11 +127,11 @@ class RoutePort(hunt_hands.HuntPort):
     @contextmanager
     def _watching(self):
         """飞着的时候每一拍看两样：用户按了暂停没有、飞太久没有。"""
-        base, cut, until = self.nav.observe, [], self.clock() + FLY_S
+        base, cut, until, waited = self.nav.observe, [], self.clock() + FLY_S, self.rested()
 
         def observe(*args, **kwargs):
             self.task._stall.beat()
-            if why := PAUSED if _paused(self.task) else LONG if self.clock() > until else "":
+            if why := PAUSED if _paused(self.task) else LONG if self.clock() - (self.rested() - waited) > until else "":          # 他切走、停着等他的时间不算在飞
                 cut[:] = [why]
                 raise RuntimeError(why)
             return base(*args, **kwargs)
@@ -179,6 +177,7 @@ class RoutePort(hunt_hands.HuntPort):
             self.task.catching = "正在落到它旁边"
             if why := self._land(spot, stands):
                 return why
+        self._renew()                               # 飞的那一程自己等过他了
         return "" if self._kibo_in() else KIBO_OUT
 
     def _way(self, _place):
@@ -236,24 +235,52 @@ class RoutePort(hunt_hands.HuntPort):
         near = most == capture_hands.ROAM_M or dist(here, at) - capture_hands.NEAR_M <= most
         return most, "" if near else "它在首领的地盘边上，再走近会把首领惹过来，没有抓。"
 
-    def seen(self, mark_id, seconds=SEE_S):
-        """等定位线程又标到它，返回它现在在哪（世界米）。一直没有是 None。"""
-        until = self.clock() + seconds
+    def seen(self, mark_id, seconds=SEE_S, since=math.inf):
+        """等定位线程又标到它，返回它现在在哪（世界米）。一直没有是 None。since 是这一程几时动身的（marks.clock）：那以后在近处看准过的就当它在，只看到个方向的不算。
+        小地图上的图标一阵有一阵没有，中间能空二十多秒（20261225_090816），落地以后干等常常等不到，所以画面上的浮标也算：连着两眼米数都对得上。"""
+        until, floats = self.clock() + seconds, 0
         while True:
-            now = self.marks.clock()
+            now, floated = self.marks.clock(), False
             for mark in self._today():
-                if mark["id"] == mark_id and now - mark["last"] <= FRESH_S:
-                    return mark["x"], mark["z"]
+                if mark["id"] == mark_id:
+                    if now - mark["last"] <= FRESH_S or mark["near"] > since:
+                        return mark["x"], mark["z"]
+                    floated = self._floats(mark)
+                    if floated and floats:
+                        self.record.row(floats=mark_id)
+                        return mark["x"], mark["z"]
+            floats = floated
             if self.clock() >= until or _paused(self.task):
                 return None
             self.task._stall.beat()
             self.task.sleep(.3)
 
-    def run_off(self):
-        """跑到没有人追，好上坐骑。只跑，不打。往哪边跑看不出来，所以离首领近的少跑一会儿。"""
+    def _floats(self, mark):
+        """画面上有它的浮标：写的米数和它离这里多远对得上。十米以内游戏不画，看不到不算没有。
+        20261225_121949：站在它旁边 11 米，小地图图标灭了一分多钟，浮标一直挂着，软件干等二十五秒就走了。"""
+        if (here := self._here()) is None:
+            return False
         try:
-            here = self._here()
-            seconds = min(25., max(0., self.edge(here)) / RUN_MPS) if here is not None else 25. if not self.grounds else 0.
+            frame = self.hands.picture()                # 要的是画面。look() 给的是认出来的字
+            if frame is None or not self.hands.fresh:   # 画面没动，同一眼不能算两眼
+                return False
+            floating = screen_marker.look(frame)
+        except LaunchPaused:
+            raise
+        except (work.Halted, *TROUBLE):
+            return False
+        gap = dist(here, (mark["x"], mark["z"]))
+        return any(one.metres is not None and abs(one.metres - gap) <= FLOAT_M for one in floating)
+
+    def _run_s(self):
+        """跑开最多跑几秒。往哪边跑看不出来，所以离首领近的少跑一会儿。"""
+        here = self._here()
+        return min(25., max(0., self.edge(here)) / RUN_MPS) if here is not None else 25. if not self.grounds else 0.
+
+    def run_off(self):
+        """跑到没有人追，好上坐骑。只跑，不打。"""
+        try:
+            seconds = self._run_s()
             with self.hands.quick() as quick:
                 return play.Play(quick, *play.careful(), minutes=1., lookout=self.senses.watch(self.told), reader=self.senses.reader()).retreat(seconds)
         except LaunchPaused:                        # 号被退出来了，也是 Halted
@@ -525,57 +552,71 @@ class Catcher:
 
     def _rounds(self, mark, port):
         """一只最多来两回。怎么样了记在 self.one 里，半路被打断也说得出来。"""
-        task, region, began, place, n, again = self.task, mark["region"], self.clock(), port.place(mark), 0, True          # again：还能因为暂停重来一次
-        while n < ROUNDS and (n == 0 or self.clock() - began <= MOST_S):
-            n += 1
-            task.catching = "正在飞过去"
-            why = self._beside(port, place)
-            at = None if why else port.seen(mark["id"])
-            if why == PAUSED or at is None and _paused(task):
-                self._wait(port)
-                if again:
+        from src.kibo.map_service import MapService
+        with MapService.icons_only():
+            task, region, began, place, n, again = self.task, mark["region"], self.clock(), port.place(mark), 0, True          # again：还能因为暂停重来一次
+            since = port.marks.clock()
+            while n < ROUNDS and (n == 0 or self.clock() - began <= MOST_S):
+                n += 1
+                task.catching = "正在飞过去"
+                why = self._beside(port, place)
+                at = None if why else port.seen(mark["id"], since=since)
+                if why == PAUSED or work.AWAY in why or at is None and _paused(task):
+                    self._wait(port)
+                    since = port.marks.clock()          # 暂停的时候他可能自己去抓了：以前看到的不算
+                    if again:
+                        again, n = False, n - 1
+                        continue
+                    why = PAUSED
+                if at is None:
+                    if self.its:                        # 等的是旁边另外那只的，照旧说「旁边还看到过」：没标记不等于它没了
+                        self.one = replace(self.one, how="left", why=capture_hands._full(why or "飞过去没再看到它"))
+                    self.tired += not self.tried and why != PAUSED
+                    return
+                self.its, (roam, why) = True, port.room(at)
+                if why := self._not_now() or why:
+                    self.one = replace(self.one, how="left", why=why)
+                    return
+                if not hunt_loop.is_off(hunt_hands.STATE, region, at, _wall()):
+                    if not hunt_loop.shut_off(hunt_hands.STATE, region, at, _wall()):          # 抓一半它变成敌人，反复打奇波的时候会把它当普通的打死
+                        self.one = replace(self.one, how="left", why="有一样记录没存下来，怕软件以后误打了它，这只先不抓。")
+                        return
+                    self.sealed.append(at)
+                try:
+                    end = self._throw(mark, port, at, roam)
+                except work.Away:                       # 拿起快手以前他就切走了，一个键都没按过
+                    self._wait(port)
+                    since = port.marks.clock()
+                    if not again:
+                        raise
                     again, n = False, n - 1
                     continue
-                why = PAUSED
-            if at is None:
-                if self.its:                        # 等的是旁边另外那只的，照旧说「旁边还看到过」：没标记不等于它没了
-                    self.one = replace(self.one, how="left", why=capture_hands._full(why or "飞过去没再看到它"))
-                self.tired += not self.tried and why != PAUSED
-                return
-            self.its, (roam, why) = True, port.room(at)
-            if why := self._not_now() or why:
-                self.one = replace(self.one, how="left", why=why)
-                return
-            if not hunt_loop.is_off(hunt_hands.STATE, region, at, _wall()):
-                if not hunt_loop.shut_off(hunt_hands.STATE, region, at, _wall()):          # 抓一半它变成敌人，反复打奇波的时候会把它当普通的打死
-                    self.one = replace(self.one, how="left", why="有一样记录没存下来，怕软件以后误打了它，这只先不抓。")
-                    return
-                self.sealed.append(at)
-            end = self._throw(mark, port, at, roam)
-            paused = end.how in ("left", "escaped") and ("按了暂停" in end.why or _paused(task))
-            before, self.touched = self.touched, self.touched or bool(end.thrown or end.stirred or paused or not end.back)
-            if end.how in ("caught", "gone") and end.alone and not before:
-                self.touched = False                # 头一回就有了结果，又转过一圈没有别的
-            task.sleep(0.)                          # 点了停止的，到这里就停，话已经记下了
-            if _paused(task) or paused:
-                self._wait(port)
-            if not (end.back and port._outdoors()):             # 说回来了的也再认一眼：接下来要按空格上坐骑
-                self._come_out(port, end.stuck)
-            self.out, self.stuck, task.catching = True, "", "正在回到路线上"
-            if end.thrown or end.stirred:
-                port.run_off()
-            place = at
-            if paused and not end.unsure:           # 卡已经飞出去的不重来
-                if not again:
-                    return
-                again, n = False, n - 1
-            elif end.how != "escaped":
-                if self.one.how == "left" or not self._another(mark, port, at, end.others):          # left 的缘故里本来就写着旁边还有
-                    return
-                self._done(self.one)                # 旁边另有一只，说成另外一条，不能跟着「抓到了」「你点过名」一起没了
-                self.one, self.its = replace(self._as(mark), name="", why="旁边还看到过一只特殊奇波，没有再去。"), False
-                if end.how not in ("caught", "gone"):           # 点过名的、说不准抓没抓到的还挡在那里，再去一回看到的也是它
-                    return
+                paused = end.how in ("left", "escaped") and ("按了暂停" in end.why or work.AWAY in end.why or _paused(task))          # 瞄着的时候切走，和按了暂停一样
+                before, self.touched = self.touched, self.touched or bool(end.thrown or end.stirred or paused or not end.back)
+                if end.how in ("caught", "gone") and end.alone and not before:
+                    self.touched = False                # 头一回就有了结果，又转过一圈没有别的
+                task.sleep(0.)                          # 点了停止的，到这里就停，话已经记下了
+                if _paused(task) or paused:
+                    self._wait(port)
+                if not (end.back and port._outdoors()):             # 说回来了的也再认一眼：接下来要按空格上坐骑
+                    self._come_out(port, end.stuck)
+                self.out, self.stuck, task.catching = True, "", "正在回到路线上"
+                since = port.marks.clock()              # 动过手的，要再看到它才算还在
+                if end.thrown or end.stirred:
+                    port.run_off()
+                place = at
+                if paused and not end.unsure:           # 卡已经飞出去的不重来
+                    if not again:
+                        return
+                    again, n = False, n - 1
+                elif end.how != "escaped":
+                    if self.one.how == "left" or not self._another(mark, port, at, end.others):          # left 的缘故里本来就写着旁边还有
+                        return
+                    self._done(self.one)                # 旁边另有一只，说成另外一条，不能跟着「抓到了」「你点过名」一起没了
+                    self.one, self.its = replace(self._as(mark), name="", why="旁边还看到过一只特殊奇波，没有再去。"), False
+                    if end.how not in ("caught", "gone"):           # 点过名的、说不准抓没抓到的还挡在那里，再去一回看到的也是它
+                        return
+            self.tired += not self.tried                # 两回都没认出它来
 
     def _another(self, mark, port, at, others):
         """旁边那几只，还有没有得替它另说一条的。小地图上另有一条标记的不算：没排过队的排上，轮到它自己再办。"""
@@ -600,7 +641,8 @@ class Catcher:
         except work.Halted:                         # 拿不起快手：一个键都没按过
             self.touched, self.out = before, True
             raise
-        self.touched, self.stuck, self.tried, self.tired = before, end.stuck, True, 0
+        found = bool(end.code or end.thrown or end.stirred or end.how != "escaped")            # 一眼都没认出它来的，还算没走到跟前：连着几只都这样，后面的就不去白花时间了
+        self.touched, self.stuck, self.tried, self.tired = before, end.stuck, self.tried or found, 0 if found else self.tired
         how = "spared" if end.spared else "unsure" if end.unsure else end.how if end.how in ("caught", "gone") else "left"
         why = end.spared and self.purse.spared(end.code, end.kinds) or end.why
         known = dict(name=SPECIES[end.code][0], kinds=end.kinds) if end.code in SPECIES else {}
@@ -608,10 +650,13 @@ class Catcher:
         return end
 
     def _wait(self, port):
-        """暂停着：等他点继续。人可能自己动过，高度从头认。"""
+        """暂停着：等他点继续。自己的桌面上切走了：等他回来。人可能自己动过，高度从头认。"""
         while _paused(self.task):
             self.task._stall.beat()
             self.task.sleep(.3)
+        if hunt_hands._away(self.task):
+            self.task._require_front()
+        port._renew()
         port.afresh()
 
     def _leave(self, port):

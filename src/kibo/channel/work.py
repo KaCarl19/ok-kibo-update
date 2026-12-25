@@ -37,10 +37,15 @@ HOME_FILE, GROWTH_FILE = USER / "home" / "now.json", USER / "growth" / "now.json
 TIER_FILE = USER / "tier_read" / "now.json"             # 名字以 _read 结尾的文件夹跟着游戏号走
 SHOTS, TERRITORY = USER / "errand_shots", USER / "boss_territory.json"
 GLANCES = 20            # 做完一步以后最多看这么多眼，每眼隔 STEP 秒
+AWAY = "你切到别的窗口去了，已经停手"        # 用自己的桌面，游戏不在最前面
 
 
 class Halted(Exception):
     """停下。写的话直接给用户看。"""
+
+
+class Away(Halted):
+    """自己的桌面上，用户切走了，或者切走过又回来。不是叫停、不是暂停：等他回来，同一件事从头做，先前看到的都不算数。"""
 
 
 class SignedOut(game_launcher.SignedOut, Halted):
@@ -67,7 +72,7 @@ class Hands(Protocol):
     def sleep(self, seconds: float) -> None: ...
     def say(self, text: str) -> None: ...                   # 正在做什么，给用户看
     def tail(self, text: str) -> None: ...                  # 不管怎么结束，最后那句话后面都接上这一句；给空的就是不用了
-    def quick(self): ...                                    # 战斗用的快手（battle/play.py 的 Port），用 with 打开。没有后台桌面就抛 Halted
+    def quick(self): ...                                    # 战斗用的快手（battle/play.py 的 Port），用 with 打开。没有能用的输入就抛 Halted
 
 
 @dataclass(frozen=True)
@@ -1090,7 +1095,7 @@ def fight(hands, minutes=3):
     """走到眼前这一群跟前，打到没有为止。看到特殊奇波马上停手，绝不打死它。打的那一段在 battle/play.py，约定见 docs/spec/fight.md。"""
     from src.kibo.battle import data as battle, play, profile, roster
     from src.kibo.map_service import NOTICE_SECONDS, MapService
-    quick = hands.quick()                       # 没有后台桌面的输入助手就不打。先问清楚，别白白下了坐骑
+    quick = hands.quick()                       # 没有能用的输入就不打。先问清楚，别白白下了坐骑
     hands.say("正在看周围")
     look = hands.look()
     for _ in range(GLANCES):                    # 还没认出是哪个服：接着看，不动手
@@ -1118,7 +1123,7 @@ def fight(hands, minutes=3):
     # 星决技、合击先不放：一放好几秒收不回来，过场里也看不到特殊奇波。实机看清楚了再放开
     one = profile.basic()
     one = replace(one, order=("skill", "command_kibo"), moves={slot: move for slot, move in one.moves.items() if slot not in ("ultimate", "coop")})
-    with quick as port:
+    with quick as port, MapService.icons_only():
         end = play.Play(port, [one] * 3, minutes=max(.5, min(30., float(minutes))), level=levels[2] if len(levels) > 2 else None,
                         lookout=play.Lookout(told), diary=play.Diary()).run()
     text = end.text

@@ -30,7 +30,7 @@ ICONS = {RUN: "play", CHEST: "box", EGG: "egg"}
 PACE = {"xysg": (1.6, 1.6), "fls": (1.6, 1.6)}       # 一处宝箱大约几分钟：选「不管它」，选「打掉」「抓」。2026-12-24 实机连飞带看，一处平均不到 2 分钟
 FOLD = 150                             # 问话的时候，上面那几块剩不到这么高就先让开
 GONE = "stop_all", "cancel_count"
-WHYS = "abroad", "ground", "back"      # stands 说的里头，去不了的那几种，各有一句短的（daily.tick_…）
+WHYS = "abroad", "ground"              # stands 说的里头，去不了的那几种，各有一句短的（daily.tick_…）
 
 
 # ---- 只算，不画 ----
@@ -121,8 +121,6 @@ def chest_card(f, name: str) -> Card:
     if odd:
         say += "，" + t("daily.chest_odd", n=odd)
     why = barred_words(f, CHEST, name)
-    if why_not(f, CHEST, name) == "back":
-        return Card(say, why, go=Press(t("daily.chest_back_go"), "set_where", "back", "plain") if f.can_back else None)
     look = not left and odd > 0
     go = _press(t("daily.chest_look" if look else "daily.chest_over" if not left else "daily.chest_on" if total("looked") else "daily.chest_go"), name, CHEST,
                 on=bool(left or look) and not why_not(f, CHEST, name), again=look)
@@ -206,7 +204,7 @@ def bottom(f, view, name: str, want) -> Bottom:
     spent = minutes_of(f, name)
     time = time_words(sum(spent[kind] for kind in todo)) if all(spent[kind] for kind in todo if kind != EGG) else ""
     later = EGG in todo and not spent[EGG]
-    foot = "。".join(filter(None, (time, t("daily.all_egg_later" if later else "daily.all_note"))))
+    foot = "。".join(filter(None, (time, t("daily.all_egg_later" if later else "daily.all_note")))) + (t("daily.desk_note") if f.where == "desk" else "")
     if f.unpacking and set(todo) != {RUN}:
         go, foot = Press(go.text, go.do, go.arg, go.tone, False), t("daily.wait")
     return Bottom(ticks, line, foot if f.risk else t("daily.risk_first"), go)
@@ -392,9 +390,17 @@ class DailyPanel(Setting):
         self.agree.clicked.connect(lambda on: self.ask(Press("", "set_risk", bool(on))))         # 只有人亲手点才发
         self.go = BigButton(48, (18, 16, 15, 14))
         self.go.clicked.connect(lambda: self.settled and self._pressed(self.go.press))
+        self.clear_row, self.clear_see = QWidget(), Link(t("daily.clear_see"))          # 以前点过头的才有这一行，不拦着他开始
+        self.clear_see.setAccessibleName(f"{t('daily.clear_offer')}{t('daily.clear_see')}")
+        self.clear_see.clicked.connect(self._about_clear)
+        beside = QHBoxLayout(self.clear_row)
+        beside.setContentsMargins(0, 0, 0, 0)
+        beside.addWidget(Text(t("daily.clear_offer"), "small", "text2"), 1)
+        beside.addWidget(self.clear_see)
         self.desk_row = DeskLeft(self.ask)                    # 换成在后台跑以后，后台桌面还没弄好的，这里也要说
-        for widget in (line, picks, self.line, self.danger, self.agree, self.go, self.foot, self.desk_row):
+        for widget in (line, picks, self.line, self.danger, self.agree, self.go, self.foot, self.clear_row, self.desk_row):
             column.addWidget(widget)
+        self.clear_row.hide()
         self.box.addWidget(self.under)
 
     def css(self) -> str:
@@ -476,6 +482,21 @@ class DailyPanel(Setting):
         self._drawn = None
         self.sync()
 
+    # ---- 被奇波缠上 ----
+    def _about_clear(self) -> None:
+        """说明就在这一块里摊开，不弹窗。同意不同意都不影响捡。"""
+        self.refused = ""
+        self._hush()
+
+        def yes() -> None:
+            self.refused = "" if consent.agree(*actions.CLEARING) else t("daily.not_kept")
+            self.sync()
+            self._stay()
+        self.question.ask(t("daily.clear_say"), t("daily.agree_clear"), t("daily.keep_clear"), yes, self.sync, self.clear_see)
+        self.sync()
+        self.talk.verticalScrollBar().setValue(0)
+        self.question.no.setFocus()
+
     # ---- 开始以前，一样一样看 ----
     def _pressed(self, press) -> None:
         if press is not None and press.do in ("do_daily", "look_again"):
@@ -521,6 +542,7 @@ class DailyPanel(Setting):
 
         def yes() -> None:
             if consent.agree(*(actions.CHESTING if kind == CHEST else actions.PICKING)):
+                consent.agree(*actions.CLEARING)                # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
                 self._next()
             else:
                 self._stop(t("daily.not_kept"))
@@ -594,7 +616,8 @@ class DailyPanel(Setting):
         if self.asking and (doing or taken(f)):                 # 别处已经开始了：不能还问着，停止要露出来
             self._hush()
         name, want, asking = f.daily[0] if doing else self.name, self.want, self.asking
-        now = f, view, name, want, asking, self.unfolded, self.refused, chest_book.READY, look.color("text"), self.devicePixelRatioF()
+        offers = not (doing or taken(f)) and actions.offers_clear()
+        now = f, view, name, want, asking, offers, self.unfolded, self.refused, chest_book.READY, look.color("text"), self.devicePixelRatioF()
         if now == self._drawn:
             return
         self._drawn = now
@@ -607,8 +630,7 @@ class DailyPanel(Setting):
         for kind, block in self.cards.items():
             block.setVisible(kind in kinds)
             if kind in kinds:
-                card = CARDS[kind](f, name)
-                block.show_card(card, on or card.go is not None and card.go.do == "set_where" and not (doing or taken(f)))
+                block.show_card(CARDS[kind](f, name), on)
         if CHEST in kinds:
             self._draw_mimic(f, doing)
         for kind, tick in self.ticks.items():
@@ -624,6 +646,7 @@ class DailyPanel(Setting):
         self.settled.show(None if asking else (ready.go.text, ready.go.do))
         self.foot.say(self.refused or ready.foot)
         self.foot.dress(ink="bad" if self.refused else "text2")
+        self.clear_row.setVisible(offers)
         self.desk_row.show_left(f, not doing and f.where == "back")
         self._make_room()
 

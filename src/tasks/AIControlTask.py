@@ -18,7 +18,7 @@ from src.kibo import account, ai_control as protocol, camera_rate, kicked
 from src.kibo.game_locale import LocaleOCR, observe_boxes
 from src.kibo.camera import FRAME_S, pieces, push_view
 from src.kibo.camera_pitch import view_of
-from src.kibo.camera_agent import ChildInputError, ChildInputLost, tap_seconds, VERSION
+from src.kibo.camera_agent import ChildInputAway, ChildInputError, ChildInputLost, OwnInput, his_keys, tap_seconds, VERSION
 
 RISK = "我已了解键鼠模拟的封号风险"
 SETTLE = 1.5                                # 按完一下看到付费的字，画面可能还没展开完：最多再看这么久（秒）
@@ -43,6 +43,35 @@ def _map_frame_ms(mark, started, binding):
     if sum(timing) <= total+2:
         return waited, total, *timing
     return None
+
+
+def own_input(task) -> OwnInput:
+    """游戏开在用户自己的桌面上时，快手用的输入口。只在这里造。不该造的抛 Halted，写着为什么。"""
+    from src.kibo import map_service, pc_look, tested
+    from src.kibo.channel.work import Halted
+    try:
+        back = map_service.uses_child_session()
+    except Exception:                           # 问不出来的当该走后台：绝不能错按到他正用着的桌面上
+        back = True
+    if back:
+        raise Halted("后台桌面里的输入助手没连上，没有动手。请到「后台桌面」页看一眼，再试一次。")
+    if task.config.get(RISK) is not True:
+        raise Halted(f"请先勾选「{RISK}」，再试一次。")
+    window = getattr(task, "hwnd", None)
+    if not getattr(window, "hwnd", 0):
+        raise Halted("没有找到游戏窗口，没有动手。请先打开游戏，进到大世界，再试一次。")
+    try:
+        higher = pc_look.higher(window) is True
+    except Exception:                           # 问不出来的放行：真按不进去，画面不会动，外面看得出来
+        higher = False
+    if higher:
+        raise Halted(tested.STOPS["p.admin"])
+
+    def may():
+        """还许不许按着：任务开着、没暂停、整个软件没暂停、风险没取消。看守的那条线每一拍都问。"""
+        return (bool(task.enabled) and getattr(task, "paused", False) is not True and task.config.get(RISK) is True
+                and getattr(getattr(task, "executor", None), "paused", False) is not True)
+    return OwnInput(window.hwnd, may)
 
 
 def _met(lang):
@@ -586,7 +615,15 @@ class AIControlMixin(LocaleOCR):
             held = {"click": "mouse_" + key, "drag": "mouse_left"}.get(op, key)
             self.held.add(held)  # 即使框架在按下后抛错，也能补发释放。
         if op == "click":
-            self.click(a["x"], a["y"], key=key)
+            until = vars(self).get("_wheel_click_until", float("inf"))
+            self._wheel_click_until = min(until, a.get("expires", float("inf")))          # 真要点下去的那一刻再看一遍时限（KiboRouteTask.click）：等小窗让开也会耗掉几秒
+            try:
+                sent = self.click(a["x"], a["y"], key=key)
+            finally:
+                self._wheel_click_until = until
+            if sent is False:                   # 没有点：晚了，或者正好弹出了月卡
+                self.held.discard(held)
+                return {"late": True}
         elif op == "drag":
             self.swipe(a["x1"], a["y1"], a["x2"], a["y2"], duration=a.get("duration", .5))
         elif op == "move":
@@ -641,14 +678,20 @@ class AIControlMixin(LocaleOCR):
 
     def _after_input(self):
         """按完一下看看结果，返回 (付费画面上的那个字，不是就是空串, 画面上的字)。画面展开、收起的那一下字不全：主菜单会只显出
-        一个「商城」，大世界会只剩左侧任务里的「购买」。所以先什么都不按，再看几眼，一直是、一直认不出才算。正在付钱的画面不等。"""
+        一个「商城」，大世界会只剩左侧任务里的「购买」。所以先什么都不按，再看几眼，一直是、一直认不出才算。正在付钱的画面不等。
+        一个字都没有的也再看几眼：页面淡出的那一瞬间就是这样（20261225_155555，关编队页，当成出错停了手）。"""
         from src.kibo.channel import pages
         time.sleep(.15)
         frame, until = self._frame(), time.monotonic() + SETTLE
         while True:
             boxes, newer = self._boxes(frame, fresh=True), None
             if not (hit := protocol.paid_screen(boxes)):
-                return "", boxes
+                if boxes or not self.enabled or self.exit_is_set() or time.monotonic() >= until:
+                    return "", boxes
+                time.sleep(.1)
+                newer = self._new_frame(.3)
+                frame = frame if newer is None else newer
+                continue
             seen = pages.recognise(look_at(self, frame, boxes))
             if seen.scene not in ("paid", "unknown"):
                 return "", boxes
@@ -773,6 +816,11 @@ class AIControlMixin(LocaleOCR):
                 if frame is None or not still(frame):
                     return "画面已经换了，没有点", {"late": True}
                 a = {**a, "expires": asked + STILL_S}
+            if self._ai_child is None and not self.hwnd.is_foreground():        # 最后那一眼里他切走了：框架不按，也不说，下面会写成「完成」
+                raise ValueError("游戏已失去焦点，没有按")
+            if self._ai_child is None and vars(self).get("_took_over") is True and op in ("key", "click", "drag", "down") and his_keys():
+                self._aways = vars(self).get("_aways", 0) + 1           # 算切走过一回：等他松开，这一件从头做
+                raise ValueError("你正按着 Alt、Ctrl 或 Win，没有按")
             receipt = self._input(op, a) or {}
             if receipt.get("late"):
                 return "隔得太久了，画面可能已经换了，没有点", receipt
@@ -1316,7 +1364,8 @@ class _Hands:
         self.errand.tail = text
 
     def quick(self, keys=None, **more):
-        """战斗用的快手，用 with 打开。没有后台桌面的输入助手就停下：用户在自己桌面上玩的时候，战斗一律不开。more 是给自动星结换的那几样。"""
+        """战斗用的快手，用 with 打开。键鼠从后台桌面的输入助手出去，游戏开在用户自己桌面上的从 own_input() 出去；两样都没有就停下。
+        more 是给自动星结换的那几样。"""
         return _Quick(self, keys, **more)
 
 
@@ -1326,6 +1375,7 @@ class _Quick:
     - 最新那张画面上队伍栏和步行的技能栏都认得出、而且不到 0.3 秒，才发。菜单、对话、付费页、骑着坐骑都没有这两样，自然一个键都发不出去。
     - 另一条线程每两秒认一遍整屏的字。看到付费的字，或者认不成，当场松手。
     - 只认 play.KEYS 里的名字。用户叫停、暂停、别的任务要用、后台桌面断了、助手说没按成，都从 stopped() 说出来，循环下一拍就停。
+    - 自己的桌面（own）：用户切走了，当场全松、停手，这只快手作废（away）。等他回来是外面的事，回来重新拿一只。
 
     不是打架的（capture_hands.py）可以换三样：table 键表，{名字: (键, 中文名)}，玩家改过的键不管它；screen(画面) 把关，返回真假，
     或者这张画面上许按的那几个名字，转镜头叫 turn；tilt 许不许抬头低头。
@@ -1338,10 +1388,12 @@ class _Quick:
         from src.kibo import game_launcher as launch
         from src.kibo.battle import hud, play
         from src.kibo.channel.work import Halted
-        self.hands, self.task, self.client, self.Shot = hands, hands.task, hands.task._ai_child, play.Shot
-        if self.client is None:
-            raise Halted("自动战斗只在后台桌面里打。现在游戏开在你自己的桌面上，没有动手。")
-        if self._covered():                     # 一开始就问：下坐骑那几下也会打给前面那个窗口
+        self.hands, self.task, self.Shot = hands, hands.task, play.Shot
+        self.own, self.away = self.task._ai_child is None, False                # 游戏开在用户自己的桌面上；因为他切走停的手
+        self.client = own_input(self.task) if self.own else self.task._ai_child
+        if self.own:
+            self._face_him()
+        elif self._covered():                   # 一开始就问：下坐骑那几下也会打给前面那个窗口
             raise Halted("游戏不在后台桌面的最前面，没有开打。请到后台桌面里点一下游戏，再试一次。")
         self.screen, self.tilt = screen or hud.fighting_ui, tilt
         self.keys = {name: play.key_for(name, keys) for name in play.KEYS} if table is None else {name: row[0] for name, row in table.items()}
@@ -1363,18 +1415,44 @@ class _Quick:
         self.held, self.news, self.over, self.reading = set(), Condition(), Event(), Lock()
         self.hand = RLock()                     # 按下和松开不能叠在一起：别的线程叫停时，松键要排在正发着的「按下」后面
 
+    def _face_him(self):
+        """自己的桌面，拿起快手以前：跑图按着的前进先松开（那是另一条路按的，这边松不掉）；游戏要在最前面。
+        接管过的不去拽窗口，抛 Away 等他回来；还没接管的作业，是他刚点的，切过去一次。"""
+        from src.kibo.channel.work import AWAY, Away, Halted
+        if vars(self.task).get("_holding") is True:
+            self.task._hold_forward(False)
+        if self.client.front():
+            return
+        if vars(self.task).get("_took_over") is True:
+            raise Away(AWAY)
+        try:
+            self.task._front()
+        except ValueError as error:
+            raise Halted(f"{error}，没有开打。请从任务栏切到游戏，再试一次。") from error
+
     def __enter__(self):
         from src.kibo.channel.work import Halted
         if getattr(self.task, "_game_lang", None) != "zh-CN":
             raise Halted(f"{_lang_refusal(self.task)}，没有开打。")
-        Thread(target=self._grab, daemon=True, name="fight-frames").start()
-        self.aside(self.PAID_EVERY, self._paid)
-        self.aside(self.FRONT_EVERY, lambda frame, t: self._covered() and self._stop("游戏不在后台桌面的最前面了，已经停手。"))
+        if self.own:
+            self.client.open()
+        try:
+            Thread(target=self._grab, daemon=True, name="fight-frames").start()
+            self.aside(self.PAID_EVERY, self._paid)
+            if not self.own:                    # 自己的桌面由输入口自己看着，一秒几十回
+                self.aside(self.FRONT_EVERY, lambda frame, t: self._covered() and self._stop("游戏不在后台桌面的最前面了，已经停手。"))
+        except BaseException:
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *_):
         self.over.set()
-        self.release()
+        try:
+            self.release()
+        finally:
+            if self.own:
+                self.client.close()
 
     # ---- 眼睛 ----
 
@@ -1455,6 +1533,8 @@ class _Quick:
     def _wrong(self, frame):
         """这张画面上的字哪里不对，返回 (给用户的话, 还用不用再看)。认不成就当看到了付费的字：这一道关不能悄悄没了。"""
         from src.kibo.channel.work import SignedOut
+        if self._left():                        # 他切走了，手已经松了：这时候去认字，框架会让这条线一直睡
+            return "", False
         try:
             with self.reading:
                 boxes = self.task.ocr(frame=frame)
@@ -1480,12 +1560,26 @@ class _Quick:
     def now(self):
         return time.perf_counter()
 
+    def _left(self) -> bool:
+        """自己的桌面上，他是不是切走了：输入口说作废了、游戏不在最前面，或者窗口最小化、出了屏幕，框架自己停了。"""
+        return self.own and (self.client.away or not self.client.front()
+                             or vars(self.task).get("_frame_paused") is not None and getattr(self.task.executor, "paused", False) is True)
+
+    def _gone(self):
+        from src.kibo.channel.work import AWAY
+        self.away = True
+        self._stop(AWAY)
+
     def stopped(self):
-        from src.kibo.channel.work import Halted
+        from src.kibo.channel.work import Away, Halted
+        if not self.why and self._left():       # 排在暂停前面：最小化的时候框架会停掉整个软件，那不是他按的
+            self._gone()
         if not self.why:
             paused = getattr(self.task.executor, "blocked_by_pause", None)
             try:
                 self.hands._mind()
+            except Away:                        # 切走过又回来了的，也是
+                self._gone()
             except Halted as halt:
                 self.why = str(halt)
             else:
@@ -1550,6 +1644,9 @@ class _Quick:
             return False
         try:
             reply = self.client.call(cmd, **more)
+        except ChildInputAway:                  # 他切走了，这一下一定没发：不是助手出错，也没有说不准的
+            self._gone()
+            return False
         except ChildInputError as error:
             from src.kibo.game_launcher import try_again
             logger.warning("战斗时输入助手出错：%s %s", cmd, error)

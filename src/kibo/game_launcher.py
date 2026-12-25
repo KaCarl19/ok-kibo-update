@@ -11,7 +11,8 @@ from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, SERVERS, canonica
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
 MONTHLY = "自动关掉每日月卡和奖励画面"
-ENTER = "自动启动并进入大世界"             # 跑图设置里的开关，默认开：能不能替用户点「启动游戏」和「开始旅程」
+ENTER = "自动启动并进入大世界"             # 跑图设置里的开关，默认开：能不能替用户开启动器、点「启动游戏」和「开始旅程」
+BY_HIM = "没找到游戏，「自动启动游戏」又关着。请自己打开游戏，走到能走动的画面，再点开始。"
 # 已购月卡与获得物品可能分两层显示，分别识别后关闭。出现这些词说明是购买/续费界面，一律不点。
 _PAYMENT_WORDS = (*PAID_WORDS, "付费", "付款", "扣款", "金额", "订阅")
 BUY_WORDS = tuple(w for w in _PAYMENT_WORDS if w != "月卡") + ("前往",)
@@ -1326,6 +1327,8 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 if read_text is None:
                     raise LaunchPaused("请先用启动器打开游戏")
+                if allow_entry is not True:         # 主人 2026-12-25 要能关掉「自动启动游戏」：关了就连启动器也不开
+                    raise LaunchPaused(BY_HIM)
                 game = game_path(manager)
                 note_version(game)               # 游戏还没开：记下资源版本，好和本机地形数据核对
                 if code := here(game) if here is not None else "":

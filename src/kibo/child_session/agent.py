@@ -63,9 +63,11 @@ def main():
     host.agent_script = lambda: os.path.abspath(__file__)           # 它去起别的助手时，起的还是这一份
     agent_server.__file__ = os.path.join(HERE, "agent_server.py")   # 它重开自己时，在自己的文件夹里找 agent.py
     try:                                                            # 每一步留一句，助手没起来时看得出断在哪。记不成照样起
-        from src.kibo import helper_trail
+        from src.kibo import child_logon, helper_trail
         from ok.child_session import launcher
         helper_trail.watch_agent(project, agent, launcher)
+        child_logon.follow(project, launcher)                       # 提权后的那一步用：第一条路没成就换第二条
+        child_logon.open_directly(project, agent_server.Agent)      # 后台桌面里那一个用：启动器由它直接开
     except Exception:
         return agent.main()
     code = "出错"

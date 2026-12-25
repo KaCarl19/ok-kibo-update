@@ -17,7 +17,7 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack, stats_cloud
+from src.kibo import consent, data_pack, game_version, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
@@ -564,6 +564,8 @@ class ConsentPanel(Setting):
         elif one == actions.SENDING and errand is not None and errand.name == "home_dispatch" and errand.report is None:
             doing = errand.halt = True                      # 只叫停这一件。照上面那样停，会把给别的 AI 用的接口一起关掉，还不让它自己再开
         consent.withdraw(item.id, item.who)
+        if doing:
+            self.ask(Press("", "game_up"))
         left = item.id == stats_cloud.KIND and self._left_there()
         tell(self, t("toast.share_left") if left else t("toast.risk_off") if doing else t("toast.taken_back", name=title))
         self.sync()
@@ -689,6 +691,41 @@ class SoftwarePanel(Setting):
         if launcher is not None:
             put(self.boot, launcher.get(G.APP_LAUNCHER_AUTO_START) is True)
             put(self.update_way, next((i for i, (value, _name) in enumerate(UPDATES) if value == launcher.get(G.APP_LAUNCHER_UPDATE_METHOD)), -1))
+
+
+class ServerPanel(Setting):
+    """是哪个服。平时软件看画面上的字认；认错了，他自己选（玩家 2026-12-25：国服一直被说成繁中服）。跑着的时候不换。"""
+    WAYS = (("", "set.server_auto"), ("zh-CN", "set.server_cn"), ("ja", "set.server_ja"), ("zh-TW", "set.server_tw"))
+
+    def __init__(self):
+        super().__init__()
+        self.failed = False
+        self.way = choose([t(name) for _lang, name in self.WAYS], self._pick)
+        self.line = Line(t("set.server_line"), self.way)
+        self.box.addWidget(self.line)
+        self.box.addStretch(1)
+        self.paint_style()
+
+    def _pick(self, i: int) -> None:
+        try:
+            game_version.choose(self.WAYS[i][0])
+            self.failed = False
+        except OSError:
+            self.failed = True
+        self.sync()
+
+    def sync(self) -> None:
+        lang, busy = game_version.chosen(), going(find())
+        put(self.way, next(i for i, (key, _name) in enumerate(self.WAYS) if key == lang))
+        name = {key: t(words) for key, words in self.WAYS}.get(game_version.server(), "")
+        if busy or self.failed:
+            self.line.tell(t("set.wait_run" if busy else "set.server_failed"), "text2" if busy else "warn", works=not busy)
+        elif lang in ("ja", "zh-TW"):
+            self.line.tell(t("set.server_away_note", server=name))
+        elif lang:
+            self.line.tell(t("set.server_cn_note"))
+        else:
+            self.line.tell(t("set.server_was", server=name) if name and game_version.server() != "zh-CN" else t("set.server_auto_note"))
 
 
 # ---- 更新和关于 ----

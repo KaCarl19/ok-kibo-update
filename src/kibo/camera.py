@@ -400,7 +400,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
     成不了抛 LaunchPaused，那句话直接给用户看。
     号被顶下线、被查了的，抛过一次以后，用户自己再点开始之前，不管谁叫都直接抛同一句（docs/spec/kicked.md）。
     task 借来认字、记语言、写日志。check() 每一步前后都叫，不能再做时由它抛错。client 是后台桌面的输入助手。
-    entry 为假时只打开启动器，上面那两个按钮留给用户点。monthly：每天的月卡和奖励画面可以关。
+    entry 为假时不开启动器，也不点上面那两个按钮，停下请用户自己开。monthly：每天的月卡和奖励画面可以关。
     opening() 在真要点那两个按钮之前叫；seen(画面, 文字, 有没有小地图, 判断) 每看一眼叫一次；notify(一句话) 说走到哪了。
     midway：已经在大世界里做着事，半路又来的。这时见到标题页，不知道是怎么退出来的，不自己点进去。
     """

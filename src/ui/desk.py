@@ -10,11 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import time
 
-from src.kibo import child_apps, helpers_alive
+from src.kibo import child_apps, child_logon, helpers_alive
 from src.ui.texts import TEXTS, t
 
 SLOW_S = 25.                       # 平常十几秒就登录好、助手也进去了。过了这么久还没有，才说停在哪一步
-KINDS = "password", "blank", "locked", "net", "expired", "off"           # 帮助页 trouble.login.1 到 .6，一行一种
+KINDS = "password", "blank", "locked", "net", "expired", "off", "asked"  # 帮助页 trouble.login.1 到 .7，一行一种。asked 是本机自己断开的（代码 1）：没给密码、Windows 弹小窗来要，关掉了
 # 断开的代码 → 哪一种。不在里面的，把代码写出来
 FAILS = {int(code): kind for n, kind in enumerate(KINDS, 1) for code in t(f"trouble.login.{n}_at").split("、")}
 LOOK_S = 5.                        # 自己的桌面上开没开着游戏，隔这么久再看一眼
@@ -34,6 +34,7 @@ class Desk:
     helper: str = ""               # late、unsure 的时候，软件的助手：starting 正在再起一次，denied Windows 问要不要允许、他点了「否」，tried 起了两次都没成，空的 还没到那一步
     apart: bool = False            # 游戏只开在他自己的桌面上，里面没有
     refused: str = ""              # 想打开那个功能、没开成：admin 要管理员身份，no Windows 不让
+    barred: bool = False           # 这一次登录，Windows 不许在里面自己开要管理员身份的程序（child_logon.barred）。只有助手说得准的时候才是 True
 
 
 class Here:
@@ -101,7 +102,7 @@ def halfway(stage: str, helper: str, here: bool) -> str:
     if helper == "starting":
         return t("child.helper_again" if stage == "late" else "child.helper_starting")
     name = "_".join(filter(None, ("child.login", stage, helper, "here" if here else "")))
-    return t(name) + (t("child.helper_admin") if (stage, helper) == ("late", "tried") else "")
+    return t(name) + (t(f"child.helper_{child_logon.account() or 'admin'}") if (stage, helper) == ("late", "tried") else "")
 
 
 def read(tab) -> Desk:
@@ -111,7 +112,8 @@ def read(tab) -> Desk:
         return Desk(refused=child_apps.refused, apart=HERE.apart)
     on, (stage, game) = status.get("enabled"), stage_of(tab)
     return Desk(on, stage, getattr(tab, "_kibo_code", 0) if stage in ("password", "saved") else 0, child_apps.just_opened() and not status.get("saved_user"),
-                tab.view.is_connected is True or getattr(tab, "_starting", False) is True, bool(game), tab.view_only_switch.isChecked(), HERE.own, helper_of(stage), HERE.apart, "" if on else child_apps.refused)
+                tab.view.is_connected is True or getattr(tab, "_starting", False) is True, bool(game), tab.view_only_switch.isChecked(), HERE.own, helper_of(stage), HERE.apart, "" if on else child_apps.refused,
+                stage == "in" and (status.get("agent") or {}).get("barred") is True)
 
 
 def kind_of(d: Desk) -> str:
@@ -122,7 +124,7 @@ def kind_of(d: Desk) -> str:
 def why_not(d: Desk, away: bool = False) -> tuple:
     """登录没进去：(说什么、怎么办, 按钮上写什么, 按了做什么, 带什么)。away：那个按钮不在眼前，要先去「后台桌面」页。"""
     kind, saved, at = kind_of(d), d.stage == "saved", t("child.fail_at") if away else ""
-    if kind in ("password", "other") or kind == "expired" and saved:            # 改过密码，存着的那个就不对了
+    if kind in ("password", "other") or kind == "expired" and saved or kind == "asked" and not saved:            # 改过密码，存着的那个就不对了
         go = t("child.password_again" if saved else "child.password_go"), "desk_password", None
     elif kind in ("blank", "locked"):                                           # 再拿存着的那个去试，只会锁得更久
         go = (t("child.fail_blank_go"), "desk_login", "blank") if saved else (t("child.login_go"), "desk_login", None)
@@ -134,7 +136,7 @@ def why_not(d: Desk, away: bool = False) -> tuple:
         words = t("child.fail_other" if kind == "other" else "child.fail_fresh")
     else:
         forgets = saved and (go[1] == "desk_password" or go[2] == "blank")      # 这两种按钮自己就会先忘掉存着的
-        words = f"{cure(kind)}。" + t("child.fail_forget" if forgets else "child.fail_press" if kind == "password" else "child.fail_then", at=at, go=go[0])
+        words = f"{cure(kind)}。" + t("child.fail_forget" if forgets else "child.fail_press" if kind == "password" or kind == "asked" and not saved else "child.fail_then", at=at, go=go[0])
     return t("child.fail_code", code=d.code) + words, *go
 
 

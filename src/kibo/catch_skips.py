@@ -273,6 +273,8 @@ def tell(one: Catch) -> str:
         left = (f"，也可能是你点过名的{maybe[1]}，没有抓" if maybe else "，没看清是哪一种，说不定你点过名，没有抓" if one.why.startswith("没看清") else
                 "。不抓的名单读不出来，没有抓" if one.why == UNREAD else "，你点过名不抓")
         return f"碰到{who}{left}，留给你。{where}{used}"
+    if one.how == "unsure" and (got := re.match(r"抓到了一只(.+?)，是头一次抓到的", one.why)):         # 停过介绍页，确实抓到了：闪光的名字前面游戏不写，只差是不是它
+        return f"抓到了一只{got[1]}，用掉 {one.thrown} 张卡。游戏里不写它是不是闪光的，请到奇波小屋里看一眼是不是那只特殊的。{where}"
     if one.how == "unsure":
         return f"投出去{f' {one.thrown} 张，最后那张' if one.thrown > 1 else '一张，'}没看清抓没抓到，请到奇波小屋里看一眼。{where}"
     why = one.why.strip()

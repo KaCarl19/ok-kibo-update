@@ -12,7 +12,7 @@ import numpy as np
 
 from math import hypot, radians, remainder, tau
 from .locator import CENTER, FRAME_SIZE, RADIUS
-from .kibo_screen import RIM_MIN
+from .kibo_screen import RIM_MIN, place
 from .sweep import BEIJING, sweep_day_key
 
 DETECT_INTERVAL = 0.25
@@ -22,6 +22,15 @@ TRACK_STEP_M = 5.
 TRACK_NEIGHBOUR_M = 40.  # 与标记的归档半径一致，不干扰更远的独立轨迹
 ALERT_WINDOW = 3
 REARM = 60
+SCREEN_S = 6.
+SCREEN_LOOKS = 3
+SCREEN_SLACK_M = 3.
+SCREEN_MOVE_M = 12.
+SCREEN_CHANGE_M = 4.
+SCREEN_CHANGE_X = .04
+SCREEN_TRIP_M = 20.
+SCREEN_NEAR_M = 60
+SCREEN_R = 30.
 MIN_TEMPLATE_SIZE = 16
 MIN_SCORE = 0.50
 MIN_PURPLE = 40
@@ -43,8 +52,14 @@ def detect(frame_bgr, template):
     return detect_score(frame_bgr, template)[0]
 
 
-def detect_score(frame_bgr, template, *, scaled_templates=None):
-    return detect_location(frame_bgr, template, scaled_templates=scaled_templates)[:2]
+def detect_score(frame_bgr, template, *, scaled_templates=None, circle=None):
+    return detect_location(frame_bgr, template, scaled_templates=scaled_templates, circle=circle)[:2]
+
+
+def ring(frame):
+    """定位用的小地图裁片（locator.FRAME_SIZE 那个样子）里，圆在哪、多大。"""
+    ratio = frame.shape[0] / FRAME_SIZE[1]
+    return CENTER[0] * ratio, CENTER[1] * ratio, RADIUS * ratio
 
 
 def icon_to_map(fix_x, fix_y, fix_scale, icon_xy, frame_h):
@@ -130,7 +145,11 @@ def _supported_faded_icon(hsv, template, scale):
     return float(cv2.matchTemplate(actual, expected, cv2.TM_CCOEFF_NORMED)[0, 0]) >= .75
 
 
-def detect_location(frame_bgr, template, *, scaled_templates=None, extra=None):
+ICON_REACH = .95          # 图标中心离圆心最多几个半径。核对过的 337 处真图标最远 .83；实机认错的两处在 1.08、1.10（20261225_065351）
+
+
+def detect_location(frame_bgr, template, *, scaled_templates=None, extra=None, circle=None):
+    """circle 是小地图的圆（圆心、半径，照 frame_bgr 的像素）：给了就只认圆里的。游戏的图标中心最远到半径的八成多，再往外是游戏画面，紫色的光点会认错。"""
     frame_h, frame_w = frame_bgr.shape[:2]
     scale = frame_h / FRAME_SIZE[1]
     height, width = (round(size * scale) for size in template.shape[:2])
@@ -144,6 +163,9 @@ def detect_location(frame_bgr, template, *, scaled_templates=None, extra=None):
         if scaled_templates is not None:
             scaled_templates[size] = scaled
     scores = cv2.matchTemplate(frame_bgr, scaled, cv2.TM_CCOEFF_NORMED)
+    if circle is not None:
+        ys, xs = np.ogrid[:scores.shape[0], :scores.shape[1]]
+        scores[np.hypot(xs + width / 2 - circle[0], ys + height / 2 - circle[1]) > ICON_REACH * circle[2]] = -1
     _, best_score, _, _ = cv2.minMaxLoc(scores)
     first = None
     faded = None
@@ -244,6 +266,57 @@ class IconTracks(_DailySamples):
 
     def reset(self):
         self.tracks = []
+        self.looks = deque(maxlen=24)
+        self.screen_stats = None
+        self.screen_until = -1.
+
+    def on_screen(self, fix, heading, readings, now, scale):
+        """浮标能不能提醒、能不能估位置。每一拍只挑一处与当前米数对得上的。"""
+        if not self._current_day(now):
+            return False, None
+        if self.looks and (self.looks[-1][1].region != fix.region or now < self.looks[-1][0]):
+            self.looks.clear()
+        while self.looks and now - self.looks[0][0] > SCREEN_S:
+            self.looks.popleft()
+        current = [r for r in readings if r[1] is not None and getattr(r, "inside", True)]
+        if not current or self.looks and self.looks[-1][0] == now:
+            return False, None
+        self.looks.append((now, fix, heading, current))
+
+        def apart(a, b):
+            return hypot(a.x-b.x, a.y-b.y) * scale
+
+        heard, best = False, None
+        for horizontal, metres in current:
+            matched = []
+            for _, old, way, choices in self.looks:
+                reading = min(choices, key=lambda r: (abs(r[1]-metres), abs(r[0]-horizontal)))
+                if abs(reading[1]-metres) <= apart(old, fix) + SCREEN_SLACK_M + 1e-9:
+                    matched.append((old, way, reading))
+            if len(matched) < SCREEN_LOOKS:
+                continue
+            # 第三眼就要挡住粘在屏幕上的图案，不能等到走够估位置的距离。
+            xs, distances = zip(*(r for _, _, r in matched))
+            if max(distances)-min(distances) < SCREEN_CHANGE_M and max(xs)-min(xs) + 1e-9 < SCREEN_CHANGE_X:
+                continue
+            moved = max(apart(a, b) for i, (a, _, _) in enumerate(matched) for b, _, _ in matched[:i])
+            if moved + 1e-9 < SCREEN_MOVE_M:
+                continue
+            heard = True
+            near = min(distances)
+            if best is not None and near >= best[0]:
+                continue
+            stats = len(matched), distances[0], distances[-1], moved
+            if best is None:
+                self.screen_stats = stats
+            if moved + 1e-9 < SCREEN_TRIP_M or near > SCREEN_NEAR_M or any(way is None for _, way, _ in matched):
+                continue
+            points = [place(*row) for row in matched]
+            spot = points[distances.index(near)]
+            if all(hypot(x-spot[0], y-spot[1]) * scale <= moved/2 + 1e-9 for x, y in points):
+                best = near, spot
+                self.screen_stats = stats
+        return heard, best[1] if best else None
 
     def confirmed(self, candidates, frame, now, scale):
         if not self._current_day(now):
@@ -322,6 +395,15 @@ class SpecialKiboMonitor(_DailySamples):
         # restart the cooldown for an icon we already announced.
         if not self.alerted:
             self.last_hit = None
+
+    def once(self, now):
+        """浮标自己已经凑够三眼。只有真正提醒才写冷却，不给图标续票。"""
+        if not self._current_day(now):
+            return False
+        if self.alerted and now - self.last_hit < self.rearm:
+            return False
+        self.last_hit, self.alerted = now, True
+        return True
 
     def update(self, hit, now, *, confirmed=False):
         if not self._current_day(now):

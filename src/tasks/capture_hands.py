@@ -1157,7 +1157,7 @@ class _Round:
                     if why := self.port.stopped():  # 把关没放行、助手说没按的，就是没按。发出去了、回话丢了，才说不准
                         if self.port.unsure:
                             how, self.thrown, self.stirred, self.pending, self.pressed_at = "unknown", self.thrown + 1, True, True, self.port.now()
-                            why = "按下去的那一刻后台桌面断了，可能已经投出去一张，账上先按用掉算。请先看一眼它还在不在，再决定要不要再来。"
+                            why = ("按下去的那一下发没发出去说不准" if getattr(self.port, "own", False) is True else "按下去的那一刻后台桌面断了") + "，可能已经投出去一张，账上先按用掉算。请先看一眼它还在不在，再决定要不要再来。"
                         raise _Done("left", why)
                 elif looks:
                     self.signs = max(self.signs, len(self.eyes.marks(frame)))           # 投之前就有的标记，投完看见了不能当成它还在。标记会忽隐忽现，多看几眼

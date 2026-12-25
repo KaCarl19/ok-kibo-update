@@ -274,6 +274,9 @@ def _after_session_login(tab_type):
                         return
                 except Exception:
                     return
+            if getattr(tab, "_launching_agent", False) is True:     # 上一回登录起助手的还没走完：框架这时什么都不做就回来。先不算起过，等它走完，两秒一次的状态会再来
+                tab._kibo_login_signal = False
+                return
             tab._kibo_login_signal = False
             tab._kibo_status_session = None
             tab._kibo_status_generation = None
@@ -783,11 +786,30 @@ def use_our_agent():
     ours = str((Path(__file__).resolve().parents[1] / "kibo" / "child_session" / "agent.py").resolve())
     host.agent_script = lambda: ours
     from ok.child_session import launcher
+    from src.kibo import child_logon
     helper_trail.follow(host.project_dir(), launcher)
+    child_logon.follow(host.project_dir(), launcher)
+
+
+def ocr_gives_memory_back():
+    """识字引擎歇下来以后把内存还给系统（ocr_rest）。"""
+    from functools import wraps
+    from ok.task.TaskExecutor import TaskExecutor
+    from src.kibo import ocr_rest
+    original = TaskExecutor._create_ocr_lib
+    if getattr(original, "_kibo_patched", False):
+        return
+
+    @wraps(original)
+    def create(self, name):
+        return ocr_rest.watch(original(self, name))
+    create._kibo_patched = True
+    TaskExecutor._create_ocr_lib = create
 
 
 def apply():
     our_errors_reach_the_log()
+    ocr_gives_memory_back()
     broken_settings_are_kept()
     use_our_agent()
     from ok.core.start_controller import StartController

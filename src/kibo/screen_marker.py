@@ -11,6 +11,9 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from .look_down import RIM
+
+OVAL = 1.04
 REFERENCE_H = 1080
 ICON = Path(__file__).resolve().parents[2] / "assets/images/special_kibo_screen.png"         # 四十多张实拍取的中间值，只留图标，别的地方是透明的
 CORE = 14, 28, 22, 46               # 图标正中从肚子到脚下的一条，紫、青、白、黄、橙一层层的：先拿它在整张画面上找，再拿整个图标细比
@@ -131,15 +134,30 @@ def marker(frame, template=None, recognize=None, minimap_circle=None):
     return locate(frame, template, recognize, minimap_circle)[0]
 
 
+class Spot(tuple):
+    """原来的二元组，另记这一处是否在游戏画浮标的椭圆内。"""
+
+    def __new__(cls, horizontal, metres, inside):
+        spot = super().__new__(cls, (horizontal, metres))
+        spot.inside = inside
+        return spot
+
+
 def markers(frame, template=None, recognize=None, minimap_circle=None):
     """每一处标记的 (横向比例, 米数)，最像的在前。读不出米数的也给，是 None：知道那里有一只，别的图标就不会把它的位置占了。"""
     wide = frame.shape[1] / frame.shape[0] * REFERENCE_H if frame is not None and frame.ndim == 3 and frame.size else 1
-    return [(seen.x / wide, seen.metres) for seen in look(frame, minimap_circle)]
+    out = []
+    for seen in look(frame, minimap_circle):
+        u, v = (seen.x - wide/2) / REFERENCE_H, seen.y / REFERENCE_H - .5
+        out.append(Spot(seen.x / wide, seen.metres, hypot(u/RIM[0], v/RIM[1]) <= OVAL))
+    return out
 
 
 class WorkerScreen:
     """仅替换内置 worker 的画面标记入口，不修改独立地图或 bsm 全局函数。"""
     marker, markers = staticmethod(marker), staticmethod(markers)
+    quiet = "log"                # 小地图图标没亮时看浮标："" 关，"log" 只记日志，"on" 提醒
+    held = 0
     facing = None                # 镜头朝哪边，由跑图说（MapService.face）。没说的，当镜头和人朝一个方向
 
     def __init__(self, original):

@@ -173,7 +173,7 @@ def _digest(rows):
 def cells_for(region):
     """一张图的格子，整个会话只算一次（有数据包约半秒）。开飞前先调用一次，别等第一拍。"""
     from apmap.bsm.regions import load_game_boundary
-    return Cells.build(region, game_data.load(region), load_game_boundary().get(region))
+    return Cells.build(region, game_data.light(region), load_game_boundary().get(region))        # 只用地面和水面
 
 
 def prepare(*regions):

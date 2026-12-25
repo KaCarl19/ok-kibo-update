@@ -15,6 +15,7 @@ import time
 from uuid import uuid4
 
 from apmap.bsm.fsutil import replace as replace_file
+from apmap.bsm.kibo_screen import SCREEN_ONLY
 from apmap.bsm.render import METERS_PER_PIXEL
 from apmap.bsm.sweep import sweep_day_key
 from src.kibo import no_go
@@ -311,6 +312,8 @@ class KiboMarks:
                 x, y = no_go.within(region, ray[:2], (x, y))                          # 多远是猜的，别猜到墙外面去
 
             def counted(m):
+                if source == SCREEN_ONLY:
+                    m["onscreen"] = m.get("onscreen", 0) + 1
                 if here:
                     m["inside"] = m.get("inside", 0) + 1
                 if measured:
@@ -338,6 +341,10 @@ class KiboMarks:
                 return self._priority(m, x, y, distance(m), now, edge, frame_key)
 
             mark = min(eligible_marks, key=priority, default=None)
+            if source == SCREEN_ONLY and mark is not None and is_confirmed(mark):
+                # 抓、打都用 last 判断它还在不在。远远看到浮标不能续这个时间。
+                mark["float_at"] = now
+                return deepcopy(mark)
             observed = now, x, y
             source = source or ("小地图边缘方向" if edge else "小地图图标推算")
             radius = radius or (55 if edge else 8)
@@ -625,7 +632,8 @@ def judge(mark, passes):
                 since = t
             before = t
             if t - since >= PASS_S:
-                return f"多半看错了：只在小地图边上看到过，后来又从它 {reach:.0f} 米以内飞过，没再看到"
+                seen = "只远远看到过它头上的标记" if mark.get("source") == SCREEN_ONLY else "只在小地图边上看到过"
+                return f"多半看错了：{seen}，后来又从它 {reach:.0f} 米以内飞过，没再看到"
     return ""
 
 
@@ -659,8 +667,9 @@ def is_over(mark) -> bool:
 
 
 def is_likely(mark):
-    """没确认，但几个方向交在一处：看了很多眼的，或者眼数不多、可是那一处正好是个刷新点的。站在空气墙里看的（inside）走不开，交不出来，只看眼数。"""
-    return not is_confirmed(mark) and (mark.get("inside", 0) >= LIKELY or mark.get("source") == CROSSED and mark.get("radius", 55) <= CROSSED_M
+    """还没确认，但多次靠浮标估到，或几个方向交在一处。站在空气墙里看的（inside）走不开，只看眼数。"""
+    return not is_confirmed(mark) and (mark.get("onscreen", 0) >= 2 or mark.get("inside", 0) >= LIKELY
+            or mark.get("source") == CROSSED and mark.get("radius", 55) <= CROSSED_M
             and (mark.get("hits", 0) >= LIKELY or len(mark.get("rays") or ()) >= LINES and bool((mark.get("snap") or {}).get("id"))))
 
 

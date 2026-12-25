@@ -121,6 +121,11 @@ def _scan(root):
 
 @lru_cache(maxsize=4)
 def _load(region, folder):
+    return _read(region, folder)
+
+
+def _read(region, folder, solid=True):
+    """solid=False：不读碰撞体，那一份 solids 是 None。"""
     from src.kibo.colliders import Table
     folder = Path(folder)
     data = _manifest(folder)
@@ -142,7 +147,7 @@ def _load(region, folder):
                    if p["y"])    # 高度恰好是 0 的是表里没填（弗利斯有三个），不能当地面用
     limit = row.get("limit_y")
     return RegionData(region, str(data["version"]), (float(row["cx"]), float(row["cz"])), float(row["side"]),
-                      ground, surface, flags, Table.load(folder / f"{region}-solids.npz"),
+                      ground, surface, flags, Table.load(folder / f"{region}-solids.npz") if solid else None,
                       None if limit is None else float(limit), places)
 
 
@@ -164,6 +169,22 @@ def load(region, root=None):
         if data is not None:
             return data
     return None
+
+
+def light(region, root=None):
+    """只要地面、水面、传送点的用这个：碰撞体一张图占 65 到 70 MB，还要读 0.3 秒，这里不读，solids 是 None。
+    高度图是从文件映射的，不占内存。读不出来的照 load 那样办，该重装的重装。"""
+    for _, folder, card in packages(root):
+        if region not in card["regions"]:
+            continue
+        try:
+            data = _read(region, folder, solid=False)
+        except Exception:
+            data = None
+        if data is not None:
+            return data
+        break
+    return load(region, root)
 
 
 def verify(folder):

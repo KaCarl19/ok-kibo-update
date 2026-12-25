@@ -94,6 +94,7 @@ def _cc():
 KANA_LOOKALIKE = set("カロエタニハトヘへミノーﾞﾟ")
 VOTES_MIN = 3        # 繁中/日文至少累计这么多框
 VOTES_SHARE = .2     # 且占全部有文字框的两成以上，国服偶发误读不会被判成外服
+HOME_AGAIN = 8       # 认成外服以后，又看到这么多块不一样的、只有国服才这么写的字，外服的又不到两成：刚才认错了，改回国服
 
 
 @lru_cache(maxsize=2048)
@@ -246,20 +247,32 @@ def mainland(text):
         _only_simplified(char) and not _japanese_too(char) for run in re.findall("[㐀-鿿]{5,}", text) for char in run)
 
 
+@lru_cache(maxsize=4096)
+def _written_here(text):
+    """只有国服才这么写的一块字：里面有简体字，不是日文也常用的那种。「公告」「背包」哪个服都一样，不算。"""
+    return any(_only_simplified(char) and not _japanese_too(char) for char in text)
+
+
 def observe(task, names):
-    """记一眼画面上的字，认是哪个服，写进 task._game_lang。认不出的留 None：是「还没认出来」，不是国服也不是外服。"""
-    votes = Counter(filter(None, map(detect, names)))
-    if not votes:
+    """记一眼画面上的字，认是哪个服，写进 task._game_lang。认不出的留 None：是「还没认出来」，不是国服也不是外服。
+    他自己在设置里选过的，照他选的，不看画面。"""
+    from src.kibo import game_version
+    if lang := game_version.chosen():
+        task._game_lang = lang
         return
-    counts = task.__dict__.setdefault("_server_votes", Counter())
-    counts.update(votes)
-    total = sum(counts.values())
+    seen = task.__dict__.setdefault("_server_votes", {})            # 字 → 哪个服。一样的字只算一票：名字里带繁体字的人，一直挂在画面上，看三眼就凑够三票，国服被认成繁中服（玩家 2026-12-25）
+    new = {"".join(name.split()): lang for name in names if (lang := detect(name)) and len(seen) < 4000}
+    if not new:
+        return
+    seen.update(new)
+    counts = Counter(seen.values())
+    total = len(seen)
     foreign = [lang for lang in ("ja", "zh-TW")
                if counts[lang] >= VOTES_MIN and counts[lang] >= VOTES_SHARE * total]
     if foreign:
         task._game_lang = foreign[0]                # 有假名就是日服：日文汉字里「報酬」「強化」也算繁体票，常比假名还多
-    elif (getattr(task, "_game_lang", None) not in SERVERS and counts["zh-CN"] >= counts["ja"] + counts["zh-TW"]
-          and any(detect(name) == "zh-CN" and mainland(name) for name in names)):
+    elif (counts["zh-CN"] >= counts["ja"] + counts["zh-TW"] and any(detect(name) == "zh-CN" and mainland(name) for name in names)
+          and (getattr(task, "_game_lang", None) not in SERVERS or sum(lang == "zh-CN" and _written_here(name) for name, lang in seen.items()) >= HOME_AGAIN)):
         task._game_lang = "zh-CN"
 
 

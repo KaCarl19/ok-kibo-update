@@ -94,10 +94,12 @@ class EggGo(Button):
     def __init__(self, layer, open_door=lambda which: None):
         super().__init__("去捡蛋", size="small", variant="tonal")
         self.layer, self.open_door = layer, open_door
-        self.setToolTip("自动传送、飞到每个有蛋的蛋巢，把蛋捡进背包。会动鼠标键盘；只借这一趟，平时选的路线和高度捡完原样还回去")
+        self.about = "自动传送、飞到每个有蛋的蛋巢，把蛋捡进背包。会动鼠标键盘；只借这一趟，平时选的路线和高度捡完原样还回去"
+        self.setToolTip(self.about)
         self.clicked.connect(lambda: self.start([self.layer.canvas.region] if self.layer.nests() else []))
 
     def refresh(self):
+        self.setToolTip(self.about + ("。被奇波缠上时可以先帮你打掉，说明在「每天刷新」" if actions.offers_clear() else ""))
         self.show()
 
     def start(self, regions):
@@ -115,6 +117,7 @@ class EggGo(Button):
                 return
             if not consent.agree(*actions.PICKING):
                 return self.tell("没存下来，这次先不去。请再点一次。")
+            consent.agree(*actions.CLEARING)    # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
         self.off(name)
 
     def off(self, name, ask=True):

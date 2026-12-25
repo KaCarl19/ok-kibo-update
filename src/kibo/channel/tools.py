@@ -531,7 +531,7 @@ _ROWS = (
          "刷水灵仔，出了特殊的叫我", {"name": "水灵仔"},
          (Arg("name", "string", "奇波的名字，或者群落编号，如 群落12"), Arg("region", "string", "在哪张图刷：新芽山谷、弗利斯城邦。不填由软件挑有它的那张", default=""),
           Arg("minutes", "number", "最多刷多久", "分钟", 60),
-          Arg("who", "number", "让队伍里的几号位上场打，1 到 3。用户没说谁打就别填，谁在场谁打", "号位", 0)), risk=CHANGE, confirm=guard.FIRST, groups=(OUT,)),
+          Arg("who", "number", "让队伍里的几号位上场打，1 到 3。用户没说谁打就别填，软件从队里挑练度最高的上", "号位", 0)), risk=CHANGE, confirm=guard.FIRST, groups=(OUT,)),
     Tool("hunt_answer", "替用户回话", "打群落停下来问用户时，把用户选的那一项告诉它；不想刷了，也用它收尾。",
          "get_state 写着「在等用户回话」时：先把它问的和能选的念给用户，等他选了再填，别替他选。它没在问的时候只认三句：用户说「等一下」就填 暂停，要接着打填 继续，说「不刷了」填 收尾结束，世界等级会调回去；stop 是马上放手，等级不会调回去。",
          "抓到了", {"answer": "抓到了"}, (Arg("answer", "string", "用户选的那一项，照 get_state 里列的原样写"),),

@@ -23,7 +23,7 @@ from ok.ui.qt.kit.feedback import Pill
 from ok.ui.qt.kit.inputs import NumberBox, require_focus_for_wheel
 from ok.ui.qt.kit.layout import FlowLayout
 
-from src.kibo import consent, data_pack, run_index
+from src.kibo import consent, data_pack, run_index, tested
 from src.kibo.plain_words import classify
 from src.kibo.records import BEIJING
 from src.ui import actions, look
@@ -752,6 +752,26 @@ class RoutePanel(Setting):
             show_number(self.fill_minutes, minutes)
 
 
+# ---- 设置页上的「自动启动游戏」 ----
+class BootPanel(Setting):
+    """点开始以后，要不要替他打开游戏（主人 2026-12-25）。和「跑图习惯」里的「跑图前自动打开游戏」是同一项，那一块藏在进阶里，不好找。"""
+
+    def __init__(self):
+        super().__init__()
+        self.boot = flip(lambda on: plan().put({BOOT: bool(on)}))
+        self.line = Line(t("set.boot_line"), self.boot)
+        self.box.addWidget(self.line)
+        self.box.addStretch(1)
+        plan().changed.connect(self.sync)
+        self.paint_style()
+
+    def sync(self) -> None:
+        on, facts = plan().get(BOOT) is not False, self.fed.facts
+        put(self.boot, on)
+        self.line.tell(t("set.boot_off" if not on else "set.boot_desk" if facts is not None and facts.where == "desk" else "set.boot_on"))
+        self.line.when.say(t("auto.next") if flying(self.fed) else "")
+
+
 # ---- 跑图习惯 ----
 class HabitsPanel(Setting):
     """几个开关，改过的游戏按键，和「全部改回默认」。"""
@@ -861,7 +881,7 @@ class HabitsPanel(Setting):
         self.avoid_all.setVisible(some and not asking)
         for key, switch in ((BOOT, self.boot), (CHECK, self.check), (MONTH, self.month), (FRAMES, self.frames)):
             put(switch, get(key) is True)
-        desk = self.fed.facts is not None and self.fed.facts.where == "desk"
+        desk = self.fed.facts is not None and self.fed.facts.where == "desk" and not tested.DESK        # 自己的桌面上也会看了的，两种一样
         self.lines[CHECK].tell(t("auto.check_desk" if desk else "auto.check_note" if get(CHECK) is True else "auto.check_off"), works=not desk)
         self.lines[BOOT].tell("" if get(BOOT) is True else t("auto.boot_off"))
         self.lines[MONTH].tell(t("auto.month_note") if get(MONTH) is True else "")

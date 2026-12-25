@@ -49,6 +49,9 @@ SPARE = 1.6                            # 带不进去的，也先排好位置放
 CRUISE_M, SLANT, CLIMB_MPS = 15., .5, 6.                       # 平时离地这么高；往前一米能顺便升降几米；原地一秒升降几米
 PAIRS = 10_000                         # 直着飞过去要爬多高，一共最多算这么多对，从近的算起：一对约 0.1 毫秒，全算满一秒左右。实际用不到：最多的 24 种，要算的不到六千对
 CLASH = "和别的凑不到同一个世界等级，单独开一单能去"        # 去不了的缘故里的一种，后面接「几处」
+CAVE, NO_LAND, LATER = "在洞里", "旁边没有能落脚的地方", "要到更高的世界等级才出现"
+SKIPPED = {"首领": "是首领，不打", "任务怪": "是任务里的，不打", CAVE: "在洞里，头顶盖着，骑着坐骑落不下去", "落点太陡": "太陡，落不下脚"}          # rest() 里换个说法的几种
+ROOF_M, ROOFED = 6., .8                # 站位四周这么远也看，盖着的占到这么多才说在洞里：一棵树不算
 NINETY = log(10.)                      # 九成把握要平均时间的 2.3 倍
 
 
@@ -199,6 +202,7 @@ class Spot:
     climbs: tuple = ()                 # 从旁边几处直着飞过来，要爬升、下降多花几秒：((那一处的 key, 几秒), ...)。没写的当平地
     port_climb: float = 0.             # 从最近的传送点飞过来，也是这个
     stands: tuple = ()                 # 每只站在哪：((x, z, 脚下多高或 None), ...)，世界米
+    cave: bool = False                 # 挑不出落点，是因为它们在洞里：头顶全盖着
 
     @property
     def count(self):
@@ -253,7 +257,7 @@ def _unfit(spot, want, rates, keep_out, avoid, can_fight):
     if spot.quest:
         return "要看任务进度才出现"
     if all(code in want.late for code in mine):
-        return "要到更高的世界等级才出现"
+        return LATER
     if spot.appear and want.daylight is not (spot.appear == "白天"):
         return "这会儿不出现" if want.daylight is not None else f"只在{spot.appear}出现，软件还不会挑时候"
     if want.max_level is not None:
@@ -262,12 +266,16 @@ def _unfit(spot, want, rates, keep_out, avoid, can_fight):
             return "查不到等级"
         if level > want.max_level:
             return "等级太高"
+    if spot.cave:                                            # 洞常常也在首领领地底下：说落不下去，比说首领更像他在游戏里看到的
+        return CAVE
     if any(dist((spot.x, spot.z), (x, z)) <= r for x, z, r in keep_out):
         return "在首领领地里"
     if avoid is not None and avoid(spot.x, spot.z):
         return "在不能去的地方"
     if not spot.respawn_s:
         return "重生规则没认出来"
+    if spot.rough == inf:
+        return NO_LAND
     if spot.rough is not None and spot.rough > ROUGH_M:
         return "落点太陡"
     if all(rates.of(code) is None for code in codes):
@@ -292,10 +300,11 @@ def _looks(spots, want, gates, climb, fit):
     return [look for look, far in zip(looks, reach) if far == max(reach)]
 
 
-def places(lines, spots, rates, *, tier=1, max_level=None, sites=(), gates=None, climb=True, can_fight=attackable):
+def places(lines, spots, rates, *, tier=1, max_level=None, sites=(), gates=None, climb=True, keep_out=(), avoid=None, can_fight=attackable):
     """填单子的时候问：这几系放在一张单子上，在一张图上各有几处能去，{Line: (几处, {去不了的缘故: 几处})}。spots、gates 是那张图的。
-    看哪一档和 build 一个道理。地形、首领领地这时候还没看。"""
-    return _each(tuple(lines), list(spots), Want(tier=tier, max_level=max_level, sites=tuple(sites)), gates, climb, partial(choose, rates=rates, can_fight=can_fight))
+    看哪一档和 build 一个道理。spots 没看过地形、没给首领领地和禁飞区（keep_out、avoid，同 choose）的，就是只照资料说。"""
+    return _each(tuple(lines), list(spots), Want(tier=tier, max_level=max_level, sites=tuple(sites)), gates, climb,
+                 partial(choose, rates=rates, keep_out=keep_out, avoid=avoid, can_fight=can_fight))
 
 
 def _each(lines, spots, want, gates, climb, fit):
@@ -317,6 +326,14 @@ def told(found):
     """一系在几张图上各有几处 {图: (几处, {去不了的缘故: 几处})}，说给人听：「新芽山谷有 6 处能去，弗利斯城邦没有」。"""
     return "，".join(MAPS[region] + (f"有 {n} 处能去" if n else f"有 {sum(why.values())} 处，去不了（{_counted(why)}）" if why else "没有")
                     for region, (n, why) in found.items())
+
+
+def rest(why):
+    """去得了的说完以后，别的几处为什么不去：「另外 3 处在洞里……；1 处是首领，不打」。没有是空串。最多说三种缘故，剩下的只说几处。
+    要高一档才出现的别处另有一句，他自己没选的那几群不用说。"""
+    rows = sorted(((n, reason) for reason, n in why.items() if n > 0 and reason not in (LATER, CLASH, "不在选的那几群里")), key=lambda row: -row[0])
+    said = [f"{n} 处{SKIPPED.get(reason, reason)}" for n, reason in rows[:3]] + [f"还有 {sum(n for n, _ in rows[3:])} 处也去不了"] * bool(rows[3:])
+    return "另外 " + "；".join(said) if said else ""
 
 
 def _counted(reasons):
@@ -595,6 +612,13 @@ class HuntPlan:
         """这次去的几系，一系都至少有一处。单子没分的是空的。"""
         return self.want.lines
 
+    def rest(self):
+        """这张图上另外几处为什么不去。整系都不打的另有一句，不在这里再说一遍。"""
+        left = Counter(self.dropped)
+        for _, maps in self.absent:
+            left -= Counter(maps.get(self.region, (0, {}))[1])
+        return rest(left)
+
     @property
     def signature(self):
         """同一份计划才能从检查点接着做。从哪一处排起不算：重开以后人站在别处，第一处就换了。各系分开记账，分法变了也不能接。"""
@@ -851,7 +875,7 @@ def with_ground(spots, data, *, shut=None, others=(), ports=(), ground=None, pac
     ports = [tuple(at[:2]) for at in ports] or [(p.x, p.z) for p in data.places]
     for spot in spots:
         land, rough = landing(data, spot.stands or ((spot.x, spot.z, None),), shut=shut, others=others)
-        spot = replace(spot, land=land, rough=rough)
+        spot = replace(spot, land=land, rough=rough, cave=land is None and _roofed(data, spot.stands or ((spot.x, spot.z, None),)))
         port = min(ports, key=lambda at: dist(spot.where, at), default=None)
         out.append(spot if port is None else replace(spot, station=dist(spot.where, port), port_climb=climb(ground, port, spot.where) if ground else 0.))
     if ground is None:
@@ -913,18 +937,43 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND
     return None, inf
 
 
-def posts(data, start, stands, *, shut=None):
+def _roofed(data, stands):
+    """它们是不是在洞里：站的地方和四周六米，头顶几乎都有石头、地面盖着。"""
+    def covered(x, z, feet):
+        ground = data.surface.at(x, z)
+        feet = ground if feet is None else feet
+        return ground is not None and (ground - feet > COVER_M or data.solids is not None and any(low > feet + TALL_M for low, _ in data.solids.intervals(x, z)))
+    around = [(0., 0.), *((ROOF_M * dx, ROOF_M * dz) for dx, dz in ((1., 0.), (.7, .7), (0., 1.), (-.7, .7), (-1., 0.), (-.7, -.7), (0., -1.), (.7, -.7)))]
+    looks = [covered(x + dx, z + dz, feet) for x, z, feet in stands for dx, dz in around]
+    return sum(looks) >= ROOFED * len(looks)
+
+
+def posts(data, start, stands, *, shut=None, edge=True):
     """人在 start，要依次走到哪几个站位、各看一圈，才看得全这一群：先去离正中最近的，再去还没看到的里面最近的。
-    人只会直着走，中间有水、有坎、有东西挡着、经过不许去的地方的，不去。"""
+    人只会直着走，中间有水、有坎、有东西挡着、经过不许去的地方的，不去。一个都走不到跟前的，走到离它最近、看得到它名牌的干地；edge=False 就不去。"""
     left, out, here = [tuple(at[:2]) for at in stands], [], tuple(start[:2])
     middle = [sum(axis) / len(left) for axis in zip(*left)]
     while left:
         near = sorted(left, key=lambda at: dist(at, here if out else middle))
-        if (here := next((at for at in near if _walkable(data, here, at, shut)), None)) is None:
+        go = next((at for at in near if _walkable(data, here, at, shut)), None)
+        if go is None and edge:
+            go = next((spot for at in near if (spot := _short(data, here, at, shut)) is not None), None)
+        if go is None:
             break
+        here = go
         out.append(here)
         left = [at for at in left if dist(at, here) > SIGHT_M]
     return out
+
+
+def _short(data, a, b, shut):
+    """走不到 b 跟前（在水里、坎上）：从它那头一米一米往回退，退到走得到、又看得到它名牌的地方。没有是 None。"""
+    gap = dist(a, b)
+    for m in np.arange(gap - 1., max(gap - SIGHT_M, 0.), -1.):
+        spot = tuple(float(p + (q - p) * m / gap) for p, q in zip(a, b))
+        if _walkable(data, a, spot, shut):
+            return spot
+    return None
 
 
 def _walkable(data, a, b, shut):

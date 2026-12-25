@@ -30,7 +30,7 @@ from ok.ui.qt.shell.lazy_page import LazyPage
 from ok.ui.qt.tasks import tasks_page
 from shiboken6 import isValid
 
-from src.kibo import account, chest_book, child_apps, consent, data_pack, game_version, place_text, run_recorder, stats_cloud, tested, watch
+from src.kibo import account, chest_book, child_apps, child_logon, consent, data_pack, game_version, place_text, run_recorder, stats_cloud, tested, watch
 from src.kibo.ai import providers
 from src.kibo.game_locale import SERVERS
 from src.kibo.map_service import MapService
@@ -863,7 +863,7 @@ class Shell(Guide, QObject):
             raise RuntimeError("现在是什么状态算不出来，状态条会是空的，连停止按钮都没有")
         self.state.timer.timeout.connect(self.beat)         # 排在它自己那一拍后面，整个外壳只有这一个定时器
         Thread(target=place_text.portals, name="KiboPlaceNames", daemon=True).start()     # 头一次要读盘，别等发现了一只才读
-        self._version_at = max(map(changed_at, (game_version.STORE, game_version.SERVER)))
+        self._version_at = tuple(map(changed_at, (game_version.STORE, game_version.SERVER, game_version.CHOICE)))
         self.look_at_data()
         start = self.host.slot(self.window.stack.currentWidget())
         self.window._sync_kit_theme()                       # 主色换成固定的，见 ok_patches.install_theme_defaults
@@ -1140,7 +1140,7 @@ class Shell(Guide, QObject):
             pause = "resume" if view.id == "pause" else "pause" if view.id in ("run", "self") else ""
         return Now(dot, words, ink, view.linked, stop, view.id == "stopping", view.id == "help", pause,
                    facts.hotkey if facts.hotkey_ok else "", agent, paid,
-                   view.main.text if view.main is not None and view.main.do == "stop_all" and view.main.arg is True else "")
+                   next((press.text for press in (view.main, view.second) if press is not None and press.do == "stop_all" and press.arg is True), ""))        # 收尾时切走了的，大按钮让给「切到游戏」
 
     def _flying(self) -> bool:
         """正在跑图，等游戏打开、倒数也算。作业、录制、只量一次的、去捡蛋的、反复打奇波的、去一个地方的也停得掉，可那不是跑图，别说错。"""
@@ -1214,8 +1214,8 @@ class Shell(Guide, QObject):
         self._note_wrong()
         self._mind_desk()
         self._mind_guide()
-        busy, seen = data_pack.busy(), max(map(changed_at, (game_version.STORE, game_version.SERVER)))
-        if seen != self._version_at or self._unpacking and not busy:       # 刚看过一眼游戏是哪一版（软件打开以后、开游戏之前、游戏关上以后），或者认出是外服；别的页上点「再找一次」，可能装好了
+        busy, seen = data_pack.busy(), tuple(map(changed_at, (game_version.STORE, game_version.SERVER, game_version.CHOICE)))
+        if seen != self._version_at or self._unpacking and not busy:       # 刚看过一眼游戏是哪一版（软件打开以后、开游戏之前、游戏关上以后），或者认出是外服、他自己选了哪个服（改回自动是文件没了）；别的页上点「再找一次」，可能装好了
             self.look_at_data()
         self._version_at, self._unpacking = seen, busy
         self._keep_cards()
@@ -1722,7 +1722,10 @@ class Shell(Guide, QObject):
     # ---- 按钮 ----
     def do(self, press: Press, ticket: str | dict | None = None, asked: bool = False) -> None:
         """按下 View 里的一个按钮。actions 管的交给它，其余是下面的 _do_xxx，名字就是 press.do。ticket 是看过用卡清单以后拿到的，asked 是没有地方先问，见 actions。"""
+        held = press.do == "resume_run" and actions.on_hold()
         refused = actions.press(press, self.window, ticket, asked)
+        if refused == "" and (held or press.do == "stop_all" and actions.closing_hunt()):
+            self._game_up()
         if refused is None:
             getattr(self, f"_do_{press.do}")(press.arg)
         elif refused == "tested":
@@ -1940,14 +1943,17 @@ class Shell(Guide, QObject):
         self._lead("catchset", 1)
 
     def stop(self) -> None:
-        """停止。状态条、小窗、右下角图标和停止键，走的都是同一个 stop_all。上面写着「马上放手」的，就马上。"""
+        """状态条、小窗、右下角图标上点了「停止」，和停止键一样走 stop_all。上面写着「马上放手」的，就马上。停止键不经过这里：按它的时候游戏本来就在最前面。"""
         actions.press_stop(bool(self.now.halt))
+        if actions.closing_hunt():
+            self._game_up()
         self.state.tick()
         self.refresh()
 
     def toggle_pause(self) -> None:
         if self.now.pause == "resume":
-            actions.resume_run()
+            if actions.on_hold() and not actions.resume_run():
+                self._game_up()
         elif self.now.pause:
             actions.pause_run()
         self.state.tick()
@@ -2276,6 +2282,16 @@ class Shell(Guide, QObject):
             switch.setChecked(False)
             self._setup(hands=True)
             switch.toggled.connect(lambda _on: self._setup(hands=False), Qt.ConnectionType.SingleShotConnection)
+        facts = self.state.facts
+        if facts.where == "back" and facts.phase == "idle" and facts.desk.stage == "in" and not facts.desk.game:
+            from ok import og
+            manager = og.device_manager
+            self._later("替他打开启动器", lambda: child_logon.open_launcher(manager), self._launcher_opened)
+
+    def _launcher_opened(self, got) -> None:
+        """在里面自己点启动器，可能弹「不支持该请求」，所以由助手开。没开成才说一声。"""
+        if got not in ("opened", "already"):
+            self.toast(t("child.open_unknown" if got == "unknown" else "child.open_failed"), "warning")
 
     def _do_desk_check(self, _arg) -> None:
         desk.HERE.own = ""
@@ -2345,17 +2361,33 @@ class Shell(Guide, QObject):
         if self.state.view.id != "help" and not (hunt and hunt.tier):
             self.state.dismiss()
 
-    def _do_go_game(self, _arg) -> None:
-        """去后台桌面，或者切到游戏。只换前台窗口。框架自己的 bring_to_front 会按一下 Alt 键，界面里不许按键，不能用。"""
+    def _to_game(self) -> bool:
+        """把游戏切到最前面，没有窗口可切是假。只换前台窗口：框架自己的 bring_to_front 会按一下 Alt 键，界面里不许按键，不能用。
+        只许在他点我们窗口的那一下里叫。定时器、任务线程、停止键都不许：那时候他正用着别的窗口，会把游戏拽到上面来。"""
         from ok import og
+        if not native.live() or not (hwnd := int(getattr(og.device_manager.hwnd_window, "hwnd", 0) or 0)):
+            return False
+        user = native.user32()
+        if user.IsIconic(hwnd):
+            user.ShowWindow(hwnd, 9)                        # SW_RESTORE
+        user.SetForegroundWindow(hwnd)
+        return True
+
+    def _game_up(self) -> None:
+        """他刚点了答话、停止、接着跑，软件接下来要在游戏里动手：用自己的桌面，替他切过去，不用他再找。在后台跑的不用切。"""
+        if self.state.facts is not None and self.state.facts.where == "desk":
+            self._to_game()
+
+    def _do_game_up(self, _arg) -> None:
+        """别的页上点的停止、收回：反复打奇波要收尾的，替他切到游戏。"""
+        if actions.closing_hunt():
+            self._game_up()
+
+    def _do_go_game(self, _arg) -> None:
+        """去后台桌面，或者切到游戏。"""
         if self.state.facts.where != "desk":
             self._take_to(self.widgets.get("screen"))
-        elif native.live() and (hwnd := int(getattr(og.device_manager.hwnd_window, "hwnd", 0) or 0)):
-            user = native.user32()
-            if user.IsIconic(hwnd):
-                user.ShowWindow(hwnd, 9)                    # SW_RESTORE
-            user.SetForegroundWindow(hwnd)
-        elif native.live():
+        elif not self._to_game() and native.live():
             self.toast(t("toast.game_closed"), "warning")   # 没有窗口可切，点了不能一声不响。叫他再来点的，那一块得留着
             return
         self._turn_over()
@@ -2545,7 +2577,7 @@ class Shell(Guide, QObject):
             return
         region = order.region
         left = p_hunt.left_of(self._today()[0], region) if order.tiers else frozenset()
-        if why := p_hunt.barred(region, self.state.facts, p_hunt.grounds())[0] or p_hunt.unfit(order.special == "capture")[0]:
+        if why := p_hunt.barred(region, self.state.facts, p_hunt.grounds())[0] or p_hunt.closed(self.state.facts) or p_hunt.unfit(order.special == "capture")[0]:
             self.toast(why, "warning") if hunting.on(self.state.facts) else self._show_order(why)
         elif left <= hunting.passed:
             self._do_start_hunt({})
@@ -2570,7 +2602,7 @@ class Shell(Guide, QObject):
             self._refused(why)
 
     def _ask_left(self, region: str, left: frozenset) -> None:
-        """今天标出来、还没问过他的那几只，和单子那一页问的是同一句。答完从头再看一遍：挂着的时候又标出来一只、换成了用自己的桌面，都可能。"""
+        """今天标出来、还没问过他的那几只，和单子那一页问的是同一句。答完从头再看一遍：挂着的时候又标出来一只、把游戏关了，都可能。"""
         def picked(choice: str) -> None:
             if choice == "other":
                 hunting.passed.update(left)
@@ -2591,7 +2623,9 @@ class Shell(Guide, QObject):
 
     def _do_answer_hunt(self, picked) -> None:
         """反复打奇波的停下来问的话。picked 是 (哪一问, 选了哪一项)。"""
-        if not actions.answer_hunt(*picked):
+        if actions.answer_hunt(*picked):
+            self._game_up()
+        else:
             self.toast(t("state.hunt.ask_gone"), "warning")
 
     def _do_pack(self, pictures) -> None:
@@ -2889,6 +2923,8 @@ class Shell(Guide, QObject):
         self._leaving = time.monotonic() + (LEAVE_HUNT_S if self._hunting() else LEAVE_S)
         if self.now.stop:
             actions.press_stop()                            # 反复打奇波已经在收尾的不再叫：再叫一次就是马上放手，世界等级调不回去
+            if actions.closing_hunt():
+                self._game_up()                             # 「停下并退出」也是他点的停止。不切过去的话，要干等到最多两分钟，等级还是没调回去
             self.state.tick()
             self.refresh()
         self._leave(clicked=True)

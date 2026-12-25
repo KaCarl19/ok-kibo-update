@@ -124,7 +124,9 @@ def clues(project, session):
     try:
         said, alive = _registered(project, session)
         steps, own = _tail(project, FILE, 8), _tail(project, "child_session_agent.log", 3)
-        parts = [f"后台桌面是会话 {session}", machine(), said, "起助手的记录：" + " | ".join(steps) if steps else "没有留下起助手的记录",
+        from src.kibo import child_logon
+        kind = {"protected": "，开着「管理员保护」", "builtin": "，用的是自带的 Administrator 账号"}.get(child_logon.account(), "")
+        parts = [f"后台桌面是会话 {session}", machine() + kind, child_logon.told(child_logon.barred(session)), said, "起助手的记录：" + " | ".join(steps) if steps else "没有留下起助手的记录",
                  "助手自己最后说的：" + " | ".join(own) if own else "助手自己一句都没说过"]
         if alive is False and not (own and any(word in own[-1] for word in _BY_ITSELF)):
             parts.append("它没有自己收尾：崩了，或者被别的程序结束了")
@@ -151,9 +153,13 @@ def watch_agent(project, agent, launcher):
         said(message)
         note(project, message)
     agent._boot_log = boot_log
-    start, failed = launcher._create_process_as_user, set()
+    start, failed, asked = launcher._create_process_as_user, set(), set()
 
     def start_as_user(token, session, line, folder, elevated):
+        if session not in asked:                                        # 这一步是系统账号在跑，别人的登录也看得到
+            asked.add(session)
+            from src.kibo import child_logon
+            note(project, child_logon.told(child_logon.barred(session)))
         done = start(token, session, line, folder, elevated)
         if not done[0] and (elevated, done[2]) not in failed:           # 管理员那一份没成，框架接着用普通的，这句就丢了。隔 0.4 秒试一次，一样的只记一遍
             failed.add((elevated, done[2]))

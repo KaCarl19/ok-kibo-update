@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from src.kibo import catch_skips, stats_cloud
 from src.ui import newbie
 from src.ui.panels.p_ai import CostPanel, DoorPanel, MinePanel, NodPanel, SentPanel
-from src.ui.panels.p_auto import CalibPanel, HabitsPanel, RoutePanel
+from src.ui.panels.p_auto import BootPanel, CalibPanel, HabitsPanel, RoutePanel
 from src.ui.panels.p_box import BoxesPanel, HomeworkPanel
 from src.ui.panels.p_catch import CatchPanel
 from src.ui.panels.p_daily import DailyHome, DailyPanel
@@ -22,7 +22,7 @@ from src.ui.panels.p_home import LastPanel, StartPanel, TodayPanel, WatchPanel
 from src.ui.panels.p_hunt import HuntPanel
 from src.ui.panels.p_newbie import NewbiePanel
 from src.ui.panels.p_raise import BagPanel, PlanPanel, TeamPanel, TodoPanel, at_home, ready
-from src.ui.panels.p_set import AboutPanel, ConsentPanel, HotkeyPanel, LookPanel, NotifyPanel, SoftwarePanel
+from src.ui.panels.p_set import AboutPanel, ConsentPanel, HotkeyPanel, LookPanel, NotifyPanel, ServerPanel, SoftwarePanel
 from src.ui.panels.p_stats import SharePanel, TallyPanel
 from src.ui.panels.p_tools import ChestFinder
 
@@ -169,9 +169,11 @@ HELP = _new(
     PanelSpec("check", "help_adv.tools", CheckPanel, modes=ADVANCED, tall=130 + 38))
 SETTING = _new(
     PageSpec("setting", "nav.setting", "gear", group="bottom",
-             wide=((4, ("look", "hotkey", "notify")), (4, ("consent", "software")), (4, ("about",)))),       # 比例从 1 起，「窄一点」点三下就到头
+             wide=((4, ("look", "hotkey", "boot", "server", "notify")), (4, ("consent", "software")), (4, ("about",)))),       # 比例从 1 起，「窄一点」点三下就到头
     PanelSpec("look", "set.look", LookPanel, tall=157 + 38),
     PanelSpec("hotkey", "set.hotkey", HotkeyPanel, tall=96 + 38),
+    PanelSpec("boot", "set.boot", BootPanel, tall=96 + 38),
+    PanelSpec("server", "set.server", ServerPanel, tall=96 + 38),
     PanelSpec("notify", "set.notify", NotifyPanel, tall=112 + 38),
     PanelSpec("consent", "set.consent", ConsentPanel, min_h=86, max_h=260 + 38, grow=True),
     PanelSpec("software", "set_adv.software", SoftwarePanel, modes=ADVANCED, tall=258 + 38),

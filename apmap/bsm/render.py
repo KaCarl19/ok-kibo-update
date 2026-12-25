@@ -46,8 +46,17 @@ def _shade_source(source, geometry, factor, left, top, theme_name):
     return shaded
 
 
-@lru_cache(maxsize=4)
 def _shaded_display(data, geometry, factor, theme_name):
+    return (_shaded_big if factor == 2 else _shaded_small)(data, geometry, factor, theme_name)
+
+
+@lru_cache(maxsize=1)            # 一份 48 MB：只留正看着的那张图，换图时重做一次约 40 毫秒
+def _shaded_big(data, geometry, factor, theme_name):
+    return _shade_source(data.display[factor], geometry, factor, 0, 0, theme_name)
+
+
+@lru_cache(maxsize=3)            # 缩得很小的那一档，一份 3 MB
+def _shaded_small(data, geometry, factor, theme_name):
     return _shade_source(data.display[factor], geometry, factor, 0, 0, theme_name)
 
 
@@ -72,7 +81,8 @@ def _shaded_original_crop(data, geometry, left, top, right, bottom, theme_name):
 
 def clear_region_render_cache():
     forget_regions()
-    _shaded_display.cache_clear()
+    _shaded_big.cache_clear()
+    _shaded_small.cache_clear()
     _shaded_tile.cache_clear()
 
 

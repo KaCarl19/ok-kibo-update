@@ -38,7 +38,7 @@ def shut(spot, leave: bool) -> str:
         return t(WHYS.get(spot.closed, "daily.shut_other"))
     if leave and spot.kind == MIMIC_ONLY:
         return t("daily.shut_mimic")
-    return t("daily.shut_no_way") if leave and spot.kind == MAYBE and not spot.flee else ""
+    return ""
 
 
 class DayChestLayer(QObject):

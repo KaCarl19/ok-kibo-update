@@ -53,7 +53,8 @@ class Agreed:
         return all(consent.given(*item) for item in self._items(tool))
 
     def add(self, tool):
-        for item in self._items(tool):
+        from src.ui import actions
+        for item in (*self._items(tool), *([actions.CLEARING] if tool == "pick_egg" else [])):          # 卡片上也写着会先打掉缠上来的。少了这一条照样能捡，所以不算在 _items 里
             consent.agree(*item)
 
     def discard(self, tool):

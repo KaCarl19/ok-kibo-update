@@ -111,6 +111,7 @@ class Controller:
         self.wanted = 0                 # 连续几次觉得该换目标
         self.saving_since = None        # 星决技从什么时候开始攒着
         self.absent = 0                 # 几号位本来就没指望她上场：她倒着，不算「倒下几个人就撤」里的
+        self.mash, self.doing = False, ""       # 普攻没收招的时候也接着点（连点），由打的循环定；最近真做出来的是哪一招
 
     # ------------------------------------------------------------ 两个循环
 
@@ -154,15 +155,16 @@ class Controller:
                 return Intent(name, f"{p.name}的{ACTIONS[name]}好了")
         if swap := self._better_hero(r, land):
             return swap
-        if self.free_at.get("attack", -math.inf) > land + EARLY:
+        if self.free_at.get("attack", -math.inf) > land + EARLY and not (self.mash and self.doing == "attack" and not p.order):          # 会放技能的不连点：多出来的那一下普攻会把技能挤到后面去
             return Intent("wait", "上一个动作还没做完")
         return Intent("attack", "没有别的可放")
 
     def pressed(self, intent, t):
-        """输入层在 t 时刻真的按下了。不回报也能打，只是冷却和动作占用全靠看画面。"""
+        """输入层在 t 时刻真的按下了。不回报也能打，只是冷却和动作占用全靠看画面。返回假：上一招还早着，这一下游戏不理。"""
         me, p, name = self.active or 1, self._me(), intent.action
         if self.free_at.get(SAME_WAIT.get(name, name), -math.inf) > t + BUFFER:
-            return      # 上一招还没做完，游戏不会理这一下
+            return False        # 上一招还没做完，游戏不会理这一下
+        self.doing = name
         if intent.hit is not None:
             self.answered.append(intent.hit)
         if name == "target":

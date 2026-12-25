@@ -304,6 +304,55 @@ class _KiboSamples:
         return True
 
 
+class _QuietLog:
+    """空白从图标第一次缺席算起。两种日志各十秒最多一行，只记间隔和读数。
+    不到两秒的是漏认了几拍，不写也不占名额；十秒里不止一段的攒着，一行里写最长的那段。中间丢过定位的照算，写明。"""
+    SHORT = 2.
+    IDLE = 3.           # 图标一直没出现过时，隔这么久看一眼就够：看一次要一个核心四五十毫秒，只为写日志不值得每秒看
+
+    def __init__(self):
+        self.next_gap = self.next_detail = 0.
+        self.clear()
+
+    def clear(self):
+        self.gaps = []
+        self._restart()
+
+    def _restart(self):
+        self.last_icon = self.missing = None
+        self.looks = self.read = 0
+        self.lost = False
+
+    def unplaced(self):
+        """丢了定位的那几拍：图标亮没亮说不准，这一段接着算，写的时候注明。"""
+        self.lost = self.lost or self.missing is not None
+
+    def sample(self, now, single, checked, measured):
+        if not single:
+            if self.missing is not None and now - self.missing >= self.SHORT:
+                self.gaps.append((now - self.missing, self.looks, self.read, self.lost))
+            if self.gaps and now >= self.next_gap:
+                seconds, looks, read, lost = max(self.gaps)
+                logging.getLogger("ok.apmap").info("图标没亮 %.2f 秒，看了 %d 次浮标，读出米数 %d 次%s%s", seconds, looks, read,
+                                                    "，中间丢过定位" if lost else "", f"（攒了 {len(self.gaps)} 段，这是最长的）" if len(self.gaps) > 1 else "")
+                self.gaps, self.next_gap = [], now + 10
+            self._restart()
+            self.last_icon = now
+        elif self.last_icon is not None:
+            if self.missing is None:
+                self.missing = now
+            self.looks += checked
+            self.read += measured
+
+    def detail(self, now, stats, spot):
+        if now >= self.next_detail:
+            count, first, last, moved = stats
+            ago = "还没亮过" if self.last_icon is None else f"距上次亮 {now-self.last_icon:.2f} 秒"
+            logging.getLogger("ok.apmap").info("画面标记 %d 眼，从 %d 米到 %d 米，人挪了 %.1f 米，%s，图标%s",
+                                                count, first, last, moved, "会标" if spot else "不标", ago)
+            self.next_detail = now + 10
+
+
 class LiveWorker:
     def __init__(self, hz, region, *, capture_factory=None, include_pois=True):
         self.include_pois = include_pois
@@ -635,6 +684,9 @@ class LiveWorker:
         kibo_template = None
         kibo_scaled = {}
         next_screen_probe = 0
+        next_quiet_look = 0.
+        screen_broken = False
+        quiet_log = _QuietLog()
         reacquire_until = -1.
         next_kibo_sample = 0
         kibo_enabled = None
@@ -655,6 +707,7 @@ class LiveWorker:
                     landing = request[3] if len(request) == 4 else None
                     generation, region, route_only = self.tracking_selection
                     kibo_monitor.reset()
+                    quiet_log.clear()
                     kibo_samples = _KiboSamples()
                     alert_search_until = -1.
                     alert_shortcuts = 0
@@ -769,6 +822,7 @@ class LiveWorker:
                 epoch += 1
                 last_frame = None
             if snapshot[0] != previous_window[0] or capture.client_key != previous_key:
+                quiet_log.clear()
                 kibo_monitor.reset()
                 kibo_samples = _KiboSamples()
                 alert_search_until = -1.
@@ -787,6 +841,7 @@ class LiveWorker:
                 self.special_kibo_failed = False
                 kibo_template = None
                 kibo_scaled.clear()
+                quiet_log.clear()
                 kibo_monitor.reset()
                 kibo_samples = _KiboSamples()
                 alert_search_until = -1.
@@ -878,7 +933,13 @@ class LiveWorker:
             # 先验完本拍的异步票再判定坐标。失锁时只记短期重采期限，绝不缓存图标位置。
             located = (fix is not None and state == "已定位" and not tracker.provisional
                        and not fix.provisional and not calibrating and tracker.landing_until is None)
+            held = getattr(kibo_screen, "held", 0) and getattr(kibo_screen, "quiet", "") != "log"      # 只写日志的时候照看：最长的空白正好在落地去抓的那一阵
+            if tracks and (not located or held):
+                # 丢定位或暂停看浮标，即使只在两次采样之间断了一拍，也不能跨过去凑三眼。
+                tracks.looks.clear()
+                quiet_log.unplaced()
             if tracks and located and kibo_samples.changed_region(fix.region):
+                quiet_log.clear()
                 # 自动定位可能不换代就换区。新图不继承上一区的提醒票、冷却或反馈。
                 kibo_monitor.reset()
                 tracks.reset()
@@ -907,26 +968,46 @@ class LiveWorker:
                         kibo_template = special_kibo.load_template()
                     ready = ()
                     edges = []
+                    quiet = ""
+                    screen_alert = False
                     if located:
                         extra = [] if tracks else None
                         sightings = []
                         hit, score, icon = special_kibo.detect_location(
-                            frame, kibo_template, scaled_templates=kibo_scaled, extra=extra)
+                            frame, kibo_template, scaled_templates=kibo_scaled, extra=extra, circle=special_kibo.ring(frame))
                         single = not hit
                         candidate = icon if hit else kibo_screen.rim_candidate(frame, kibo_template)
                         icons = [] if candidate is None else [(score, candidate), *(extra or ())]
                         readings = []
+                        if tracks and not screen_broken and not held:
+                            quiet = getattr(kibo_screen, "quiet", "")
+                        checked = measured = False
+                        if icons and quiet == "log":
+                            next_quiet_look = min(next_quiet_look, start + 1.)       # 出现过了，灭了以后照旧每秒看
                         if icons and start >= next_screen_probe:
                             next_screen_probe = start + .5
                             try:
                                 readings = kibo_screen.markers(capture.grab_client(), kibo_template, sweep.ocr.recognize, capture.circle)
                             except (ValueError, OSError, cv2.error):
                                 pass
+                            checked = True
+                        elif not icons and quiet and start >= next_quiet_look:
+                            try:
+                                before = perf_counter()
+                                readings = kibo_screen.markers(capture.grab_client(), kibo_template, sweep.ocr.recognize, capture.circle)
+                                cost = perf_counter() - before
+                                checked = True
+                                measured = any(r[1] is not None and getattr(r, "inside", True) for r in readings)
+                                rare = quiet == "log" and not readings and quiet_log.last_icon is None
+                                next_quiet_look = start + max(.5 if measured else quiet_log.IDLE if rare else 1., cost * 12)
+                            except Exception:
+                                logging.getLogger("ok.apmap").error("画面标记读取出错，暂停单独看浮标")
+                                screen_broken, quiet, readings = True, "", []
                         minis = []
                         for _, spot in icons:
                             x, y, edge = special_kibo.icon_to_map(fix.x, fix.y, fix.scale, spot, frame.shape[0])
                             minis.append((x, y, single or edge or kibo_screen.clamped(frame, spot)))
-                        heading = estimate_heading(frame) if icons else None
+                        heading = estimate_heading(frame) if icons or readings else None
                         # 每个图标各配各的米数。画面上看得到米数、只有一个颜色像的又配不上，它连方向都不算。
                         results = [kibo_screen.estimate(fix, mini, heading, reading, single_channel=single)
                                    for mini, reading in zip(minis, kibo_screen.pair(fix, minis, heading, readings))]
@@ -951,13 +1032,34 @@ class LiveWorker:
                                 self.events.put(("special_kibo_seen", observation))
                     else:
                         kibo_monitor.last_rays = []
-                        hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled)
+                        hit, score = special_kibo.detect_score(frame, kibo_template, scaled_templates=kibo_scaled, circle=special_kibo.ring(frame))
                         if tracks:
                             tracks.reset()
                             if hit:
                                 reacquire_until = start + special_kibo.DETECT_INTERVAL
                     # 没有坐标时保留原来的两次命中提醒，不能借用轨迹确认或写入标点。
                     alerted = kibo_monitor.update(hit, start, confirmed=bool(ready))
+                    if quiet:
+                        try:
+                            if quiet == "log":
+                                if single and icons and checked:
+                                    measured = any(r[1] is not None and getattr(r, "inside", True) for r in readings)
+                                quiet_log.sample(start, single, checked, measured)
+                            if readings and single and not edges and not sightings:
+                                heard, spot = tracks.on_screen(fix, heading, readings, start, kibo_screen.METERS_PER_PIXEL[fix.region])
+                                if quiet == "log" and heard:
+                                    quiet_log.detail(start, tracks.screen_stats, spot)
+                                if quiet == "on" and heard:
+                                    # 连续看着同一个浮标，满一分钟也不能抢走下一只图标的提醒。
+                                    if not alerted and start > tracks.screen_until:
+                                        screen_alert = alerted = kibo_monitor.once(start)
+                                    if alerted or start <= tracks.screen_until:          # 被冷却挡下的不算报过：冷却一到还看得见，就要响
+                                        tracks.screen_until = start + special_kibo.SCREEN_S
+                                    if spot is not None:
+                                        edges.append((fix.region, *spot, True, score, kibo_screen.SCREEN_ONLY, special_kibo.SCREEN_R, None))
+                        except Exception:
+                            logging.getLogger("ok.apmap").error("画面标记判断出错，暂停单独看浮标")
+                            screen_broken = True
                     kibo_sample = start, bool(hit), round(float(score), 3), alerted
                     if tracks and not located and hit and not capture_state and not calibrating:
                         if alerted:
@@ -972,7 +1074,9 @@ class LiveWorker:
                                 and tracker.next_global > start + SEARCH_INTERVAL):
                             tracker.next_global = start + SEARCH_INTERVAL
                             alert_shortcuts += 1
-                    if alerted:
+                    if screen_alert:
+                        logging.getLogger("ok.apmap").info("特殊奇波提醒：画面标记")
+                    elif alerted:
                         logging.info("特殊奇波提醒 分数 %.2f", score)
                     if tracks:
                         # 一次性传给内置地图，避免旧观测借给无坐标提醒，换区时整批丢弃。

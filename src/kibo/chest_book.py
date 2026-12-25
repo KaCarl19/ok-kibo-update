@@ -113,7 +113,7 @@ def known(region, when=None, strict=False):
 
 
 def _reachable(spot, leave):
-    return not spot.closed and not (leave and (spot.kind == MIMIC_ONLY or spot.kind == MAYBE and not spot.flee))
+    return not spot.closed and not (leave and spot.kind == MIMIC_ONLY)
 
 
 def _todo(region, rows, leave, again):
@@ -125,7 +125,7 @@ def _todo(region, rows, leave, again):
 
 
 def todo(region, when=None, leave=True, again=False, strict=False):
-    """今天还该去的，路过时看见过的排前面。leave：选的是「不管它」，没路跑的、稳是宝箱怪的不去。again：没看清、没开成的也去。strict 见 known。"""
+    """今天还该去的，路过时看见过的排前面。leave：选的是「不管它」，稳是宝箱怪的不去。again：没看清、没开成的也去。strict 见 known。"""
     return _todo(region, known(region, when, strict), leave, again)
 
 

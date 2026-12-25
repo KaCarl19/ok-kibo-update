@@ -114,6 +114,8 @@ def markers(frame, template, recognize=None, minimap_circle=None):
     return [reading] if reading else []
 
 
+SCREEN_ONLY = "只有画面标记"
+DROP_M = 18.
 RIM_MIN = .66
 APART = 45          # 画面上的标记和小地图图标的方向最多差多少度。箭头跟着人转，不跟着镜头：飞着的时候差 20 度以内，转弯时能差 30 多度
 CLEARLY = 15        # 换一种配法要多差这么多度，才算分得清
@@ -144,6 +146,16 @@ def clamped(minimap, icon):
 def _facing(heading, horizontal, hfov):
     """画面上横向这一处朝哪边。"""
     return math.radians(heading) + math.atan((2*horizontal-1)*math.tan(math.radians(hfov/2)))
+
+
+def place(fix, heading, reading, hfov=90):
+    """只凭浮标估一个大致位置，没朝向就不猜。"""
+    if heading is None:
+        return None
+    horizontal, distance = reading
+    angle = _facing(heading, horizontal, hfov)
+    pixels = math.sqrt(max(0, distance**2 - DROP_M**2)) / METERS_PER_PIXEL[fix.region]
+    return fix.x + math.sin(angle)*pixels, fix.y - math.cos(angle)*pixels
 
 
 def pair(fix, minis, heading, readings, hfov=90):
@@ -201,7 +213,7 @@ def estimate(fix, mini, heading, reading, hfov=90, *, single_channel=False):
     if edge:
         if reading:
             # 18 米是地形高差先验，精度圈保留至小地图距离下界的不确定性。
-            ground = max(lower, math.sqrt(max(0, distance**2 - 18**2)))
+            ground = max(lower, math.sqrt(max(0, distance**2 - DROP_M**2)))
             radius = max(12, ground-lower, distance-ground)
             source = "画面测距＋小地图"
         else:

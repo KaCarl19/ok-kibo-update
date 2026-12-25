@@ -293,7 +293,8 @@ def rate(frame, read):
 
 
 def _percent(text):
-    found = re.fullmatch(r"[^\d.]*(0|[1-9]\d{0,2})(\.\d)?(?:[^\d.].*)?", re.sub(r"\s", "", text))
+    """低于百分之一的，游戏写两位小数：0.75%（20261225_091817，56 级的用白卡）。"""
+    found = re.fullmatch(r"[^\d.]*(0|[1-9]\d{0,2})(\.\d{1,2})?(?:[^\d.].*)?", re.sub(r"\s", "", text))
     value = float(found[1] + (found[2] or "")) / 100 if found else 2.
     return value if value <= 1 else None
 

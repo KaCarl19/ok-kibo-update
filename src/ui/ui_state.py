@@ -351,7 +351,7 @@ def _reach(f: Facts) -> str:
 # ---- 每天刷新：还剩什么 ----
 def why_not(f: Facts, kind: str, name: str = BOTH) -> str:
     """这一样现在为什么做不了，day_plan.barred 里的一种，空的是能做。name 是做哪张图：两张里有一张能用就算能做。"""
-    return day_plan.barred(kind, back=f.where == "back", ground=not set(day_plan.maps_of(name)) <= set(f.bare), abroad=bool(f.server), ready=chest_book.READY)
+    return day_plan.barred(kind, ground=not set(day_plan.maps_of(name)) <= set(f.bare), abroad=bool(f.server), ready=chest_book.READY)
 
 
 def day_left(f: Facts, name: str):
@@ -410,7 +410,7 @@ def barred_words(f: Facts, kind: str, name: str) -> str:
         return t("daily.abroad", server=f.server)
     if kind != day_plan.RUN and bare:
         return t("daily.no_ground", map="、".join(MAPS[region] for region in bare), names=t(f"daily.{kind}"))
-    return t("daily.chest_back") if why == "back" else ""
+    return ""
 
 
 def nothing_words(f: Facts, name: str, want) -> str:
@@ -503,6 +503,7 @@ def desk_steps(f: Facts, here: bool = False) -> tuple:
         note, go = t(f"child.{d.own}"), Button(t("child.own_go"), "desk_check")
     elif at == 2:                                              # maybe_here 只是猜的，也许能一起开：提醒一句，照样给他打开
         note = (t("child.maybe_here") if d.own else "") + t(f"child.{'maybe' if d.own else 'game'}_{'note' if d.look_only else 'hands'}")
+        note += t("child.game_barred") if d.barred else ""
         go = Button(t("child.game_go"), "desk_hands")
     elif at == 3:
         note, go = t("child.walk_note"), Button(t("child.walk_go"), "desk_done")
@@ -706,7 +707,7 @@ def _ready(f: Facts) -> View:
         hint = t("start.fresh")
     else:
         stop = t("state.ready.stop", key=f.hotkey) if f.hotkey and f.hotkey_ok else t("state.ready.stop_nokey")
-        hint = ("" if f.link == "on" else t("state.ready.launch")) + stop
+        hint = ("" if f.link == "on" else t("state.ready.launch" if f.enter else "state.ready.by_hand")) + stop
     go, on = Button(t("start.go"), "start_run"), _go_on(f)
     view = View("ready", "dot", t("start.ready_mini"), t("start.ready_mini"), ticks=ticks, main=go, small=_plan(f) + hint)
     if on:
@@ -868,14 +869,20 @@ def _run(f: Facts) -> View:
 SHOWN = ("portal", "reopen", "rejoin", "stand")       # 打的时候别的都不提：站在地上，认不出位置、绕开东西是常事
 
 
+def _key(f: Facts) -> str:
+    """停止键叫什么。没设、被别的软件占了的是空的，不能叫他去按。"""
+    return f.hotkey if f.hotkey_ok else ""
+
+
 def _hunt(f: Facts) -> View:
-    h = f.hunt
-    now = f"state.hunting.{h.phase}"
+    h, desk = f.hunt, f.where == "desk"
+    now = f"state.hunting.{h.phase}" + "_desk" * (desk and h.phase == "lost")         # 用自己的桌面，掉线了软件不替他重新进
     doing = t(f"state.self.{f.doing}", k=f.nth) if f.doing in SHOWN else t(now if now in TEXTS else "state.hunting.other")
     say = t("alert.found") if f.flash else t("state.hunt.say", names=h.names, n=h.kills, doing=doing)
     line = _self_line(f, doing) if f.doing == "stand" and f.stand else t("state.hunt.line", doing=doing, k=h.at[0], all=h.at[1])
-    return View("run", "star" if f.fresh else "spin", say, t("state.hunt.title"), line,
-                main=_stop(f), small=t("state.hunt.small" if h.tier else "state.hunt.small_plain"), note=t("start.running_note_back"), numbers=(
+    small = t("state.hunt.small" if h.tier else "state.hunt.small_plain")
+    return View("run", "star" if f.fresh else "spin", say, t("state.hunt.title_desk" if desk else "state.hunt.title"), line,
+                main=_stop(f), small=(t("state.hunt.key", key=_key(f)) if desk and _key(f) else "") + small, note=t(f"start.running_note_{'desk' if desk else 'back'}"), numbers=(
                     Number(t("state.hunt.kills", n=h.kills), t("state.hunt.kills_name")),
                     Number(t("state.hunt.chance", n=h.chance), t("state.hunt.chance_name")),
                     Number(h.mean or t("state.hunt.never"), t("state.hunt.mean_name"), t("state.hunt.most", time=h.most) if h.most else ""),
@@ -887,14 +894,15 @@ def _asked(f: Facts) -> View:
     say = t("state.hunt.ask")
     late = f.hunt.closing                                      # 已经在收尾了又问一句：这时再停一下就是马上放手，按钮上要写明白
     alarm, tone = f.hunt.alarm, "bad" if f.hunt.alarm else "text"
+    up = t("state.hunt.ask_desk") if f.where == "desk" else ""         # 点完我们就把游戏切到最前面（Shell._to_game），先说一声
     if key == "yours" and not late:                            # 找到了，等他抓：不能和别的问题一个样子。以前只写「等你选一个」，最大的是红底的停止，玩家当成出错了（2026-12-24）
         say = alarm or t("state.hunt.yours")
         return View("asked", "alert" if alarm else "star", say, say, text, tone="bad" if alarm else "found", main=_go(f, "start.catch_back", "start.catch_desk", "primary"),
-                    second=_stop(f), small=t("state.hunt.yours_small") + _reach(f), options=tuple(Option(one, "", "answer_hunt", (key, one)) for one in options), notify=f"{say}：{text}")
+                    second=_stop(f), small=t("state.hunt.yours_small") + up + _reach(f), options=tuple(Option(one, "", "answer_hunt", (key, one)) for one in options), notify=f"{say}：{text}")
     say = alarm or say
     return View("asked", "star" if f.fresh or key in CATCH else "pause", say, alarm or t("state.hunt.ask_title"), text, tone=tone, main=_let_go() if late else _stop(f),
                 second=_go(f, "start.catch_back", "start.catch_desk") if key in CATCH else None,
-                small=t("state.hunt.now_small" if late and f.hunt.tier else "state.hunt.ask_small") + (_reach(f) if key in CATCH else ""),
+                small=t("state.hunt.now_small" if late and f.hunt.tier else "state.hunt.ask_small") + up + (_reach(f) if key in CATCH else ""),
                 options=tuple(Option(one, "", "answer_hunt", (key, one)) for one in options), notify=f"{say}：{text}")
 
 
@@ -910,6 +918,7 @@ def _closing(f: Facts) -> View:
     """收尾要开大地图、调世界等级，这时候关游戏、关软件，等级就留在低的那一档了。点停止的时候它可能还在传送、在飞，那一步停稳了才开始收。"""
     line = "state.hunt.closing_line" if f.hunt.tier else "state.hunt.closing_plain"
     line = t(line if f.hunt.phase == "clean" else line.replace("closing", "still"), **({"tier": f.hunt.tier} if f.hunt.tier else {}))
+    line += t("state.hunt.closing_desk") if f.where == "desk" else ""
     if f.asks or f.doing in ("reopen", "rejoin"):              # 游戏掉线了、后台桌面断了：等它接上，流程才听得见
         line = (_everyday(f.asks) if f.asks else t(f"state.self.{f.doing}", k=f.nth)).rstrip("。") + "。" + t("state.hunt.closing_wait")
     return View("closing", "spin", t("state.hunt.closing"), t("state.hunt.closing_title"), line, main=_let_go(),
@@ -953,12 +962,36 @@ def _pause(f: Facts) -> View:
                 small=t("state.pause.small"), pct=_pct(f))
 
 
+def _apart(f: Facts) -> bool:
+    """用自己的桌面，他自己切到别的窗口去了。不算出事，哪里都不说成「要你帮忙」。"""
+    return f.where == "desk" and f.live == "covered"
+
+
+def _window_gone(f: Facts) -> bool:
+    """反复打奇波收尾的时候，游戏被最小化了，或者有一截在屏幕外面：是框架停的，任务不写「游戏不在前台」，看门狗也不数。"""
+    return bool(f.hunt and f.hunt.closing) and f.where == "desk" and f.stand == standing.WHY["window"]
+
+
 def _away_now(f: Facts) -> bool:
-    """用自己的桌面跑，他切到别的窗口去了：软件松开按键等着，不算出事。点了停止以后不算，不然像没点上。"""
-    return f.where == "desk" and f.live == "covered" and f.phase in ("boot", "run")
+    """他切走了，软件松开按键等着。正问着他、停着等他的，先说那一句：他本来就在看我们这边。
+    点了停止以后不算，不然像没点上；只有反复打奇波的收尾，要他切回去才做得完。"""
+    closing = bool(f.hunt and f.hunt.closing)
+    return (_window_gone(f) or _apart(f) and (f.phase in ("boot", "run") or closing)) and not (f.hunt and (f.hunt.ask or f.hunt.held)) and not f.asks
 
 
 def _away(f: Facts) -> View:
+    if h := f.hunt:
+        if _window_gone(f):
+            say = t("state.away.closing" if h.tier else "state.away.closing_plain")
+            return View("away", "pause", say, say, t("state.away.closing_out"), main=Button(t("start.go_desk"), "go_game"), second=_let_go(),
+                        small=t("state.hunt.now_small") if h.tier else "", notify=say)
+        if h.closing:                                          # 等级只能在游戏里调。「停止」再点没反应，这时候要给「马上放手」
+            say = t("state.away.closing" if h.tier else "state.away.closing_plain")
+            return View("away", "pause", say, say, t("state.away.closing_line", tier=h.tier) if h.tier else t("state.away.closing_plain_line"), main=Button(t("start.go_desk"), "go_game"),
+                        second=_let_go(), small=t("state.hunt.now_small") if h.tier else "", notify=t("state.away.closing_notify", tier=h.tier) if h.tier else t("state.away.notify"))
+        line = "state.away.hunt_aim" if h.phase == "act" else "state.away.hunt_line"       # 可能正瞄着：点一下画面就投出去一张卡
+        return View("away", "pause", t("state.away.say"), t("state.away.title"), t(line), main=Button(t("start.go_desk"), "go_game"), second=_stop(f),
+                    small=t("state.hunt.small" if h.tier else "state.hunt.small_plain"), notify=t("state.away.notify"))
     return View("away", "pause", t("state.away.say"), t("state.away.title"), t("state.away.line"), main=Button(t("start.go_desk"), "go_game"), second=_stop(f),
                 small=t("state.away.small"), pct=_pct(f), notify=t("state.away.notify"))
 
@@ -1056,7 +1089,7 @@ def _help(f: Facts) -> View:
     kept = (t("state.hunt.now_small" if late and f.hunt.tier else "state.help.live_small") if waiting else
             _egg_told(f) if f.fetching else
             _left(f) if f.leftover else
-            "" if broke else f.told.removeprefix(kicked.words(f.out) if sure else "") if f.flown == "hunt" else             # 为什么停，上面写着了
+            "" if broke else f.told.removeprefix(kicked.words(f.out) if sure else f.ending_text) if f.flown == "hunt" else             # 为什么停，上面写着了
             t("help.kept", map=_names(f.maps[-1:]), seg=f.seg, new=new_words(f.found, True, f.today, _unsure(f))) if f.seg and f.whole else
             t("state.help.kept_found", n=f.found) if f.found else "")
     if f.carry and main.arg == f.carry and main.do != "restart_admin":          # 按下去接着跑哪张图、从第几段，按之前就写清楚
@@ -1242,7 +1275,7 @@ def _remote(f: Facts) -> View:
 ORDER = (
     ("remote", lambda f: bool(f.owner), _remote),
     ("away", _away_now, _away),
-    ("help", lambda f: bool(f.live) or f.ending.startswith("help:"), _help),
+    ("help", lambda f: bool(f.live) and not _apart(f) or f.ending.startswith("help:"), _help),
     ("asked", lambda f: bool(f.hunt and f.hunt.ask), _asked),
     ("closing", lambda f: bool(f.hunt and f.hunt.closing), _closing),
     ("stopping", lambda f: f.phase == "stopping" or f.chore is not None and f.chore.halt and f.chore.ok is None, _stopping),
@@ -1306,7 +1339,7 @@ def _still(f: Facts) -> tuple:
 def alerts(f: Facts) -> tuple:
     """提醒条，要紧的在前。「说一声」那几种（换了模式、有新版本）由窗口自己加在后面。"""
     made = [*_out(f)]
-    if not _away_now(f) and (f.live or f.ending.startswith("help:")):
+    if f.live and not _apart(f) or f.ending.startswith("help:"):
         view, ask = _help(f), _spoken(f.ending_text)[1] if not f.live and _desk_now(f) is None else ""
         made.append(Alert("help", view.say, f"请{ask}。" if ask else view.line, (Button(t("alert.help_go"), "go_help"),)))      # 停在哪，上一行已经说了
     elif (view := _pick(f)).id == "waits":
@@ -1483,7 +1516,6 @@ FILLING = "补飞"
 NOT_SEEN, BY_HAND = "启动超时", "请手动打开游戏"          # 框架等满两分钟没看到游戏窗口，和从没认到过游戏、不知道去哪开它，分别这样说
 NOT_GONE = "没有出发。"                 # 「去一个地方」一步都没走的，这样开头（goto_hands.begin）
 NOT_HUNTED = "没打成："                # 反复打奇波的没打成，跑图状态写的是这个开头
-ONLY_BACK = "自动战斗只在后台桌面里打"  # 没开在后台桌面里，流程那边这样说
 ALSO, ALSO_CHESTS = re.compile(r"顺便捡到 (\d+) 个蛋"), re.compile(r"顺便开了 (\d+) 个宝箱")
 WHY, NO_REASON = re.compile(r"没[跑捡]完（(.+?)(?:，结束补飞)?）："), ("中途停止了", "出错停下了")          # 总结开头括号里的缘故；这两种等于没说
 IN_WORDS = {run_summary.FOUND: "state.why_found", "风险确认已取消": "state.why_risk"}       # 任务自己的说法，照抄看不懂的
@@ -1614,7 +1646,7 @@ class Tracker:
         self.notes = deque(maxlen=20)          # (时刻, 原文)：状态文字每次变化，加上通知
         self.said = deque(maxlen=20)           # 上面那些里头，任务亲口说的（通知），不算状态文字
         self.looked = False                    # 点过「我打开了，看一眼」，还是没看到
-        self._away_told = False
+        self._away_told = self._gone_told = False
         self.news = []                         # 该弹通知的：刚确认的那只 Found，或者号又被退出来的那一次 kicked.Out
         self.settled = []                      # 刚处理完的那几只（catch_skips.Catch），也拿去弹
         self._handled = None                   # 上一眼的 raw.catches。还没看过是 None：软件打开前就有的不弹
@@ -1864,7 +1896,7 @@ class Tracker:
         trip.eggs, trip.chests = (int(match[1]) if (match := also.search(head)) else 0 for also in (ALSO, ALSO_CHESTS))
         if trip.raw.route == "hunt":           # 流程建起来以前就停了的，缘故是任务说的
             trip.told = trip.hunt and trip.hunt.said or next((text.removeprefix(NOT_HUNTED) for text in lines
-                                                              if text.startswith((NOT_HUNTED, ONLY_BACK)) or "群落" in text and classify(text) == "other"), "")
+                                                              if text.startswith(NOT_HUNTED) or "群落" in text and classify(text) == "other"), "")
         reason = match[1] if (match := WHY.match(head)) and match[1] not in NO_REASON else ""
         trip.reason = (t(IN_WORDS[reason]) if reason in IN_WORDS else reason).rstrip("。")          # 有的原话自己带着句号，后面还要接话
         fresh = [one for one in raw.finds if one.id not in trip.known]
@@ -1898,8 +1930,10 @@ class Tracker:
         last_ok = leg.last_ok if leg else True
         if trip.raw.route == "hunt" and trip.told:       # 它没有跑图那种总结，为什么停，流程自己写得最清楚。只有停下以后任务又说了掉线、要登录这些，才归到「要你帮忙」
             after = [text for clock, text in reversed(self.notes) if trip.hunt and clock >= (trip.hunt_off or trip.quit) - 1 and text != trip.told and not text.startswith(HUNT_SAYS)]
-            text = next((text for text in after if classify(text) != "other"), "")
+            text = next((text for text in after if classify(text) not in (("other", "stuck", "covered") if trip.away else ("other",))), "")        # 他切走满 3 分钟停的，看门狗那句也算没进展、不在最前面，可谁也没卡住
             from src.kibo.hunt_loop import BROKEN
+            if not text and (case := classify(trip.told.partition("。")[0])) in ("mount", "hungry"):       # 坐骑的事：停之前就说了，中间调世界等级要一阵子
+                return f"help:{case}", next((said for clock, said in reversed(self.notes) if clock >= trip.clock and classify(said) == case and not said.startswith(HUNT_SAYS) and said != trip.told), trip.told)
             return (f"help:{classify(text)}", text) if text else ("help:other", trip.told) if trip.told.startswith(BROKEN) else ("done", "")
         if trip.told.startswith(CHEST_DONE):
             return "done", ""                  # 看完了一遍。有几处没看清、没开成，写在它那句话里，不是要人帮忙
@@ -2115,12 +2149,16 @@ class Tracker:
         hunt = trip.hunt if raw.hunt_on and raw.enabled else trip.hunt and replace(trip.hunt, ask=(), held="", closing=False)       # 任务关了，等级就不会再调了
         waits = hunt and (hunt.ask[1:2] or hunt.held) or ""
         self.turned, self._asked = self.turned or bool(waits) and waits != self._asked, waits
+        if (waits or raw.asks) and not raw.back and self._away is not None:
+            self._away = raw.clock                             # 正问着他、停着等他，他本来就在看我们这边：不算切走，答完了才数起
         alarm = hunt.alarm if hunt else ""
         self.turned, self._alarm = self.turned or alarm not in ("", self._alarm), alarm
-        live = ("card" if classify(raw.flight) == "card" else "covered" if self._away is not None and raw.clock - self._away >= AWAY_S and (raw.back or phase != "stopping") else "")
+        live = ("card" if classify(raw.flight) == "card" else "covered" if self._away is not None and raw.clock - self._away >= AWAY_S and (raw.back or phase != "stopping" or hunt and hunt.closing) else "")
         if phase == "stopping" and not (hunt and hunt.closing) and raw.clock - since >= STUCK_STOP_S:
             said = (classify(text) for clock, text in reversed(self.notes) if clock >= trip.clock)
             live = next((case for case in said if case in ("keys", "stuck")), "keys")
+        gone = bool(hunt and hunt.closing) and not raw.back and standing.told(raw.flight) == standing.WHY["window"]
+        self.turned, self._gone_told = self.turned or gone and not (self._gone_told or raw.ours), gone
         away = live == "covered" and not raw.back                   # 他自己切出去的不算出事：停了一分钟才弹一次，正看着 ok-kibo 的不弹
         if away and not self._away_told and raw.clock - self._away >= AWAY_TELL_S:
             self._away_told, self.turned = True, self.turned or not raw.ours

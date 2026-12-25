@@ -33,6 +33,8 @@ EARLY_S, OFFER_S = .9, .9    # 下来以后站稳要这么久，马上按 F 没�
 TURNS = None, 180, 0, 270, 90    # 依次朝镜头的哪边转：先不动，再后、前、左、右，转完回到原处
 BESIDE_M, STEP_M = .45, .35      # 下来之前看着还偏这么多，就先朝蛋那边挪；点一下大约挪多少
 TAKES, WAIT_S, AGAIN_S = 3, 6., 2.           # F 最多按几次；「获得」最多等这么久；过这么久提示还在就是没按上
+SPECIAL = "旁边有特殊奇波"                      # 一刀都不挥，走开，这一趟不再来
+STRAYED = "缠上来的奇波打掉了，可是没能回到原来站的地方"            # 这种多给一回：重新飞过来捡
 SILENT = "按了 F，没看到「获得」", "按了几次 F 都没反应"      # 够得着，按了却没捡起来的两种。连着好几个都这样，多半是蛋的背包满了
 ROOF_M, CAVE_M = 1.5, 3.  # 有东西悬在蛋上面这么高以上，从上面下不去；地面比蛋还高出这么多，蛋在地底下
 EGG = "蛋"
@@ -43,11 +45,11 @@ GATHER = ("灌木", "红果", "清月果", "苦阳果", "桃荔子", "汁石", "
 
 
 class Miss(Exception):
-    """没捡成，话是给用户看的。gone：看过了，那里没有蛋。"""
+    """没捡成，话是给用户看的。gone：看过了，那里没有蛋。extra：不占试几回的名额，再来一回。"""
 
-    def __init__(self, why, gone=False):
+    def __init__(self, why, gone=False, extra=False):
         super().__init__(why)
-        self.gone = gone
+        self.gone, self.extra = gone, extra
 
 
 class Port(Protocol):
@@ -66,6 +68,7 @@ class Port(Protocol):
     def lift(self, way, seconds): ...       # 原地升降，中途碰到东西返回 True
     def gave_up(self): ...                  # 连着几次按了升降键，人都没动
     def dismount(self): ...
+    def clear(self): ...                    # 被普通奇波缠上了就先打掉，打过返回真；没有被缠上是假；打不得、没打掉的抛 Miss
     def take(self): ...                     # 按 F
     def close(self): ...                    # 按 Esc 关掉「获得」
     def sleep(self, seconds): ...
@@ -99,9 +102,11 @@ def pick(port, nest, scale):
     if port.mounted() is not False:
         raise Miss("下不了坐骑")
     port.sleep(EARLY_S)
+    fought = False
     for n in range(TAKES):
-        if why := _offered(port, () if n else ways):        # 站在斜的地方会滑，刚看到的提示按之前可能又没了：转身找回来
-            raise Miss(SILENT[0] if n else why)
+        fought |= (now := port.clear())                     # 按 F 以前，和上一下没捡成以后：有奇波在打人，捡的动作会被撞断
+        if why := _offered(port, () if n or now else ways):        # 站在斜的地方会滑，刚看到的提示按之前可能又没了：转身找回来
+            raise Miss(STRAYED, extra=True) if fought else Miss(SILENT[0] if n else why)
         port.take()
         port.still(f"egg_{nest.id}_f{n + 1}")
         if (name := _taken(port)) is not None:

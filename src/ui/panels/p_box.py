@@ -48,7 +48,8 @@ HANDS = ("lock", "release")            # 照着自己做的两张单子
 DO = "warehouse_do"                    # 照单子上锁、放生的那件作业
 SECONDS_LOCK, SECONDS_LET = 12, 30     # 一只大约几秒，都是估的，没有实测
 SEND = "home_dispatch"                 # 照单子派驻家园的那件作业
-HANDS_ON = False                       # 软件自己动手锁、放、派的那三个入口露不露。代码做好了，没在真游戏里试过，1.1.0 先不给（主人：「确认无误」才发）。试过再改成 True
+LOCK_ON, SEND_ON = True, False         # 软件自己动手锁（放）、派驻的入口露不露，各开各的。锁：主人 2026-12-25「要一起放」，主号上锁过三只又解开。派驻没在真游戏里试过，先不给。放生另外还要 petbox.hands.PROVEN
+LOCK_FEW = 10                          # 上锁单一摊开先勾几只：一两分钟一批，锁错了也好找。要多锁的点「全勾上」
 FIRST = {rules.CHECK: lambda one: (len(one.dim), one.spot), rules.RELEASE: lambda one: (one.grade, one.aptitude, one.level, one.pet)}      # 软件排的先后，别的按在哪排
 ORDERS = {"place": lambda one: one.spot, "kind": lambda one: (one.kin, -one.grade, one.spot),
           "level": lambda one: (-one.level, one.spot), "grade": lambda one: (-one.grade, -one.aptitude, one.spot),
@@ -1383,7 +1384,8 @@ class BoxesPanel(Reading):
             return
         self._put_away()
         self.op = op
-        self.wanted = self._available()
+        left = self._available()
+        self.wanted = left if op != "lock" else set([item.pet for item in self.data.plans[op].items if item.pet in left][:LOCK_FEW])
         self.turn("do")
         self.load()                        # 上一回可能是别的页上的那一份交代的，仓库清单没变，这一份还不知道
         self.sync()
@@ -1622,7 +1624,7 @@ class BoxesPanel(Reading):
         self.first.setVisible(state == "never" and not view and not self.reading)
         self.retry.setVisible(state in ("nodata", "failed") and not doing)
         self.retry.setText(t("box.try_again" if state == "failed" else "box.look_again"))
-        offer = HANDS_ON and hand and self._allowed(view) and any(pet not in self.ticks[view] for pet in box.sheets[view])
+        offer = LOCK_ON and hand and self._allowed(view) and any(pet not in self.ticks[view] for pet in box.sheets[view])
         self.let.setText(t(f"box.s_open_{view}") if offer else "")
         self.let.setVisible(offer)
         self.send.setVisible(plan)
@@ -1956,7 +1958,7 @@ class HomeworkPanel(Reading):
         self.first.setVisible(state in ("never", "broken") and not view and not self.reading)
         self.retry.setVisible(state == "nodata")
         plan, over = send and self.sent is None, send and self.sent is not None and self.sent.report is not None
-        self.trial.setVisible(HANDS_ON and main and (way.count > 0 or work.back is not None))
+        self.trial.setVisible(SEND_ON and main and (way.count > 0 or work.back is not None))
         self.send.setVisible(plan and bool(self._card().moves))
         self.undo.setVisible((plan or over) and not self.back and work.back is not None and work.past != (self.was if over else self.undone)
                              and not self.behind.busy and not actions.counting())       # 这一回一处都没点的，账本上还是更早那一回

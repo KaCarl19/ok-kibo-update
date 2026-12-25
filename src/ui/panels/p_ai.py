@@ -1755,6 +1755,7 @@ class DoorPanel(Piece):
             actions.close_channel()
         stopped = closing or actions.stop_all()
         tell(self, t("state.hunt.closing" if actions.closing_hunt() else "door.stopped" if stopped else "door.stopped_none"))
+        self.ask(Press("", "game_up"))
 
     def _pick(self, key: str) -> None:
         self.client = key

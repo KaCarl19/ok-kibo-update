@@ -81,8 +81,8 @@ class DeskGuide(Body):
 
     @staticmethod
     def _idle(go, desk) -> bool:
-        """在这一页上按了也没用的：人已经在这里了，鼠标已经点得进画面了。首页上还要靠它带过来。"""
-        return go is not None and (go.do == "see_desk" or go.do == "desk_hands" and not desk.look_only)
+        """在这一页上按了也没用的：人已经在这里了，鼠标已经点得进画面了。首页上还要靠它带过来。他自己开不了启动器的留着，要靠它替他开。"""
+        return go is not None and (go.do == "see_desk" or go.do == "desk_hands" and not desk.look_only and not desk.barred)
 
     def fill(self, feed: Feed) -> None:
         self.page = page = desk_page(feed.facts)

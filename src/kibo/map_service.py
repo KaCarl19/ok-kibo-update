@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 import importlib.util
 import logging
 import math
@@ -18,7 +19,7 @@ from threading import RLock, Thread, current_thread
 
 from src.kibo import helpers_alive
 from src.kibo.apmap_client import MapState
-from src.kibo.kibo_marks import KiboMarks, is_confirmed
+from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed
 
 APMAP_DIR = Path(__file__).resolve().parents[2] / "apmap"
 if str(APMAP_DIR) not in sys.path:
@@ -842,6 +843,8 @@ class MapService:
                 ) if detail else {}))
                 if mark is None:
                     reason = "这附近你说过看错了，没有再标"
+                elif detail and detail[0] == SCREEN_ONLY and not is_confirmed(mark):
+                    reason = "画面上看到了它头上的标记，大概在这一带，飞近了才知道在哪"
                 elif not is_confirmed(mark):
                     reason = "以前就没看清，这次也还没" if mark.get("review") else "只看到个方向，飞近了才知道在哪"
                 elif edge:
@@ -988,6 +991,20 @@ class MapService:
         if self.worker is not None:
             self._next_generation()
             self._select_worker_region(self.worker)
+
+    @staticmethod
+    @contextmanager
+    def icons_only():
+        """打、抓时由各自的放哨管浮标，定位线程只照旧认小地图图标。"""
+        screen = getattr(sys.modules.get("apmap_app"), "kibo_screen", None)
+        if not hasattr(screen, "held"):
+            yield
+            return
+        screen.held += 1
+        try:
+            yield
+        finally:
+            screen.held -= 1
 
     @staticmethod
     def face(way: float | None):

@@ -52,7 +52,7 @@ def loop_for(world, kinds, region, sites=(), hours=1.):
     """照单子排好的流程，和 hunt_hands.loop_for 用同样的规矩。没有可打的抛 ValueError。"""
     plan = plan_for(world, kinds, region, sites)
     port = Port(world, plan)
-    return HuntLoop(plan, port, Rules(risk_ok=True, explained=True, swept=world.swept_today, hours=hours, raise_first=True), saved=world.hunt_saved, limits=Limits(beat=BEAT)), port
+    return HuntLoop(plan, port, Rules(risk_ok=True, explained=True, swept=world.swept_today, hours=hours, raise_first=True, high=world.tiers[plan.region]), saved=world.hunt_saved, limits=Limits(beat=BEAT)), port
 
 
 class Port:

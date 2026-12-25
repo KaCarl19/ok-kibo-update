@@ -92,6 +92,19 @@ class Round36Tests(unittest.TestCase):
         self.assertTrue(hit)
         self.assertAlmostEqual(score, .90)
 
+    def test_only_icons_inside_the_ring_count(self):
+        """小地图圆圈外是游戏画面，紫色的光点不是图标；圈里的照旧认（实机 20261225_065351）。"""
+        icon, plain = synthetic_icon(), minimap(synthetic_icon())
+        blank = np.full_like(plain, 90)
+        for (left, top), seen in (((262, 200), False), ((75, 40), True)):
+            for scale in (1, 2):
+                frame = blank.copy()
+                frame[top:top + 38, left:left + 38] = icon
+                frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                with self.subTest(left=left, scale=scale):
+                    self.assertTrue(special_kibo.detect_score(frame, icon)[0])
+                    self.assertEqual(seen, special_kibo.detect_score(frame, icon, circle=special_kibo.ring(frame))[0])
+
     def test_store_migrates_missing_settings_and_preserves_explicit_false(self):
         old = sanitize({"auto_done": False})
         self.assertTrue(old["special_kibo"])

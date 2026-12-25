@@ -39,6 +39,9 @@ NEAR = .03                                          # 两张卡的把握只差�
 WORTH_HITTING = .15                                 # 把血打低能多出这么多把握，才值得先打
 CAP, PER_DAY, EACH = "自动星结最高用到", "自动星结每天最多几张", "自动星结每只最多几张"      # 设置名，登记在任务的设置里
 MOST_DAY, MOST_EACH = 50, 10                        # 用户把张数往上调，也到这里为止
+NOT_WORTH = "不值得投"                               # choose() 说把握太小时，话里都有这几个字：群落循环靠它知道该调低世界等级再试（hunt_hands._throw）
+TOO_STRONG = "等级太高"                              # 画面右边写着「等级过高」不让投的那一句里有（capture_view.SAID），也是调低了再试
+ALL_USED = "在它身上已经用了"                          # Purse.left() 说这一只的张数用完了
 TAKEN_BACK = "你刚去掉或者换过给它指定的卡，新的还没在清单上给你看过，这一趟不投它。"
 RESULTS = ("caught", "escaped", "back", "fled", "unknown")      # 成了；投中没成；没碰到，卡退回来了；没成，它跑了；没看清
 
@@ -240,6 +243,7 @@ def ran_out(key):
 
 def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None, only=""):
     """从低到高，用把握够用的里面最便宜的一张；都不够就用许可的里面最好的；太渺茫就不投。看一眼画面、再问一次，直到说 throw 或者不投。
+    太渺茫只照画面说：算式偏低（实机算 49% 的写着 75%），算出来不到，也先选上最好的那张看一眼。
 
     left 是还许用几张；line 是血低到几成才能星结，一般的奇波是 1；softer 是把血打低以后，许可的卡里最好的能有多大把握。
     特殊奇波不管怎样都不会叫人去打它。only 是用户给它指定的那种卡：只看这一种，不管最高用到哪种，没有了、没把握都不换别的。"""
@@ -269,11 +273,14 @@ def choose(stocks, rules, left, *, hp=None, line=1., special=True, softer=None, 
         best, why = next(s for s in usable if s.odds >= top - NEAR), "你给它指定的就是这种卡。" if only else "许可的卡里没有更有把握的了。"
         if not special and softer is not None and softer - top >= WORTH_HITTING:
             return Choice("weaken", f"现在最多只有 {top:.0%} 的把握，把血打低能到 {softer:.0%} 左右，先打几下。")
+        hope = max(usable, key=lambda s: (s.odds if s.worked is None else s.worked, KINDS[s.key].power))
+        if top < rules.least and hope.shown is None:
+            return Choice("look", f"算出来把握很小，先选上「{KINDS[hope.key].name}」，看看画面上写的成功率。", hope.key, hope.worked)
         if top < rules.least and only:
-            return Choice("leave", f"你给它指定的「{KINDS[only].name}」只有 {top:.0%} 的把握，不值得投，也没有用别的卡顶替。")
+            return Choice("leave", f"你给它指定的「{KINDS[only].name}」只有 {top:.0%} 的把握，{NOT_WORTH}，也没有用别的卡顶替。")
         if top < rules.least:
             better = next((s for s in mine if KINDS[s.key].tint > rules.cap and (s.odds or 0) >= rules.least), None)
-            return Choice("leave", f"许可的卡里最好的也只有 {top:.0%} 的把握，不值得投。"
+            return Choice("leave", f"许可的卡里最好的也只有 {top:.0%} 的把握，{NOT_WORTH}。"
                           + (f"把上限放宽到{TINTS[KINDS[better.key].tint]}，大约能到 {better.odds:.0%}。" if better else ""))
     most, name = min(left, best.count), f"「{KINDS[best.key].name}」"
     if best.shown is None:
@@ -292,7 +299,8 @@ def by_tier(facts, code, levels, region, rules, plus=Plus(), only=""):
 
 
 def weigh(facts, code, tiers, region, rules, now, high, plus=Plus(), only=""):
-    """就在第 now 档抓，还是调到第 high 档再抓：(调高以后把握还够不够, 两边的好处坏处，一句话给用户看)。默认不调高，够了也要用户自己选。
+    """就在第 now 档抓，还是调到第 high 档再抓：(调高以后把握还够不够, 两边的好处坏处，一句话给用户看)。
+    只拿来说话，不决定调不调（主人 2026-12-25）：这里算的比画面写的低，算不够的画面上常常够。
     tiers 是各档的 no、name、high（怪多少级）、potential（潜能最高到哪），channel/knowledge.world_tier 给的就是这样。"""
     rows, odds = {row["no"]: row for row in tiers}, by_tier(facts, code, [[row["no"], row["high"]] for row in tiers], region, rules, plus, only)
     if now not in rows or high not in rows:
@@ -556,7 +564,7 @@ class Purse:
         except Refused as error:
             return 0, str(error)
         on_it = max(_on(target, [(row.get("target"), row.get("result"), (row.get("level"), row.get("special"))) for row in today], whole), _on(target, self.spent.values(), whole))
-        n, why = min((rules.per_day - len(today), _spent(rules)), (each - on_it, f"在它身上已经用了 {on_it} 张，每只最多 {each} 张。"),
+        n, why = min((rules.per_day - len(today), _spent(rules)), (each - on_it, f"{ALL_USED} {on_it} 张，每只最多 {each} 张。"),
                      (self.offer.most - len(self.spent), f"这一回说好最多 {self.offer.most} 张，用完了。"), key=lambda limit: limit[0])
         return max(0, n), "" if n > 0 else why
 

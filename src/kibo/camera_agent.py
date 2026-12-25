@@ -8,9 +8,12 @@ ok 的「以管理员运行代理」又会变成 SYSTEM 身份连不上。所以
 card_page 仅在本连接已受限打开 G 时按序核对左栏，不接受任意鼠标位置、方向或滚动量。
 click / drag（拖动地图）只能在游戏窗口客户区内（按 0–1 比例坐标，助手自己找游戏窗口换算）；不能输入文字或启动程序。连接断开、或有键按着但 2 秒没收到命令，就松开所有键。
 只由勾选了「我已了解键鼠模拟的封号风险」的任务启动（见 CLAUDE.md 安全分层）。
+
+这里另有一样 OwnInput：游戏开在用户自己的桌面上时，战斗、投卡从它出去。跑在软件自己的进程里，不监听、不起进程、不是管理员助手。
 """
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
@@ -19,7 +22,7 @@ import socket
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 # Keep the spelling used to launch the checkout.  ``resolve()`` follows the
@@ -126,7 +129,8 @@ def close_crash_boxes():
 
 
 class SendInputBackend:
-    """真正发键鼠（只在子会话里的助手进程使用）。"""
+    """真正发键鼠。子会话里的助手进程用它；自己的桌面上用下面的 OwnBackend。"""
+    MISSING = "子会话里没找到游戏窗口"
 
     def __init__(self):
         import ctypes
@@ -147,15 +151,17 @@ class SendInputBackend:
         from src.kibo.camera import move_mouse_relative
         move_mouse_relative(int(dx), int(dy))
 
-    def _game_point(self, nx, ny, expected_window=None):
-        """游戏窗口客户区内 (nx, ny)（0–1）→ 屏幕坐标。找不到游戏窗口就报错。"""
+    def _handle(self):
+        """游戏窗口的号，还没核对是不是它。"""
+        return self.user32.FindWindowW(GAME_CLASS, None)
+
+    def _window(self) -> int:
+        """游戏窗口的号，核对过是游戏的程序。不是就报错。"""
         import ctypes
-        from ctypes import wintypes
-        u = self.user32
-        hwnd = u.FindWindowW(GAME_CLASS, None)
         import psutil
+        from ctypes import wintypes
         from src.kibo.game_locale import game_exe
-        pid = wintypes.DWORD()
+        u, hwnd, pid = self.user32, self._handle(), wintypes.DWORD()
         if hwnd:
             u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         try:
@@ -163,8 +169,14 @@ class SendInputBackend:
         except psutil.Error:
             name = ""
         if not game_exe(name):
-            raise ValueError("子会话里没找到游戏窗口")
-        rect = wintypes.RECT()
+            raise ValueError(self.MISSING)
+        return hwnd
+
+    def _game_point(self, nx, ny, expected_window=None):
+        """游戏窗口客户区内 (nx, ny)（0–1）→ 屏幕坐标。找不到游戏窗口就报错。"""
+        import ctypes
+        from ctypes import wintypes
+        u, hwnd, rect = self.user32, self._window(), wintypes.RECT()
         if not u.GetClientRect(hwnd, ctypes.byref(rect)) or min(rect.right, rect.bottom) <= 0:
             raise ValueError("游戏窗口尺寸异常")
         if expected_window is not None and (expected_window != [hwnd, rect.right, rect.bottom]
@@ -181,8 +193,7 @@ class SendInputBackend:
         import ctypes
         from ctypes import wintypes
         (left, top), (right, bottom) = self._game_point(0., 0.), self._game_point(1., 1.)
-        u, cursor = self.user32, wintypes.POINT()
-        hwnd = u.FindWindowW(GAME_CLASS, None)
+        u, cursor, hwnd = self.user32, wintypes.POINT(), self._handle()
         if (u.GetForegroundWindow() != hwnd or not u.GetCursorPos(ctypes.byref(cursor))
                 or not (left <= cursor.x <= right and top <= cursor.y <= bottom) or u.WindowFromPoint(cursor) != hwnd):
             raise ValueError("鼠标不在游戏画面里，没有按" + self._whose_window(cursor, hwnd))
@@ -196,7 +207,10 @@ class SendInputBackend:
             root = win32gui.GetAncestor(win32gui.WindowFromPoint((cursor.x, cursor.y)), 2)
             if not root or root == game:
                 return ""
-            return f"。挡在上面的是「{psutil.Process(win32process.GetWindowThreadProcessId(root)[1]).name()}」的窗口"
+            pid = win32process.GetWindowThreadProcessId(root)[1]
+            if pid == os.getpid():                  # 说「python」「ok-kibo.exe」他对不上号
+                return "。挡在上面的是 ok-kibo 的小窗"
+            return f"。挡在上面的是「{psutil.Process(pid).name()}」的窗口"
         except (psutil.Error, win32gui.error, OverflowError):
             return ""
 
@@ -463,6 +477,87 @@ class SendInputBackend:
                              lambda down: u.mouse_event(0x0002 if down else 0x0004, 0, 0, 0, 0)):
             time.sleep(.05)
             self._mouse_guard(nx, ny, expected_window, point)
+
+
+class OwnBackend(SendInputBackend):
+    """自己桌面上发键鼠：绑死任务自己的那个窗口号，每次按下、每次转镜头以前都看它在不在最前面。只给 OwnInput 用。"""
+    MISSING = "没找到游戏窗口"
+    HIS = {0x11, 0x12, 0x5B, 0x5C}                  # Ctrl、Alt、左右 Win：他按着这几个，多半正要切走，这时候按下去就成了别的快捷键
+
+    def __init__(self, hwnd):
+        self.user32, self.hwnd, self.closed = self._system(), hwnd, []
+        self.away = False                           # 因为不在最前面没有发过
+        self.mine, self.owed = set(), set()         # 我们自己按着的；松的时候最前面是空的，说不准送没送到的
+
+    @staticmethod
+    def _system():
+        import ctypes
+        user32 = ctypes.WinDLL("user32")            # 单独一份：别处给公用的那一份改过参数类型，这里不受影响
+        user32.GetForegroundWindow.restype = user32.WindowFromPoint.restype = ctypes.c_void_p
+        return user32
+
+    def _handle(self):
+        return self.hwnd
+
+    def _window(self) -> int:
+        if not self.hwnd or not self.user32.IsWindow(self.hwnd):
+            raise ValueError(self.MISSING)
+        return self.hwnd
+
+    def front(self) -> bool:
+        """游戏在不在最前面。锁屏、管理员弹窗的时候最前面是空的，算不在。"""
+        u = self.user32
+        return bool(self.hwnd and u.IsWindow(self.hwnd) and not u.IsIconic(self.hwnd) and u.GetForegroundWindow() == self.hwnd)
+
+    def clear(self) -> bool:
+        """这会儿能不能按：在最前面，他也没按着 Alt、Ctrl、Win。"""
+        return self.front() and not any(self.user32.GetAsyncKeyState(key) & 0x8000 for key in self.HIS - self.mine)
+
+    def _guard(self):
+        if not self.clear():
+            self.away = True
+            raise ValueError("游戏不在最前面，没有按")
+
+    def key(self, vk, down):
+        if down:
+            if vk in BUTTON_EVENTS:
+                self._over_game()                   # 说不定要挪一下指针，所以排在看前台的前面
+            self._guard()
+            self.mine.add(vk)
+        elif not self.user32.GetForegroundWindow():
+            self.owed.add(vk)
+        super().key(vk, down)
+        if not down:
+            self.mine.discard(vk)
+
+    def settle(self):
+        """最前面空着的时候松过的，等它不空了再补松一遍。"""
+        if self.owed and self.user32.GetForegroundWindow():
+            owed, self.owed = self.owed, set()
+            for vk in owed:
+                super().key(vk, False)
+
+    def move_relative(self, dx, dy):
+        self._guard()
+        super().move_relative(dx, dy)
+
+    def _over_game(self):
+        """指针不在画面里的，挪到画面正中一次再查。还不行就照旧抛，写明是谁挡着。"""
+        self._guard()
+        try:
+            super()._over_game()
+        except ValueError:
+            spot = self._game_point(.5, .5)
+            self._guard()                           # 他正拿着鼠标点别的窗口，就别去抢
+            self._move_abs(*spot)
+            super()._over_game()
+
+
+def his_keys() -> bool:
+    """他是不是正按着 Alt、Ctrl、Win：多半正要切走，这时候按 Esc、M，会凑成 Windows 自己的快捷键。只读按键状态。"""
+    import ctypes
+    ask = ctypes.WinDLL("user32").GetAsyncKeyState
+    return any(ask(key) & 0x8000 for key in OwnBackend.HIS)
 
 
 def _valid_duration(seconds):
@@ -839,6 +934,105 @@ class InputServer:
         return False
 
 
+class OwnInput:
+    """游戏开在自己的桌面上时，战斗、投卡用的输入口，在软件自己的进程里。叫法和 ChildInputClient 一样，只给五条命令。
+    切走过一次就作废（away），回来重新拿一个。约定和躲不掉的那一小段见 SPEC.md 第 2 节。只有 AIControlTask.own_input() 造它。"""
+    COMMANDS = {"ping", "key_down", "key_up", "move_relative", "release_all"}
+    PRESSES = {"key_down", "move_relative"}
+    TICK_S, OWED_S = .03, 600.                      # 看守的那条线多久看一眼；关了以后还有没松干净的，最多再等这么久
+    AWAY = "你切到别的窗口去了，没有按。请从任务栏或者 Alt+Tab 切回游戏"
+    lost = False                                    # 和 ChildInputClient 对得上：在自己的进程里，没有断线这回事
+
+    def __init__(self, hwnd, may=lambda: True, *, backend=None, clock=None):
+        self.backend = backend or OwnBackend(hwnd)
+        self.server, self.may = InputServer(self.backend, "", clock=clock), may
+        self.away, self.watched, self.thread = False, False, None
+
+    def front(self) -> bool:
+        return self.backend.front()
+
+    def open(self):
+        """起看守的那条线。没人看着的时候一下都不许按。"""
+        if self.watched:
+            return
+        self.watched, self.thread = True, threading.Thread(target=self._watch, daemon=True, name="own-input")
+        atexit.register(self.close)                 # 软件正常退出的时候也松
+        try:
+            self.thread.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.watched = False
+        atexit.unregister(self.close)
+        self._lift()
+
+    def call(self, cmd, **more) -> dict:
+        """没按成的一律抛，抛之前先全部松开。因为他切走没发的是 ChildInputAway，那一下一定没有发出去。"""
+        if cmd not in self.COMMANDS:
+            raise ChildInputError(f"在你自己的桌面上不许发「{cmd}」。请重开软件再试一次")
+        if cmd in self.PRESSES and self.away:
+            raise ChildInputAway(self.AWAY)
+        if cmd in self.PRESSES and not self.watched:
+            raise ChildInputError("已经收手了，没有按。请再试一次")
+        try:
+            reply = self.server.handle({"cmd": cmd, **more})
+            why = reply.get("error")
+        except Exception as error:                  # 不只是 ValueError：Windows 不收这一下是 RuntimeError
+            reply, why = {}, str(error) or type(error).__name__
+            if cmd == "key_down":                   # 说不准按没按下去，补松一次
+                with self.server.lock, suppress(Exception):
+                    self.backend.key(BUTTONS.get(more.get("key")) or vk_code(more.get("key")), False)
+        if cmd in self.PRESSES and self.backend.away:
+            self.away = True
+        if why:
+            self._lift()
+            if self.away and cmd in self.PRESSES:
+                raise ChildInputAway(self.AWAY)
+            raise ChildInputError(why if "请" in why else f"{why.rstrip('。')}。请从任务栏切回游戏，再试一次")
+        if cmd == "key_down":
+            self.tick()                             # 正好在按的那一刻切走的，当场松，不等下一拍
+        return reply
+
+    def tick(self):
+        """看守的那条线每一拍叫一次：切走了、不许动了就全松；最后一道是两秒没人叫。"""
+        with self.server.lock:
+            self.backend.settle()
+        if self.away or not self._ask(self.backend.clear):
+            self.away = self.away or self.watched
+            self._lift()
+        elif not self.watched or not self._ask(self.may):
+            self._lift()
+        else:
+            self.server.watchdog_tick()
+
+    @staticmethod
+    def _ask(question):
+        try:
+            return bool(question())
+        except Exception:                           # 问不出来的当不行
+            return False
+
+    def _lift(self):
+        self.server.release_all()
+
+    def _watch(self):
+        until = math.inf
+        while True:
+            time.sleep(self.TICK_S)
+            try:
+                self.tick()
+            except Exception as error:              # 这条线不能死：它没了，就没人替他松键
+                _log(f"自己桌面的看守出错：{error!r}")
+                self.away = True
+            if self.watched:
+                continue
+            until = min(until, time.monotonic() + self.OWED_S)
+            if not (self.server.held or self.backend.owed) or time.monotonic() > until:
+                return
+
+
 def serve_connection(server: InputServer, conn):
     """一个连接：先 hello 鉴权，之后一行一个 JSON 命令。断开时松开所有键。"""
     conn.settimeout(.5)
@@ -1031,6 +1225,11 @@ def main(argv=None):
 
 class ChildInputError(RuntimeError):
     pass
+
+
+class ChildInputAway(ChildInputError):
+    """自己的桌面上，游戏不在最前面：这一下一定没有发。"""
+    sent = False
 
 
 class ChildInputLaunchPending(ChildInputError):

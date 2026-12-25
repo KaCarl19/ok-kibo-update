@@ -111,6 +111,7 @@ def draw_up(verdicts, snap, facts, settings, now, ops=tuple(OPS)) -> dict:
 
     def lock():
         good = [v for v in verdicts if v.pet.known("locked") is False and not v.pet.pinned and (v.pet.known("special") or "good" in v.by)]
+        good.sort(key=lambda v: (not v.pet.known("special"), -(v.pet.known("grade") or 0), -(v.pet.known("aptitude") or 0), v.pet.id))      # 特殊的、评分高的先锁
         return sheet("lock", [(v.pet, "；".join(v.reasons)) for v in good])
 
     def mark():

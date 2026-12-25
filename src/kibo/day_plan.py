@@ -57,11 +57,11 @@ def plan(left, name, want, here, kinds=ALL):
     return Day(name, want, tuple(region for region, _ in runs), runs[0][1] if runs else 1, chest, egg)
 
 
-def barred(kind, *, back, ground, abroad, ready):
-    """这一样现在为什么做不了，空串是能做："ready" 没开通、"abroad" 外服、"ground" 没有地形资料、"back" 要在后台跑。"""
+def barred(kind, *, ground, abroad, ready):
+    """这一样现在为什么做不了，空串是能做："ready" 没开通、"abroad" 外服、"ground" 没有地形资料。在后台跑、用自己的桌面都一样。"""
     if kind == RUN:
         return ""
-    return next((why for why, no in (("ready", kind == CHEST and not ready), ("abroad", abroad), ("ground", not ground), ("back", kind == CHEST and not back)) if no), "")
+    return next((why for why, no in (("ready", kind == CHEST and not ready), ("abroad", abroad), ("ground", not ground)) if no), "")
 
 
 def asks(day, given):

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 STORE = Path(__file__).resolve().parents[2] / "user_data" / "game_version.json"      # 只记国服的
+CHOICE = STORE.with_name("game_server_choice.json")     # 他自己选的是哪个服。没有这份就是自动认
 SERVER = STORE.with_name("game_server.json")            # 上回在画面上认出是哪个服、哪几个程序是外服的。一直是国服的不写
 PACKAGE = "raw_streaming_package"      # 地形、碰撞、配置表都在这个包里
 _NAME = re.compile(rf"^\d+_{PACKAGE}_(\d+)\.bytes$")
@@ -57,8 +58,40 @@ def _servers():
 
 
 def server():
-    """上回在画面上认出来的是哪个服：ja、zh-TW、zh-CN。没碰到过外服的是 None。"""
-    return _servers()[0]
+    """是哪个服：他自己选的，没选就是上回在画面上认出来的。ja、zh-TW、zh-CN。没选、也没碰到过外服的是 None。"""
+    return chosen() or _servers()[0]
+
+
+def chosen():
+    """他在设置里选的是哪个服，自动认的是空串。每认一回字都要问，所以只看文件变没变，没变就用上次读的（主人 2026-12-25：允许玩家自己换）。"""
+    global _chosen
+    try:
+        at = CHOICE.stat().st_mtime_ns
+    except OSError:
+        return ""
+    if _chosen[0] != (CHOICE, at):
+        try:
+            lang = json.loads(CHOICE.read_text(encoding="utf-8"))["lang"]
+        except (OSError, ValueError, KeyError, TypeError):
+            lang = ""
+        _chosen = (CHOICE, at), lang if lang in ("zh-CN", "ja", "zh-TW") else ""
+    return _chosen[1]
+
+
+_chosen = None, ""
+
+
+def choose(lang):
+    """lang 空的是自动认。换过以后，上回认出来的不算数：自动认的从头认，不然他改回自动，写着的还是认错的那个。写不进去往外抛 OSError。"""
+    global _chosen
+    SERVER.unlink(missing_ok=True)
+    if not lang:
+        return CHOICE.unlink(missing_ok=True)
+    CHOICE.parent.mkdir(parents=True, exist_ok=True)
+    temp = CHOICE.with_name(CHOICE.name + ".tmp")
+    temp.write_text(json.dumps({"lang": lang}), encoding="utf-8")
+    os.replace(temp, CHOICE)
+    _chosen = None, ""          # 一瞬间换两次，文件时间会一样，光看时间分不出来
 
 
 def foreign(game_exe):

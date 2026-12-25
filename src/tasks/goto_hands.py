@@ -20,6 +20,7 @@ PLAIN = ((("付费",), "路上碰到付费画面，停下了"), (("风险确认"
          (("受阻", "障碍", "脱困", "绕行", "困住"), "路上有东西挡着，绕不过去"), (("传送", "地图", "加载", "面板"), "没能传送过去"),
          (("坐骑", "骑乘", "起飞"), "没骑上坐骑"), (("定位", "位置"), "认不出人在哪"))
 FOUND_SAID, SHORT = "路上看到了特殊奇波，照你的设置停在它旁边", "没能停到跟前"
+WALKED = "路上有东西挡着，绕不过去", "没骑上坐骑", "中途出了岔子", SHORT          # 走着去的也会落到这几句上，见 _on_foot
 
 
 def begin(task):
@@ -42,7 +43,11 @@ def run(task, goal, nav, state, fly):
         except LaunchPaused as pause:                # 要人登录、助手断了。这时别再问人在哪，助手还断着的话又得等三分钟
             _close(task, goal, None, said_after(str(pause)).rstrip("。"))
             raise
-        return _close(task, goal, here, _plain(why))
+        why = _plain(why)
+        if why in WALKED and (said := _on_foot(task, here)):
+            task.info_set("游戏准备", f"{said}。")        # 首页照整句摆步骤，包在总结里的认不出
+            why = said
+        return _close(task, goal, here, why)
     finally:
         task._run_summary.maps.clear()               # 路上看到的已经记进记录簿了；留着的话，收尾会当成跑图没跑完来说。被叫停的也一样
 
@@ -52,6 +57,12 @@ def _plain(why):
         return why
     logger.info("去一个地方没到，原话是：%s", why)
     return FOUND_SAID if why == FOUND else next((said for words, said in PLAIN if any(word in why for word in words)), "中途出了岔子")
+
+
+def _on_foot(task, here):
+    """坐骑一回都没出来过、最后也没骑着：是走着去的，卡在哪都不要紧，要说的是坐骑。不是这样的是空的。"""
+    from src.tasks.KiboRouteTask import KiboRouteTask
+    return "" if here is not None and here.mounted is True else KiboRouteTask._never_rode(task).rstrip("。")
 
 
 def _standing(task, state):

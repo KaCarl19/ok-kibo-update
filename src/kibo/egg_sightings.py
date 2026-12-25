@@ -50,8 +50,8 @@ def week_of(when):
 
 
 def _map(region):
-    """(这张图的数据包, 它的蛋点)，本机没有就是 None。"""
-    data = game_data.load(region)
+    """(这张图的数据包, 它的蛋点)，本机没有就是 None。界面线程也会来问，所以不读碰撞体。"""
+    data = game_data.light(region)
     for _, folder, manifest in game_data.packages() if data is not None else ():
         if str(manifest["version"]) == data.version:
             try:
