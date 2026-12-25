@@ -2649,11 +2649,12 @@ class Shell(Guide, QObject):
         self._come()
         name_all(show_doubted(self.window, MapService.instance().kibo_marks, lambda: (self._redraw_map(), self.refresh())))
 
-    def _do_see_likely(self, _arg) -> None:
+    def _do_see_likely(self, maps) -> None:
         """没看清的那几只，一下看一只。和地图上「可能还有」那颗按钮是同一条路。"""
         if (page := self.widgets.get("map")) is not None:
             self._take_to(page)
-            page._next_hint()
+            store = MapService.instance().kibo_marks if maps else None            # 只跑了一张图的，带他看那一张上的
+            page._next_hint(region=next((region for region in maps or () if store.likely(region)), None))
 
     def _do_see_last(self, _arg) -> None:
         """上一趟细看：进阶翻到「每趟结果」点开它，简易没有那一块，去看发现了哪几只。"""

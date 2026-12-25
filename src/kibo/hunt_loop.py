@@ -311,6 +311,7 @@ class HuntLoop:
         self._fled, self._pinned = 0, False                  # 这一回连传送也没走成，连着几次了；跑不开、说不准甩开没有，正要传送走
         self._bled, self._there = False, False               # 传送走的时候血太少，到了要停下叫人；这一回是从那一处旁边走的
         self._shaken = False                                 # 游戏说「战斗中」不让换等级，为这个传送走过一次了
+        self._parting = ""                                   # 收尾时也碰上了：go 正要传送走，moved 传走了，stuck 没传成。一趟只传一回
         self._high = 0                                       # 从上一回打成到现在，有几处是飞得太高、够不着
         self._early = None                                   # 没到重生的时候就打起来的，记着原来几时重生
         self._failed = set()                                 # 要打的就在眼前、上次却没打成的几处：在等的是再试一次的时候，不是重生
@@ -461,6 +462,11 @@ class HuntLoop:
         """按一次：停手、把档位调回去再结束。再按一次：立刻放手。"""
         self._why = why
         self._quit += 1
+
+    def call_off(self, why):
+        """软件自己发现飞不下去了（坐骑饿了这类），整趟停下。已经叫停的、正在收尾的不再叫一次：那算第二次按停止，会当场放手，等级就不调回去了。"""
+        if not (self._quit or self._gone or self._cleaning):
+            self.stop(why)
 
     def let_go(self, reason):
         """手用不了了（任务停了、付费画面、风险勾取消）：不去收尾，下一步当场放手，只把档位的情况说清楚。"""
@@ -1303,9 +1309,7 @@ class HuntLoop:
     def _escape(self):
         """传送到下一处上空，骑着坐骑停着：在天上就没有谁追得着，接着该停的停、该去下一处的去。
         旧约定是再跑两回、还不行就整趟收工，人站在原地，还说「脱离不了战斗」，其实可能根本没打起来（两位玩家 2026-12-24）。退回去：_p_leave 里不设 _pinned，FLEES 改回 3。"""
-        n, spots, out = self.run["index"], self.plan.spots, self.run["out"]
-        ahead = [s for s in (*spots[n + 1:], *spots[:n]) if s.key not in out and not self._shut(s)]
-        result = self._do("escape", place=tuple((ahead or [self.spot])[0].where))
+        result = self._do("escape", place=self._elsewhere())
         if result is None:
             return self.limits.beat_go
         if result.ok:
@@ -1316,6 +1320,12 @@ class HuntLoop:
         if self._fled < FLEES:                               # 再看一眼：也许这会儿已经没有谁追着了
             return self._go("leave")
         return self._clean(f"旁边可能还有奇波在追，跑不开，也没能传送走{self._because(result)}")
+
+    def _elsewhere(self):
+        """传送走去哪里：下一处上空。"""
+        n, spots, out = self.run["index"], self.plan.spots, self.run["out"]
+        ahead = [s for s in (*spots[n + 1:], *spots[:n]) if s.key not in out and not self._shut(s)]
+        return tuple((ahead or [self.spot])[0].where)
 
     def _left(self):
         self._fled = 0
@@ -1710,6 +1720,15 @@ class HuntLoop:
             return self.limits.beat
         restore = self._restore()
         if restore and not self._keep:
+            if (self._parting or REFUSED in self._balk) and not self.run["special"] and look.found and not self._ignored(look):
+                self._found_one(look.found, look.place, guess=look.place is None, old=self._old(look))         # 被拒以后旁边冒出来的、传送过去正好碰上的：不去抓，可调回等级以前照样先问
+                self._parting = "stuck" if self._parting == "go" else self._parting         # 它就在旁边，不走了
+            if self._parting == "go":                        # 不走「离开」那一套：那边会停下来抓奇波、暂停以后又接着刷
+                result = self._do("escape", most=1, place=self._elsewhere())
+                if result is None:
+                    return self.limits.beat_go
+                self._parting = "moved" if result.ok else "stuck"
+                return self.limits.beat
             if self.tier is None:
                 result = self._do("read_tier")
                 if result is None:
@@ -1723,8 +1742,13 @@ class HuntLoop:
                 return self._ask("keep", f"那只{special['kind']}奇波还没处理。现在把世界等级调回「{TIERS[restore['original'] - 1]}」，"
                                  f"它会不会消失没人试过。{self.limits.keep / 60:.0f} 分钟没人选，就先不调。", "先不调，我自己处理", "调回去")
             if not self._tried:
-                if self._set_tier(restore["original"]) is None:
+                done = self._set_tier(restore["original"])
+                if done is None:
                     return self.limits.beat_go
+                if not done and REFUSED in self._balk and not self._parting and not special:       # 画面上看不出在打，游戏却说在打：原地等不来。旁边有一只没处理的不走
+                    self._say("游戏说还在战斗中，换不了世界等级，先传送走，再调回去")
+                    self._parting = "go"
+                    return self.limits.beat
                 self._tried = True                           # 调没调成都再看一眼，最后按实际的档位说
                 return self.limits.beat
         return self._finish(self._cleaning)
@@ -1753,6 +1777,8 @@ class HuntLoop:
             now = f"现在是「{TIERS[self.tier - 1]}」" if self.tier else "现在是哪一档没读出来"
             text += (f"世界等级没调回「{TIERS[restore['original'] - 1]}」，{now}。请你在大地图左上角自己调回来；"
                      "下次开始我也记得原来是哪一档。")
+        if self._parting == "moved":
+            text += "为了调世界等级，人已经传送到别处。"
         self._go("done")
         self._say(text)
         self.run.update(self._books())

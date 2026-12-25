@@ -160,6 +160,7 @@ class Facts:
     caught: Found | None = None        # 让它停下来的那一只
     maybe: Found | None = None         # 刚才路过，像真的有一只，还没看清
     likely: int = 0                    # 今天像真的、还没看清的一共几只
+    unsure: int = 0                    # 停下来的那一趟，总结里说可能还有几只没看清
     chore: Chore | None = None         # 交代的作业，正在做，或者做完了还没翻篇
     # ---- 设置和别的 ----
     can_back: bool = True              # 这台电脑能不能在后台跑
@@ -318,9 +319,16 @@ class View:
 
 
 # ---- 每种状态说什么 ----
-def new_words(count: int, kept: bool = False, today: int | None = None) -> str:
+def _unsure(f: Facts) -> int:
+    """这一趟没看清的几只，照任务的总结说：以前那几趟的、跑完以后他自己路过看到的不算。现在一只都不剩了就不提。"""
+    return min(f.unsure, f.likely)
+
+
+def new_words(count: int, kept: bool = False, today: int | None = None, unsure: int = 0) -> str:
     """「发现 2 只」。没有新的，要看今天（today）记着几只：一只都没有才是「没遇到」，以前记过的又看到一遍，写「没遇到」就错了。说的是以前的，不知道那天的，不给 today。"""
-    return t("state.new.kept" if kept else "state.new.some", n=count) if count else t("state.new.zero" if today == 0 else "state.new.none")
+    if count:
+        return t("state.new.kept" if kept else "state.new.some", n=count) + ("，" + t("state.new.more", n=unsure) if unsure else "")
+    return t("state.new.maybe", n=unsure) if unsure else t("state.new.zero" if today == 0 else "state.new.none")
 
 
 def _names(maps) -> str:
@@ -451,8 +459,8 @@ def _there_again(text: str = "") -> Button:
 def _left(f: Facts) -> str:
     """整图跑完了、蛋或者宝箱没捡完：两样分开说。其实都捡完了的，只说捡到几个。"""
     if _over(f):
-        return t("state.stopped.line_free", min=f.minutes, new=new_words(f.found, True, f.today)) + (t("state.done.chests", n=f.chests) if f.chests else "") + (t("state.done.eggs", n=f.eggs) if f.eggs else "")
-    return t("state.chest.left", n=f.chests) if f.at == day_plan.CHEST else t("state.egg.left", n=f.eggs, new=new_words(f.found, True, f.today))
+        return t("state.stopped.line_free", min=f.minutes, new=new_words(f.found, True, f.today, _unsure(f))) + (t("state.done.chests", n=f.chests) if f.chests else "") + (t("state.done.eggs", n=f.eggs) if f.eggs else "")
+    return t("state.chest.left", n=f.chests) if f.at == day_plan.CHEST else t("state.egg.left", n=f.eggs, new=new_words(f.found, True, f.today, _unsure(f)))
 
 
 def _egg_told(f: Facts) -> str:
@@ -1049,7 +1057,7 @@ def _help(f: Facts) -> View:
             _egg_told(f) if f.fetching else
             _left(f) if f.leftover else
             "" if broke else f.told.removeprefix(kicked.words(f.out) if sure else "") if f.flown == "hunt" else             # 为什么停，上面写着了
-            t("help.kept", map=_names(f.maps[-1:]), seg=f.seg, new=new_words(f.found, True, f.today)) if f.seg and f.whole else
+            t("help.kept", map=_names(f.maps[-1:]), seg=f.seg, new=new_words(f.found, True, f.today, _unsure(f))) if f.seg and f.whole else
             t("state.help.kept_found", n=f.found) if f.found else "")
     if f.carry and main.arg == f.carry and main.do != "restart_admin":          # 按下去接着跑哪张图、从第几段，按之前就写清楚
         kept += t("help.carry") if f.seg == f.carry else t("help.carry_from", map=_names((f.maps or (f.before or f.last).regions)[-1:]), seg=f.carry)
@@ -1075,7 +1083,7 @@ def _stopped(f: Facts) -> View:
     if f.flown == "hunt" and f.hunt:
         return _hunted(f)
     taken = f.ending == "taken"
-    who, new = t("state.stopped.line_taken") if taken else t("state.stopped.by_you"), new_words(f.found, True, f.today)
+    who, new = t("state.stopped.line_taken") if taken else t("state.stopped.by_you"), new_words(f.found, True, f.today, _unsure(f))
     if f.ending == "left":                                     # 他切出去满 3 分钟，看门狗停的
         line = t("state.left.line")
     elif f.flown == "goto":
@@ -1119,7 +1127,7 @@ def _done(f: Facts) -> View:
         line = _egg_told(f) + (t("state.egg.done_found", n=f.found) if f.found else "")
         return View("done", "check", say, say, line, main=Button(t("state.done.main", found=f.found), "see_found") if f.found else go,
                     second=replace(go, tone="plain") if f.found else None, notify=f.told.rstrip("。") or say)
-    say = t("state.done.say", found=f.found) if f.found else t("start.done_same" if f.today else "start.done_none")
+    say = t("state.done.say", found=f.found) if f.found else t("state.done.maybe", n=_unsure(f)) if _unsure(f) else t("start.done_same" if f.today else "start.done_none")
     if not f.whole:
         line = t("state.flown.line", route=_flown(f)) + t("state.done.line_free", min=f.minutes)
     elif f.reached and f.maps:
@@ -1136,7 +1144,7 @@ def _done(f: Facts) -> View:
     if other := _other(f):
         seg = next((one.seg for region, one, _total in f.flights if region == other), 1)
         line += t("state.done.left_at", map=MAPS[other], seg=seg) if seg > 1 else t("state.done.left_out", map=MAPS[other])
-    view = View("done", "check", say, say, line, notify=t("notify.done", map=_names(f.maps), new=new_words(f.found, today=f.today)) if f.maps else say)
+    view = View("done", "check", say, say, line, notify=t("notify.done", map=_names(f.maps), new=new_words(f.found, today=f.today, unsure=_unsure(f))) if f.maps else say)
     return _next(f, view)
 
 
@@ -1155,7 +1163,10 @@ def _next(f: Facts, view: View) -> View:
     if f.found:                                                # 选了让软件去抓的，不教他自己去
         teach = f.teach and f.on_found != "catch"
         return replace(view, main=Button(t("state.done.main", found=f.found), "see_found"), second=side,
-                       then=tuple(t(f"state.done.catch_{n}") for n in "123") if teach else (), small="" if teach else t("state.done.renew"))
+                       then=tuple(t(f"state.done.catch_{n}") for n in "123") if teach else (),
+                       small=(t("state.done.maybe_too", n=_unsure(f)) if _unsure(f) else "") + ("" if teach else t("state.done.renew")))
+    if _unsure(f):                                             # 只看到过方向，没飞到跟前：别说没遇到，也别劝他换一张图跑
+        return replace(view, main=Button(t("alert.see"), "see_likely", f.maps), second=side, small=t("state.done.maybe_note"))
     if f.today:
         return replace(view, main=Button(t("state.done.same_go", n=f.today), "see_today"), second=side, small=t("state.done.same", n=f.today))
     if not f.whole or f.daily:
@@ -1533,6 +1544,7 @@ class _Trip:
     found: int = 0
     minutes: int = 0
     numbers: tuple | None = None
+    unsure: int = 0
     caught: Found | None = None
     told: str = ""                     # 去捡蛋、反复打奇波的那两种：任务的总结
     hunt: Hunting | None = None        # 反复打奇波的流程最后一眼的样子
@@ -1847,6 +1859,7 @@ class Tracker:
         self._never_took_off(trip)
         self._left_behind(trip, head)
         fetched = trip.raw.route in ("eggs", "chest") and head.startswith((*run_index.EGG_SUMMARY, CHEST_DONE))
+        trip.unsure = run_index.unsure(head)
         trip.numbers, trip.told = run_index.head_numbers(head), head if fetched or trip.raw.route == "goto" else ""
         trip.eggs, trip.chests = (int(match[1]) if (match := also.search(head)) else 0 for also in (ALSO, ALSO_CHESTS))
         if trip.raw.route == "hunt":           # 流程建起来以前就停了的，缘故是任务说的
@@ -1935,7 +1948,7 @@ class Tracker:
                    found=trip.found, missed=trip.numbers[3] if trip.numbers else None, blocked=trip.blocked, reopened=trip.nth,
                    height=(round(heights[len(heights) // 4]), round(median(heights))) if len(heights) >= 5 else (), frames=bool(folder),
                    minutes={name: round((finish(trip.legs[name]) - trip.legs[name].clock) / 60, 1) for name in done},
-                   tail=round(((trip.picked or trip.quit) - finish(leg)) / 60, 1) if ended == "done" and leg else None,      # 捡蛋用的不算补漏，以后估时间照它
+                   tail=round(((trip.picked or trip.quit) - finish(leg)) / 60, 1) * bool(trip.raw.fill) if ended == "done" and leg else None,      # 补漏关着，是去看没看清的特殊奇波。捡蛋用的不算补漏，以后估时间照它
                    whole=trip.raw.route == "default", daily=trip.daily,
                    route=trip.raw.route if trip.raw.route in (*run_index.ASIDE, "chest") else "", kills=max(0, trip.hunt.kills - trip.hunt_from) if trip.hunt else None)
 
@@ -1971,6 +1984,7 @@ class Tracker:
             ("dodge", self._event_at >= max(trip.clock, raw.clock - DODGE_S)),
             ("portal", raw.portal),
             ("locate", self._lost_for(raw) >= LOST_S),
+            ("look", raw.progress.startswith(FILLING) and "没看清的特殊奇波" in raw.progress),
             ("backfill", raw.progress.startswith(FILLING))) if yes), "")
         if now != self._doing and (raw.clock - self._doing_at >= HOLD_S or now in ("reopen", "rejoin")):
             self._doing, self._doing_at = now, raw.clock
@@ -2152,7 +2166,7 @@ class Tracker:
         carry = carry if same and not flown else None                # 停下以后换了图、换了路线，段号就对不上了
         return replace(facts, ending=over.ending, ending_text=over.text, flown=over.raw.route, maps=names, seg=leg and leg.seg,
                        total=leg and leg.total, found=over.found, marked=len(self._ids & over.marks), minutes=over.minutes, blocked=over.blocked, reached=over.numbers[:2] if over.numbers else (),
-                       missed=over.numbers[3] if over.numbers else None, carry=carry, caught=over.caught,
+                       missed=over.numbers[3] if over.numbers else None, unsure=over.unsure, carry=carry, caught=over.caught,
                        catches=over.catches, picking=over.picking, leftover=over.raw.choice if over.mapped else "", eggs=over.eggs, chests=over.chests, at=over.at, daily=over.daily, again=over.again, reason=over.reason, told=over.told, excuse=over.excuse, none_told=over.raw.none_told,
                        hunt=over.hunt and replace(over.hunt, ask=(), held="", closing=False))
 

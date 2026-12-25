@@ -20,6 +20,7 @@ from src.kibo.game_launcher import ASKS
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import classify
 from src.kibo.records import BEIJING, game_day
+from src.kibo.run_summary import CLOSED as REFILL_OFF, UNSURE
 
 ROOT = Path("user_data") / "runs"
 BOTH = "两图都跑"
@@ -239,7 +240,7 @@ class RunIndex:
         begun 从多少开始飞的（接着上次跑时不是 0），later 后面还要跑的图，filling 已经补漏了几分钟（还没开始补是 None）。"""
         tail, sure = self._tail(fill)
         if filling is not None:
-            return max(0., tail - filling), sure
+            return (max(0., tail - filling), sure) if fill else (None, False)       # 补漏关着，是去看没看清的特殊奇波：说不准要多久
         flown = [self._flown(name, fill) for name in (region, *later)]
         if any(minutes is None for minutes, _ in flown):
             return None, False
@@ -304,6 +305,12 @@ def head_numbers(text: str):
     """总结那句里的数：(几段到了终点, 飞了几段, 发现几只, 漏了几个点)。不是总结返回 None。"""
     match = HEAD.match(text)
     return match and tuple(int(value or 0) for value in match.groups())
+
+
+def unsure(text: str) -> int:
+    """总结那句里写的，这一趟看到过、没看清的几只。"""
+    match = re.search(UNSURE.format(r"(\d+)"), text or "")
+    return int(match[1]) if match else 0
 
 
 # ---- 从旧日志补 ----
@@ -429,6 +436,6 @@ def read_run(folder: Path) -> Run | None:
                reopened=sum("自动重开游戏，之后从" in text for text in said),
                height=(round(height[len(height) // 4]), round(median(height))) if height else (),
                frames=next((folder / "frames").glob("*.jpg"), None) is not None, minutes=minutes, whole=bool(begun) and whole_map,
-               tail=round(((end if picked is None else picked) - max(closed.values())) / 60, 1) if ended == "done" and closed else None,
+               tail=0. if any(text.startswith(REFILL_OFF) for text in said) else round(((end if picked is None else picked) - max(closed.values())) / 60, 1) if ended == "done" and closed else None,
                daily=daily,
                route="chest" if head and CHEST_HEAD.match(head) else "eggs" if head and head.startswith(EGG_SUMMARY) else "goto" if head and WENT.match(head) else "" if head else picking)

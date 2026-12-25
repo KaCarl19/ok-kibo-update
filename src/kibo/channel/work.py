@@ -243,6 +243,8 @@ def settings(hands, whole=False):
     game_settings.save(seen, account.at().tag)
     missed = game_settings.missing(seen)
     more = f"\n有 {len(missed)} 项没看清。" if missed else ""
+    if keys := game_settings.followed(seen):
+        more += f"\n打架的键换过：{keys}。反复打奇波照着按；要软件自己抓，得先改回来。"
     return Report(True, f"游戏设置看完了。{game_settings.tell(game_settings.problems(seen)) or '没有要改的。'}{more}", seen, missed)
 
 

@@ -65,23 +65,67 @@ LINK = "星结奇波"
 KEYS = {
     "向前移动": ("w", JOBS), "向后移动": ("s", JOBS), "向左移动": ("a", (EGGS, HUNT, CHEST)), "向右移动": ("d", JOBS), "交互": ("f", (EGGS, CHEST)),
     "跳跃": ("space", JOBS), "召唤/收起奇波": ("z", JOBS), "召唤坐骑": ("t", JOBS), "飞行模式提升高度": ("space", JOBS), "飞行模式降低高度": ("ctrl", JOBS),
-    "普攻": ("mouse_left", (HUNT,)), "反制技": ("mouse_right", (HUNT,)), "冲刺/闪避": ("shift", (HUNT,)),
+    "普攻": ("mouse_left", (HUNT, CATCH)), "反制技": ("mouse_right", (HUNT,)), "冲刺/闪避": ("shift", (HUNT, CATCH)),
     "星鸣技": ("e", ()), "星决技": ("r", ()), "奇波技能": ("q", ()), "合击": ("f", ()),
     LINK: ("g", (CATCH,)), "菜单/退出": ("esc", JOBS), "地图": ("m", JOBS), "角色": ("c", ()), "奇波小屋": ("p", ()), "背包": ("b", ()), "编队": ("l", ())}
 SWAPS = ("切换角色1", "切换角色2", "切换角色3")
+# 打起来用的，互相调换了软件照着按（battle/play.KEYS 里的动作名）：画面上的名字 → 哪几个动作
+FIGHT = {"普攻": ("attack", "heavy_attack"), "反制技": ("counter",), "冲刺/闪避": ("dodge",)}
 WANT = {**{tab: frozenset(rule.name for rule in RULES if rule.tab == tab) for tab in TABS}, KEYPAD: frozenset((*KEYS, *SWAPS))}      # 每一页要找到的
 TOLD = "，或者到软件的「自动跑图」里，把「我改过游戏按键」写成一样的"
 
 
-def _pressed(seen, config):
-    """改过的按键：[(Problem, 做哪几件事要用)]。"""
-    found = []
+def fight_keys(seen) -> dict:
+    """游戏里普攻、反制、闪避互相调换过的，打的时候该按什么：{动作: 键}，只写和平常不一样的。没换过是空的。
+    只认这三个键互相换：换到别的键上，可能和「锁定」那些没看的撞在一起，字母键帽也偶尔认错。有一样没看清、两样一样的，也不认。
+    普攻换到 Shift 上的不认：一下一下地按，连按五下 Shift 会叫出 Windows 的粘滞键。"""
+    now = {name: seen.get(name) for name in FIGHT}
+    if set(now.values()) != {KEYS[name][0] for name in FIGHT} or now["普攻"] == KEYS["冲刺/闪避"][0]:
+        return {}
+    return {action: key for name, key in now.items() if key != KEYS[name][0] for action in FIGHT[name]}
+
+
+def fight_plain(seen) -> bool:
+    """打架的三样都看清了，而且都没换过。不是的，每次开打前都要重看。"""
+    return all(seen.get(name) == KEYS[name][0] for name in FIGHT)
+
+
+def carried(old, new, whole=False) -> dict:
+    """同一次开的游戏里重看了一遍：这回没看清的用上回看到的补上，拦过的才不会因为没看成就放过去。
+    打架的三样是一起换的：有一样两回都看清了、不一样，就是他动过了，互相换的都不补；换到别的键上的还补，那不是一起换的。
+    whole 是这回四页都看完了：接了手柄才有的那几行没看到，是手柄拔了，不补。"""
+    moved = any(None not in (old.get(name), new.get(name)) and old[name] != new[name] for name in FIGHT)
+    gone = {name for name in FIGHT if moved and old.get(name) in {KEYS[one][0] for one in FIGHT}} | {rule.name for rule in RULES if whole and rule.maybe}
+    return {name: value for name, value in old.items() if name not in gone} | {name: value for name, value in new.items() if value is not None}
+
+
+def followed(seen) -> str:
+    """照着按的是哪几个，写日志用：「普攻是鼠标右键、反制技是鼠标左键」。"""
+    keys = fight_keys(seen)
+    return "、".join(f"{name}是{_shown(keys[actions[0]])}" for name, actions in FIGHT.items() if actions[0] in keys)
+
+
+def _pressed(seen, config, doing=()):
+    """改过的按键：[(Problem, 做哪几件事要用)]。软件会照着按的不算；要自己抓的都算，投卡也是左键，对调以后按哪个没试过。
+    打架的三样里两样是同一个键的，是看错了：游戏里改键碰上了会对调，不会这样。颜色太淡时，那只鼠标会认成 0、C 这样的字母
+    （别的动作占着那个鼠标键的不算，那是真的换过）。这两种说一声，不拦。
+    撞上的那一样没看清的，说不准：不投卡的说一声，要投卡的拦。"""
+    found, fits = [], {} if CATCH in doing else fight_keys(seen)
     for name, (key, jobs) in KEYS.items():
+        if name in FIGHT and FIGHT[name][0] in fits:
+            continue
         ahead, now = name == "向前移动", seen.get(name)
         key = str(config.get("前进键") or key).lower() if ahead else key
         if now is not None and not _alike(now, key):
+            other = next((other for other in FIGHT if other != name and name in FIGHT and now == KEYS[other][0]), None)       # 撞上了打架的另一样
+            unread = other is not None and seen.get(other) is None
+            doubt = other is not None and seen.get(other) == now or unread and CATCH not in doing or (
+                key.startswith("mouse") and now in tuple("0odqc") and key not in (at for one, at in seen.items() if one != name))
+            if unread and key.startswith("mouse"):
+                jobs = (HUNT, CATCH)
             found.append((Problem(name, _shown(now), _shown(key), f"「{name}」现在是 {_shown(now)}，软件按的是 {_shown(key)}。"
-                                  f"请在游戏的 设置 → {KEYPAD} → {name} 里改回 {_shown(key)}{TOLD if ahead else ''}。", bool(jobs)), jobs))
+                                  f"请在游戏的 设置 → {KEYPAD} → {name} 里改回 {_shown(key)}{TOLD if ahead else ''}。"
+                                  + f"本来就是{_shown(key)}的，不用管，是软件看错了。" * doubt, bool(jobs) and not doubt), jobs))
     now, keys = [seen.get(name) for name in SWAPS], [key.strip().lower() for key in str(config.get("切人键") or "1,2,3").split(",") if key.strip()]
     if None not in now and not all(any(_alike(key, one) for one in now) for key in keys):
         has, wants = ("、".join(map(_shown, some)) for some in (now, keys))
@@ -109,7 +153,7 @@ def problems(seen, doing=(), config=None):
             put, is_now = (f"调到 {want}", f" {now}") if isinstance(want, int) else (f"选「{want}」", f"「{now}」")
             stop = wrong.act == tested.STOP
             add(Problem(rule.name, str(now), str(want), f"{wrong.why}。{'请' if stop else '建议'}在{where} 里{put}，现在是{is_now}。", stop), rule.jobs)
-    for problem, jobs in _pressed(seen, config):
+    for problem, jobs in _pressed(seen, config, doing):
         add(problem, jobs)
     return sorted(found, key=lambda one: not one.stop)
 
@@ -121,7 +165,7 @@ def as_tested(seen, doing, config=None) -> dict:
     if config.get("骑乘方式") == "不骑乘":
         found.pop("g.mount", None)
     if any(seen.get(name) is not None for name in KEYS):
-        changed = [f"「{one.name}」是 {one.now}" for one, jobs in _pressed(seen, config) if set(doing) & set(jobs) - {CATCH}]
+        changed = [f"「{one.name}」是 {one.now}" for one, jobs in _pressed(seen, config, doing) if one.name != LINK and set(doing) & set(jobs)]
         found["g.keys"] = "、".join(changed) or tested.NO_KEY_CHANGED
     if (link := seen.get(LINK)) is not None:
         found["g.link"] = KEYS[LINK][0] if _alike(link, KEYS[LINK][0]) else link
@@ -296,11 +340,37 @@ def _knob(frame, y):
 
 
 def _cap(frame, boxes, y):
-    """键帽上是哪个键。鼠标键画的是一只鼠标，亮着的那半边是青的；长按的那种上头另有一个青色的三角，所以只看键帽正中间。"""
+    """键帽上是哪个键。鼠标键画的是一只鼠标，亮着的那半边是青的。"""
+    mouse = _mouse(frame, y)
+    return key_of(_said(frame, boxes, .764, .812, y, .021)) if mouse is None else mouse or None
+
+
+def _mouse(frame, y):
+    """键帽上那只鼠标亮的是哪边。不是鼠标是 None；是鼠标、说不准哪边是空串。
+
+    键帽和鼠标左右对称，只有亮着的那半边不对称：先盖住亮的那块，找出对称轴，再看那块在轴的哪一边。不看它在画面哪里：
+    原来是和画面上写死的一条线比，画面横着偏 6 个像素，左键就成了右键（玩家反馈）。真图挪、缩、调颜色试了 5292 张，没有一张认反。"""
     h, w = frame.shape[:2]
-    part = frame[round((y - .010) * h):round((y + .010) * h), round(.777 * w):round(.798 * w)].astype(np.int16)
-    lit = np.nonzero(part[..., 0] - part[..., 2] > 75)[1]            # 真图上鼠标 123，字母最多 44
-    if len(lit) > 12 * (h / 1080) ** 2:
-        side = (lit.mean() + .5) / part.shape[1] - .5
-        return "mouse_middle" if abs(side) < .04 else "mouse_left" if side < 0 else "mouse_right"
-    return key_of(_said(frame, boxes, .764, .812, y, .021))
+    part = frame[max(0, round((y - .021) * h)):round((y + .021) * h), round(.745 * w):round(.830 * w)]
+    size = 2160 / h                                                 # 放大到 1080p 的两倍再量，下面的数都是这时候的像素
+    part = cv2.resize(part, None, fx=size, fy=size, interpolation=cv2.INTER_AREA if size < 1 else cv2.INTER_LINEAR).astype(np.float32)
+    blue = (part[..., 0] - part[..., 2] > 75) & (part[..., 1] - part[..., 2] > 40)       # 真图上鼠标的青色 123、88，键帽底下淡紫的边 58、22：画面偏蓝时光看前一样会混
+    blue[:22] = blue[-22:] = False                                  # 长按的那种，键帽上头另有一个青色的三角
+    count, marks, about, middle = cv2.connectedComponentsWithStats(blue.astype(np.uint8))
+    if count < 2:
+        return None
+    biggest = 1 + int(np.argmax(about[1:, cv2.CC_STAT_AREA]))
+    if about[biggest, cv2.CC_STAT_WIDTH] > 28 or about[biggest, cv2.CC_STAT_HEIGHT] < 10:
+        return None                                                 # 又宽又扁：是键帽底下那条边。鼠标亮的那块十四宽、十八高
+    if about[biggest, cv2.CC_STAT_AREA] <= 48:
+        return ""
+    lit, gray, x = cv2.dilate((marks == biggest).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0, part.min(-1), middle[biggest][0]
+    found = []
+    for twice in range(round(2 * x) - 32, round(2 * x) + 33):       # 轴离那块中间 4 个像素多，往两边找到 8 个；轴两边各看 19 个，正好一个键帽
+        left = math.ceil(twice / 2 - 38)
+        if left < 0 or twice - left >= gray.shape[1]:
+            return ""                                               # 偏到了边上，有几条轴比不了
+        one, hidden = gray[:, left:twice - left + 1], lit[:, left:twice - left + 1]
+        found.append((float(np.abs(one - one[:, ::-1])[~(hidden | hidden[:, ::-1])].mean()), x - twice / 2))
+    best = sorted((min(cost for cost, off in found if low <= off < high), key) for low, high, key in ((-99, -4, "mouse_left"), (-4, 4, "mouse_middle"), (4, 99, "mouse_right")))
+    return best[0][1] if best[0][0] < 10 and best[1][0] - best[0][0] >= 3 else ""        # 真图上最好的不到 6，第二好的多 15 以上

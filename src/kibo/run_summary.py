@@ -11,8 +11,23 @@ import time
 TIME_UP = "补飞时间已到"
 LOOK_S = 70.                              # 去看一只没看清的特殊奇波平均要这么久（2026-12-23 实飞 8 只，平均 67 秒）
 SPARE_S = 120.                            # 再加一笔：换图多花的（头一只 72 到 87 秒），和到点时正飞着、不打断的那一程（常要一分半）
+LOOKS_MIN = 20.                           # 补漏关着时，去看没看清的特殊奇波最多花这么多分钟
+CLOSED = "补漏关着，"                     # 开始去看以前、看完以后都是这么开头：那几分钟不算补漏用的，以后估时间不照它
+UNSURE = "可能还有 {} 只没看清"
 KEPT = "剩下的时间留给没看清的特殊奇波"
 FOUND = "已按发现特殊奇波后的设置停止补飞"      # 画面没问题，只是不飞了
+
+
+class Look(tuple):
+    """要去看一眼的：(图, x, y)，另带那条标记的编号。看的眼数多了位置会挪，认是不是同一只只认编号，挨着的两只才不会混。"""
+    def __new__(cls, region, x, y, id):
+        look = super().__new__(cls, (region, x, y))
+        look.id = id
+        return look
+
+
+def _id(look):
+    return getattr(look, "id", look)
 
 
 class BackfillEnd(Exception):
@@ -54,6 +69,9 @@ class RunSummary:
         self.pass_started = False
         self.outcome = "未启动补飞"
         self.unseen = 0          # 补飞停下时还没去看成的特殊奇波有几只
+        self.unsure = 0          # 这一趟看到过、到最后也没看清的特殊奇波几只，见 count_unsure
+        self.looked = {}         # 专程去看过的：标记的编号 → 飞到了没有
+        self.since = time.time()
         self.flown = False       # 路线飞完、漏的也补完了，后面只是顺便捡
         self.picking = "捡蛋"    # 顺便捡的是哪一样
         self.eggs = []           # 去捡过的蛋巢：(图, 巢, 捡到的蛋叫什么, 没捡成是为什么)
@@ -94,17 +112,19 @@ class RunSummary:
         self.cancelled = message
         raise BackfillEnd(message)
 
-    def backfill(self, minutes, books, navigate, make_point, origin=None, settle=None, covered=None, gaps=True, looks=(), tour=None):
+    def backfill(self, minutes, books, navigate, make_point, origin=None, settle=None, covered=None, gaps=True, looks=(), tour=None, more=None):
         """先补所有地图的跳点，再一张图一张图地来：先看这张图上没看清的特殊奇波，再补这趟路线漏掉的目标。人在的那张图排第一。任何位置至多飞一次。
         后面的图上还有特殊奇波没看的，一只留 LOOK_S 秒，另加 SPARE_S 秒，前面的图补漏时用不到这一段。
         covered(book) 给出算作已覆盖的目标；不给时只认账本确认的。gaps=False 不补跳点（回放的跳点是卡住过的地方）。
-        looks 是要再去看一眼的 (图, x, y)，这趟没跑的图不去。
+        looks 是要再去看一眼的 (图, x, y)，这趟没跑的图不去。补漏关着（minutes 是 0）的，只去看这几只，别的都不补。
+        more() 给出飞完以后还没看清的，补飞路上新看到的再去看一眼。
         tour(图, {目标: (x, y)}) 把漏掉的排成几程：([(航点, 叫什么)], {去不了的: 为什么})，排不了给 None，就一个一个飞过去。"""
         from src.kibo.route_design import NO_TIME
         done = covered or (lambda book: book.scanned)
         if self.pass_started:
             return
         self.pass_started = True
+        waiting = [look for look in dict.fromkeys(looks) if look[0] in self.maps]      # 没看清的特殊奇波里，还没轮到去看的
         try:
             minutes = float(minutes)
         except (TypeError, ValueError, OverflowError):
@@ -112,13 +132,28 @@ class RunSummary:
         if not math.isfinite(minutes):
             self.outcome = "补飞时限无效，已跳过补飞"
             return
-        if minutes <= 0:
+        closed = minutes <= 0
+        if closed and not waiting:
             self.outcome = "已关闭补飞"
             return
+        if closed:
+            minutes, books, gaps, tour = min(LOOKS_MIN, (LOOK_S * len(waiting) + SPARE_S) / 60), {}, False, None
         self.deadline = self.clock() + 60 * minutes
         self.outcome = "补飞中断，保留剩余点"
         visited = {}
-        waiting = [look for look in dict.fromkeys(tuple(look) for look in looks) if look[0] in self.maps]      # 没看清的特殊奇波里，还没轮到去看的
+
+        def see(look):
+            """飞过去看一只。看准了就停的，停下时已经看到了，不算没去。"""
+            self.check()
+            if look in waiting:
+                waiting.remove(look)
+            try:
+                visited[look] = navigate(look[0], make_point(*look[1:]), "没看清的特殊奇波")
+            except BackfillEnd as end:
+                if str(end) == TIME_UP:
+                    waiting.append(look)
+                raise
+            self.looked[_id(look)] = visited[look][0]
         last = {origin[0]: origin[1:]} if origin else {}
         current_region = origin[0] if origin else None
         active_gap = active_target = None
@@ -145,12 +180,11 @@ class RunSummary:
             if current_region in regions:
                 regions.remove(current_region)
                 regions.insert(0, current_region)
-            waiting = [look for look in waiting if look not in visited]
+            self.looked.update({_id(look): visited[look][0] for look in waiting if look in visited})
+            waiting[:] = [look for look in waiting if look not in visited]
             for region in regions:
                 for look in [look for look in waiting if look[0] == region]:
-                    self.check()
-                    visited[look] = navigate(region, make_point(*look[1:]), "没看清的特殊奇波")
-                    waiting.remove(look)
+                    see(look)
                     if visited[look][0]:
                         last[region] = look[1:]
                 kept = LOOK_S * len(waiting) + SPARE_S if waiting else 0.
@@ -219,6 +253,9 @@ class RunSummary:
                         last[region] = xy[1:]
                     result.attempts[key] = ("上界已确认" if key in book.scanned else
                                             "已到达，上界仍未确认" if ok else why)
+            for look in more() if more else ():
+                if look[0] in self.maps and _id(look) not in self.looked:
+                    see(look)
         except BackfillEnd as end:
             self.outcome = str(end)
             if active_gap is not None:
@@ -234,13 +271,18 @@ class RunSummary:
                 result.attempts.update(dict.fromkeys(keys, self.outcome))
             raise
         else:
-            self.outcome = "已完成一轮补飞"
+            self.outcome = CLOSED + "只去看了没看清的特殊奇波" if closed else "已完成一轮补飞"
         finally:
             self.deadline = None
             self.unseen = len(waiting)
             for region, result in self.maps.items():     # 写了「时间到」「去不了」以后，路上又看到了的，照看到的写
                 if (book := books.get(region)) is not None:
                     result.attempts.update({key: "上界已确认" if key in book.scanned else "已到达，上界仍未确认" for key in result.attempts.keys() & done(book)})
+
+    def count_unsure(self, marks):
+        """这一趟看到过、现在还没看清的几只。marks 是 KiboMarks：看准了的、多半看错的它自己不算。飞到跟前看过、还是说不准的不算，那是看错了还没判。"""
+        self.unsure = sum(mark["last"] >= self.since and not self.looked.get(mark["id"])
+                          for region, result in self.maps.items() if result.segments for mark in marks.likely(region))
 
     def _only(self, kept):
         """剩下的时间只够留给后面图上的特殊奇波了。"""
@@ -285,6 +327,8 @@ class RunSummary:
             parts.append(f"有 {missed} 个点没飞到")
         if stopped and not self.flown and 0 < len(left) < len(self.planned):
             parts.append("、".join(names.get(region, region) for region in left) + "没跑")
+        if self.unsure:
+            parts.append(UNSURE.format(self.unsure))
         if opened := self._chests()["开了"]:
             parts.append(f"顺便开了 {opened} 个宝箱")
         parts += self._picked()
@@ -295,7 +339,7 @@ class RunSummary:
             parts.append(f"抓到 {ends['caught']} 只")
         if left := ends["spared"] + ends["left"] + ends["unsure"]:      # 跑掉的不在了，不算留着的
             parts.append(f"留给你 {left} 只")
-        return f"{head}：" + "，".join(parts) + "。" + ("去「大地图」看位置。" if found else "") + self._far()
+        return f"{head}：" + "，".join(parts) + "。" + ("去「大地图」看位置。" if found or self.unsure else "") + self._far()
 
     def _far(self):
         return "".join(f"{name}那里面可能还有 {n} 只特殊奇波，只看到方向，要你自己进去看。" for name, n in self.afar.items() if n)

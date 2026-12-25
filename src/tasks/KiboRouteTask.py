@@ -43,7 +43,7 @@ from src.kibo import game_settings
 from src.kibo.flight_motion import DOUBLE_TAP_S, HANG, summon_hold
 from src.kibo.flight_rates import ClimbProof
 from src.kibo.records import BEIJING, RecordBook
-from src.kibo.run_summary import FOUND, TIME_UP, RunSummary
+from src.kibo.run_summary import CLOSED, FOUND, TIME_UP, Look, RunSummary
 from src.kibo.terrain import approved as approved_terrain, height_levels
 from src.kibo.route import OBSTACLE_MERGE_M, OWNER_TREE_SPOTS, load_obstacles, merge_obstacles, obstacle_projection
 from src.kibo.route import hover_gain, without_repeats
@@ -2303,7 +2303,15 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         try:
             read = vars(self).get("_settings_now") or {}         # 这一趟没核对的是空的：手上那份是以前的，不能当成这一趟的
             look = pc_look.look(getattr(og, "device_manager", None), newest(getattr(self, "executor", None)))
-            self._recorder.flight(conditions=KiboRouteTask._soft_seen(self) | game_settings.as_tested(read, doing, self.config) | tested.pc(look, vars(self).get("_game_lang") or ""))
+            old = vars(self).get("_settings_old") or ()                 # 这次开的游戏里早些时候看到的，也不能当成这一趟的
+            now = {name: value for name, value in read.items() if name not in old}
+            swapped = {"g.keys": f"照着按：{keys}"} if game_settings.HUNT in doing and (keys := game_settings.followed(read)) else {}     # 没实机打过，要看得出来
+            tidy = game_settings.as_tested(now, doing, self.config)
+            if tidy.get("g.keys") == tested.NO_KEY_CHANGED and any(
+                    now.get(name) is None for name in (*game_settings.SWAPS, *(name for name, (_key, jobs) in game_settings.KEYS.items() if set(doing) & set(jobs)))):
+                del tidy["g.keys"]                                      # 要用的键有没看清的，不能说都是默认的
+            self._recorder.flight(conditions=KiboRouteTask._soft_seen(self) | tidy | swapped
+                                  | tested.pc(look, vars(self).get("_game_lang") or ""))
         except Exception as error:
             self.log_info(f"这一趟是什么样的没记下来：{type(error).__name__}")
 
@@ -2340,7 +2348,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             return window.get("hwnd") and (window.get("session"), window["hwnd"], account.at().tag)
         before, seen = vars(self).get("_settings_seen") or (None, {})
         notes = tested.notes()                  # again：他点开看过首页那张清单，多半去改了
-        fresh = notes.again or not game() or game() != before or any(one.stop for one in game_settings.problems(seen, doing, self.config))      # 上回拦下的，多半已经改好了
+        fresh = (notes.again or not game() or game() != before
+                 or any(one.stop for one in game_settings.problems(seen, doing, self.config))       # 上回拦下的，多半已经改好了
+                 or bool({game_settings.HUNT, game_settings.CATCH} & set(doing)) and not (
+                     game_settings.fight_plain(seen) and vars(self).get("_fight_keys_read")))       # 换过的可能又改回去了；上回没看清、是补上的，再看一回
+        missed = ""
         if fresh:
             self.log_info("开跑之前先核对游戏里的设置，不到一分钟")
 
@@ -2364,20 +2376,34 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if not back.ok:                             # 停在设置页、主菜单上，接着跑只会一直认不出位置
                 self.log_info(f"还没开跑。{back.text}", notify=True)
                 return False
-            if not report.ok:
-                self.log_info(f"没核对成游戏里的设置，照常开跑：{report.text}")
-            else:
+            if report.ok:
                 notes.look_again(False)
-            seen = report.value if report.ok else {}
+            missed, read = "" if report.ok else report.text, report.value if report.ok else {}
+            seen = game_settings.carried(seen, read, report.ok) if game() and game() == before else read
+            old = seen.keys() - read.keys()              # 这回没看清、说的是上次看到的
+            if old & set(game_settings.SWAPS):
+                old.add("切换角色")                       # 说的时候三个键算一样
+            self._settings_old = frozenset(old)
+            self._fight_keys_read = not old & game_settings.FIGHT.keys() and game_settings.fight_plain(seen)
             self._settings_seen = game(), seen           # 作业开头会认一遍是哪个号，认出来的可能和刚才不一样
             if (watch := vars(self).get("_stall")) is not None:
                 watch.beat()
         self._settings_now = seen
-        found = game_settings.problems(seen, doing, self.config)
+        old = vars(self).get("_settings_old") or frozenset()
+        # 建议改的，这回没看清就不说：他可能改过了。打架的键照说，不然打不着也不知道为什么
+        found = [one if one.stop or one.name not in old else one._replace(say=f"（这回没看清，说的是上次看到的）{one.say}")
+                 for one in game_settings.problems(seen, doing, self.config) if one.stop or one.name not in old or one.name in game_settings.FIGHT]
         stop = any(one.stop for one in found)
         if stop:
-            self.log_info(f"还没开跑。{game_settings.tell(found)}\n游戏开在「后台桌面」那一页里。", notify=True)
+            stale = "这回没看清，说的是上次看到的；已经改好了还这样说，请关掉游戏重新开。" if any(one.stop and one.name in old for one in found) else ""
+            self.log_info(f"还没开跑。{stale}{game_settings.tell(found)}\n游戏开在「后台桌面」那一页里。", notify=True)
             return False
+        if missed:
+            self.log_info(f"没核对成游戏里的设置，照常开跑：{missed}")
+        if game_settings.HUNT in doing and (keys := game_settings.followed(seen)):
+            unsure = bool(old & game_settings.FIGHT.keys())
+            self.log_info(f"这回没看清打架用的键，照上次看到的按：{keys}。要是已经改回去了，请停下来再点一次开始" if unsure else
+                          f"你在游戏里换过打架的键：{keys}。软件照着按，不用改回来", notify=unsure)
         new = [one for one in found if not notes.has("told", one)]             # 只是提醒的，同一个值只弹一次
         for some, loud in ((new, True), ([one for one in found if one not in new], False)):
             if some:
@@ -7267,7 +7293,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
     def _looks(marks, regions):
         """只在小地图边上看到过、但像真的特殊奇波都在哪。跑完飞过去看一眼：看到了就标上，没有就由 _recheck_marks 收掉。"""
         from src.kibo.snap import where
-        return [(region, *where(mark["x"], mark["y"], mark.get("snap"))) for region in regions for mark in marks.likely(region)]
+        return [Look(region, *where(mark["x"], mark["y"], mark.get("snap")), mark.get("id")) for region in regions for mark in marks.likely(region)]
 
     def _recheck_marks(self, folder):
         """跑完拿飞过的轨迹核对：只在小地图边上看到过、后来从旁边飞过又没再看到的，多半看错了，不再显示和计数。"""
@@ -10540,12 +10566,18 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 origin = (fix.region, fix.x, fix.y) if fix and fix.located else None
                 # 主人 2026-12-10：按他录制的路线回放时不补扫（补飞会飞离他的线，实跑补飞中又被困）。
                 replay = bool(vars(self).get("_owner_replay"))
-                minutes = KiboRouteTask._backfill_minutes(self, replay)
-                if replay and not minutes:
+                minutes, looks = KiboRouteTask._backfill_minutes(self, replay), KiboRouteTask._looks(service.kibo_marks, summary.maps)
+                # 关了补漏，没看清的特殊奇波照样去看。只有跑整张图的这样：画一条短线去飞的、回放一条录制的，不满地图地去
+                whole = self.config.get("路线来源") == FULL_MAP and not vars(self).get("_replay_plan")
+                back = bool(minutes or whole and looks and (not replay or KiboRouteTask._should_avoid_hills(self, True)))
+                looks = looks if back else []
+                if back and not minutes:
+                    self.log_info(f"{CLOSED}只飞过去看没看清的特殊奇波，{len(looks)} 只")
+                elif replay and not minutes:
                     self.log_info("按主人录制路线回放：不补飞")
                 elif replay:
                     self.log_info(f"贴地绕山：没扫到的群落传送过去补飞，最多 {minutes} 分钟")
-                by_ground = bool((replay or low) and minutes)      # 贴着飞完的补漏也贴着：不然后半程又飞到上面去了
+                by_ground = bool((replay or low) and back)      # 贴着飞完的补漏也贴着：不然后半程又飞到上面去了
                 # 贴地绕山补飞：边上那几米账本确认不了（2026-12-22 实跑：原来 20 分钟全花在已飞过的群落上），
                 # 按真实高度估、看够了的就不补。
                 covered = (lambda book: book.covered()) if by_ground else None
@@ -10553,7 +10585,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     KiboRouteTask._leave_replay_for_backfill(self)
                 summary.backfill(minutes, ledgers, navigate,
                                  lambda x, y: Waypoint(x, y, mount=flying), origin, settle, covered=covered,
-                                 gaps=not replay, looks=KiboRouteTask._looks(service.kibo_marks, summary.maps),
+                                 gaps=not replay, looks=looks, more=lambda: KiboRouteTask._looks(service.kibo_marks, summary.maps),
                                  tour=(lambda region, targets: KiboRouteTask._backfill_tour(
                                      self, nav, region, targets, lambda x, y: Waypoint(x, y, mount=flying))) if by_ground else None)
                 if summary.cancelled in (TIME_UP, FOUND):      # 停下的那一刻记着「已停」，松键没取消游戏的自动前进，补上
@@ -10816,6 +10848,10 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 try:
                     if summary and (summary.maps or summary.eggs or summary.chests):
                         stopped = "中途停止了" if not getattr(self, "enabled", True) else broken
+                        try:
+                            summary.count_unsure(service.kibo_marks)
+                        except Exception as error:                  # 数不成就不说，不能耽误收尾
+                            self.logger.warning(f"没看清的特殊奇波没数成：{error}")
                         line = summary.headline(REGION_NAMES, stopped)
                         self.info_set("跑图状态", line)
                         self.log_info(line, notify=True)

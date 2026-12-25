@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import cv2
 from ok.task.exceptions import CaptureBusyException, CaptureException, FinishedException, TaskDisabledException, WaitFailedException
 
-from src.kibo import capture_plan, catch_skips, consent, hunt_plan
+from src.kibo import capture_plan, catch_skips, consent, game_settings, hunt_plan
 from src.kibo.battle import data as battle_data
 from src.kibo.battle import play
 from src.kibo.battle.heads import Names
@@ -458,6 +458,7 @@ def _wait(task, loop):
     loop.pause()
     if loop.phase == "clean":                       # 收尾要开大地图，等继续了再做。快手记着是暂停停的，不收起来就再也不动了
         loop.port.release()
+        loop._drop()                                # 交代了还没做的那件一起放下，继续以后重新交代，不当成做过、没做成
     else:
         loop.step()
     while _paused(task) and loop.waiting:
@@ -590,6 +591,9 @@ class RouteHands(_Hands):
             return super().look()
 
     def quick(self, keys=None, **more):
+        """他在游戏里把普攻、反制、闪避互相调换过的，照他的按。只信这一趟开跑前核对时读到的：以前存下来的，他可能已经改回去了。"""
+        if keys is None and "table" not in more:
+            keys = game_settings.fight_keys(vars(self.task).get("_settings_now") or {})
         with self.lent():
             return super().quick(keys, **more)
 
@@ -990,13 +994,13 @@ class HuntPort:
             except LaunchPaused as hold:
                 if "饱腹" not in str(hold):
                     raise
-                self.loop.stop(f"{hold}，请先喂一下坐骑")        # 手还能用：好好收尾，把档位调回去
+                self.loop.call_off(f"{hold}，请先喂一下坐骑")        # 手还能用：好好收尾，把档位调回去
                 ok, why = False, str(hold)
             except BackfillEnd as end:
                 if "风险" in str(end) or "付费" in str(end) and not self._outdoors():
                     raise                           # 真的不能再动手了
                 if "付费" in str(end):               # 再飞也是一样，别一处处白试
-                    self.loop.stop("左边追踪的任务或者聊天里有「购买」「星石」这类字，起飞前的检查当成了付费画面，飞不了。请先换一个追踪的任务")
+                    self.loop.call_off("左边追踪的任务或者聊天里有「购买」「星石」这类字，起飞前的检查当成了付费画面，飞不了。请先换一个追踪的任务")
                 # 跑图设置里选了「记录并停止」的，看到特殊奇波会喊停；连着传送失败、有一眼认不出字，也喊停。这里都只当这一程没飞成
                 ok, why = False, str(end).split("，")[0]
                 cut += ["路上看到了特殊奇波"] if self._near(self._new()) is not None else []
@@ -1044,7 +1048,8 @@ class HuntPort:
         def observe(*args, **kwargs):
             self.task._stall.beat()
             found = self._near([mark for mark in self._new() if not self._heard(mark, self.passed)])
-            if why := PAUSED if _paused(self.task) else "你按了停止" if self.loop.held else "路上看到了特殊奇波" if found is not None else "":
+            why = PAUSED if _paused(self.task) else "你按了停止" if self.loop.held else "路上看到了特殊奇波" if found is not None else ""
+            if why := why or ("正在收尾" if self.loop.phase == "clean" else ""):         # 收尾只为离开原地：传走了、骑上去就停，不往下一处飞，那边又会出奇波
                 self.passed += [found] if found is not None else []
                 cut[:] = [why]
                 raise RuntimeError(why)

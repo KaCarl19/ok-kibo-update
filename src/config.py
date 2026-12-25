@@ -38,7 +38,7 @@ def launcher_for(path):
     return str(found) if found else None
 
 
-version = "v1.2.0"
+version = "v1.2.1"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {

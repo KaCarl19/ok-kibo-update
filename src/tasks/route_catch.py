@@ -96,6 +96,8 @@ class _Loop:
     def stop(self, why=""):
         self.quit = self.quit or why
 
+    call_off = stop
+
 
 class RoutePort(hunt_hands.HuntPort):
     """群落循环的端口，只留飞、落、收奇波、回大世界、跑开这几样。一张图一个，开跑前造好：站位、领地都在这时候读，飞着的时候不读盘。"""

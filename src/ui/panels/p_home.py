@@ -1281,8 +1281,8 @@ class TodayPanel(Body):
 
     @staticmethod
     def unsure_ones(feed: Feed) -> int:
-        """没看清、但像真的有几只。简易里不提：软件在一趟的最后自己会飞过去看清楚。"""
-        return feed.facts.likely if feed.advanced else 0
+        """没看清、但像真的有几只。简易里正跑着的时候不提：软件在一趟的最后自己会飞过去看清楚。跑完了还在的，就是没看成，要说。"""
+        return feed.facts.likely if feed.advanced or feed.facts.phase == "idle" else 0
 
     def fill(self, feed: Feed) -> None:
         finds = [one for one in feed.today if not one.wrong]
