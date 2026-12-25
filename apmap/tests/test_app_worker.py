@@ -151,6 +151,16 @@ class WorkerTests(unittest.TestCase):
         matcher.assert_called_once_with({"xysg": data.return_value}, cancelled=worker.stop.is_set)
         worker.track.assert_called_once()
 
+    def test_embedded_worker_goes_straight_to_the_screen_after_loading(self):
+        """没人看缺图结果时不能先把两千张底图全解一遍：好电脑四秒，慢电脑十几秒，会被当成卡住。"""
+        worker = app.LiveWorker(5, None, include_pois=False)
+        worker.track = Mock()
+        with (patch.object(app, "missing_assets") as check, patch.object(app, "build_maps", return_value=["xysg"]),
+              patch.object(app, "MapData"), patch.object(app, "Matcher"), patch.object(app, "Capture")):
+            worker.run()
+        check.assert_not_called()
+        worker.track.assert_called_once()
+
     def test_unavailable_game_polls_at_one_hz(self):
         worker = app.LiveWorker(15, None)
         worker.stop = Mock()

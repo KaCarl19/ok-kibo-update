@@ -185,6 +185,7 @@ def landing_place(region, x, y):
 
 FIX_STALE_SECONDS = 1.5
 WORKER_STALL_SECONDS = 10.0
+FIRST_FRAME_SECONDS = 60.0      # 刚读好地图、头一张画面还没出来：慢电脑要久一些，早早重来只会永远出不来
 LOCATOR_RESET_COOLDOWN = 600.0
 
 # 队列里带代号的事件。旧回放只有六个定位字段，原生线程另附截图时刻和可用性。
@@ -238,6 +239,9 @@ class MapService:
     has_capture_stamp = True
     _instance: "MapService | None" = None
     _no_helper_at = 0.          # 最近一次看见截图助手断着
+    _beat_at = 0.               # 最近一次定位线程交了一拍画面。太旧、不能用的也算：线程没卡住
+    _framed = True              # 这个定位线程交过画面没有
+    _polled_at, _late_said = 0., -60.  # 上一次收取的时候；上一次记「画面来得太晚」的时候
 
     @classmethod
     def instance(cls) -> "MapService":
@@ -430,6 +434,7 @@ class MapService:
             worker.start()
             self.worker = worker
             self._native_only = native_only
+            self._framed = False
             self.frame_at = time.time()
             self.status = "正在加载地图"
 
@@ -588,8 +593,26 @@ class MapService:
             self._await_mount = False
         return True
 
+    def _patience(self):
+        """多久没有新画面算卡住。线程还活着、头一张还没出来的时候多等一会儿。"""
+        if self._framed:
+            return WORKER_STALL_SECONDS
+        alive = getattr(getattr(self.worker, "thread", None), "is_alive", None)
+        return FIRST_FRAME_SECONDS if callable(alive) and alive() else WORKER_STALL_SECONDS
+
+    def _note_late(self, payload):
+        """画面送到时已经旧了、位置不能用：一分钟最多记一句，不然日志里看不出是电脑太忙。"""
+        age = self.clock() - payload[6] if len(payload) == 8 and _number(payload[6]) else 0
+        now = time.perf_counter()
+        if age > FIX_STALE_SECONDS and not 0 <= now - self._late_said < 60:
+            self._late_said = now
+            logger.warning("画面来得太晚，这一拍的位置没用上：晚了 %.1f 秒，这一拍算了 %.0f 毫秒", age, payload[3] or 0)
+
     def poll(self):
         with self._lock:
+            now, before = time.perf_counter(), self._polled_at
+            self._polled_at = now
+            frozen = before and now - before > 2      # 界面自己停了一阵，排着队的画面还没收，这一轮先不判
             self._check_day()
             if self.worker is None:
                 return
@@ -598,8 +621,8 @@ class MapService:
                 return
             if helpers_alive.KEEPER.broken and self._child_session is not False:      # 用自己的桌面时，画面不从它那里来
                 self._no_helper_at = time.time()     # 没有助手就没有画面，重启定位没用，还要重新加载整张地图。接上以后重新等
-            stalled = (self.frame_at and self.status != "正在加载地图"
-                       and time.time() - max(self.frame_at, self._no_helper_at) > WORKER_STALL_SECONDS)
+            stalled = (not frozen and self.frame_at and self.status != "正在加载地图"
+                       and time.time() - max(self.frame_at, self._no_helper_at, self._beat_at) > self._patience())
             if self.restart_requested or stalled:
                 logger.warning("定位卡住（%s），重启定位线程", "跑图请求" if self.restart_requested else "没有新画面")
                 self._restart_worker()
@@ -645,8 +668,11 @@ class MapService:
                     else:
                         self.apply_sightings(payload[2], stamp)
                     continue
-                if event == "frame" and not self._accept_frame(payload):
-                    continue
+                if event == "frame":
+                    self._framed, self._beat_at = True, time.time()
+                    if not self._accept_frame(payload):
+                        self._note_late(payload)
+                        continue
                 if event == "mount_state" and not self._accept_mount(payload[1]):
                     continue
                 if (event in ("special_kibo", "special_kibo_seen")
@@ -810,6 +836,8 @@ class MapService:
                     self.status = "定位中"
                     self.frame_at = time.time()
             elif event in ("status", "worker_failed"):
+                if self.status == "正在加载地图":
+                    self.frame_at = time.time()      # 有一张图没读成时没有「读好了」那一声，从这里数起
                 self.status = payload
             elif event == "frame":
                 _generation, fix, state, _elapsed, fps, heading, *source = payload
@@ -1036,6 +1064,8 @@ class MapService:
             if (score := getattr(sure, "score", None)) is not None:
                 rows.append(f"最后认准的那次 {float(score):.2f} 分")
             rows.append(f"{now - self.frame_at:.1f} 秒前看过画面" if self.frame_at else "还没看过画面")
+            if self._beat_at - self.frame_at > 1:
+                rows.append(f"{now - self._beat_at:.1f} 秒前那张来得太晚，没用上")
             if isinstance(thread, Thread):
                 rows.append("定位线程在跑" if thread.is_alive() else "定位线程没了")
             return "，".join(rows)

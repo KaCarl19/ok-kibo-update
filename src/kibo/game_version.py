@@ -68,6 +68,7 @@ def chosen():
     try:
         at = CHOICE.stat().st_mtime_ns
     except OSError:
+        _chosen = None, ""      # 文件没了，上回读的也不算数：同一瞬间再冒出来一份，文件时间会一样
         return ""
     if _chosen[0] != (CHOICE, at):
         try:

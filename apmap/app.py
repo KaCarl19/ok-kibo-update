@@ -542,6 +542,8 @@ class LiveWorker:
         return maps
 
     def report_missing_assets(self):
+        if not self.include_pois:
+            return      # 嵌在别的软件里时没人看这个结果，而它要把两千张底图全解一遍：好电脑四秒，慢电脑十几秒
         summary = missing_assets()
         if any(tile["missing"] for tile in summary["tiles"].values()) or summary["poi"]["missing"]:
             self.events.put(("assets_missing", summary))
@@ -574,10 +576,12 @@ class LiveWorker:
         try:
             # Cache building already discovers usable regions independently,
             # including native maps and regions with partial tile coverage.
+            began = perf_counter()
             maps = self.load_maps()
             if self.stop.is_set():
                 return
             self.report_missing_assets()
+            logging.getLogger("ok.apmap").info("地图读好了，用了 %.1f 秒", perf_counter() - began)
             if not maps and self.map_error is None:
                 self.events.put(("loading", "地图文件读取失败：未找到地图瓦片"))
             while not maps and not self.stop.wait(.1):
