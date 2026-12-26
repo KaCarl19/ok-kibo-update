@@ -41,6 +41,7 @@ class Spot:
     state: str = ""              # 今天怎么样，没看过是空串
     at: datetime | None = None
     why: str = ""
+    side: object = None          # 从上面下不去、从旁边哪一面进得去（side_way.Side）
 
 
 @dataclass(frozen=True)
@@ -65,12 +66,16 @@ def _day(when):
 @lru_cache(maxsize=4)
 def _shipped(region):
     """(每组每天出几个, 每一处)。底图像素自己换算，不去展开十几兆的地形。"""
+    from src.kibo import side_way
+    from src.kibo.chest_pick import SHUT
     from src.kibo.patrol_mesh.extract import MAPS
-    data = json.loads(SHIPPED.read_text(encoding="utf-8")).get(region)
+    table = json.loads(SHIPPED.read_text(encoding="utf-8"))
+    data, sides = table.get(region), side_way.sides(region, table.get("data"))
     if data is None:
         return {}, ()
     cx, cz, side = MAPS[region]
-    spots = tuple(Spot(id, group, region, 4096 + (x - cx) * 8192 / side, 4096 - (z - cz) * 8192 / side, high, kind, closed, bool(flee))
+    spots = tuple(Spot(id, group, region, 4096 + (x - cx) * 8192 / side, 4096 - (z - cz) * 8192 / side, high, kind,
+                       "" if (way := sides.get(id) if closed in SHUT else None) else closed, bool(flee), side=way)
                   for id, group, x, high, z, kind, closed, flee in data["spots"])
     return {int(group): count for group, count in data["groups"].items()}, spots
 
@@ -127,6 +132,20 @@ def _todo(region, rows, leave, again):
 def todo(region, when=None, leave=True, again=False, strict=False):
     """今天还该去的，路过时看见过的排前面。leave：选的是「不管它」，稳是宝箱怪的不去。again：没看清、没开成的也去。strict 见 known。"""
     return _todo(region, known(region, when, strict), leave, again)
+
+
+def chance(region, rows, leave=True):
+    """照每天的名额倒推：{组: 还差的几个 ÷ 说不清的几处}。说不清的：没看清、没看过、去不了。1 是一定有；比 1 大，是有一处「没有」对不上（看错了，或者有人先开过）。
+    rows 是每一处带上今天的情况。够数了的组、还有去得了却没去过的组（没走完一圈）不算。只拿来决定要不要多看一眼，不当成看见了。"""
+    out = {}
+    for group, quota in _shipped(region)[0].items():
+        here = [spot for spot in rows if spot.group == group]
+        short = quota - sum(spot.state in THERE for spot in here)
+        if short <= 0 or not here or any(_reachable(spot, leave) and spot.state in ("", SEEN) for spot in here):
+            continue
+        dark = sum(spot.state in ("", SEEN, UNSURE) for spot in here)
+        out[group] = short / dark if dark else float("inf")
+    return out
 
 
 def tally(region, when=None, leave=True, strict=False):

@@ -556,9 +556,7 @@ def _fresh():
     _changes += 1
     game_data._load.cache_clear()                       # 换到一半时来读的，也会记着「没有」
     exact_ground.forget()                               # 跑图和「看过的地方」整个会话只问一次，刚才问到的是「没有」
-    if swept.live() is None:                            # 正在跑的那趟按没有地形记的账，记完再换
-        swept.cells_for.cache_clear()
-        swept.spots_for.cache_clear()
+    swept.renew()                                       # 正有一本按没有地形记的账，等它记完再换
 
 
 def _packs():

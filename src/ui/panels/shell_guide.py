@@ -12,7 +12,7 @@ from src.ui.panels.p_help import GuidePanel, MorePanel, TroublePanel
 from src.ui.panels.p_tip import PageTip
 from src.ui.texts import t
 
-PAGES = {"watch": "home", "goto": "map", "egg": "map"}         # 「还能做什么」里的功能 → 哪一页，不写的就是同名的那一页
+PAGES = {"watch": "home", "goto": "map"}                       # 「还能做什么」里的功能 → 哪一页，不写的就是同名的那一页
 README = "https://github.com/KaCarl19/ok-kibo#出了问题怎么说"
 SEEN_H = 200                                                   # 「还能做什么」露出这么高，才算看到了
 TIMES = 2                                                      # 没点「知道了」的，自己出过这么多次也不再出

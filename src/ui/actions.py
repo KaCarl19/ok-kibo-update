@@ -354,7 +354,18 @@ def fetch_eggs(name: str, window=None, ask: bool = False) -> str:
         return "first"
     if ask and _unsettled(own=False):
         return "tested"
+    if only_far(name):
+        return "far"
     return _start(window, 1, {SOURCE: EGGS, MAP: name, FOLLOW: True, CLIMB: True, REFILL: 0})
+
+
+def only_far(name: str) -> bool:
+    """知道有蛋的都是软件去不了的：开了游戏也是一个都不捡就结束。一个都不知道的不算，那时照样让任务说为什么。"""
+    from src.kibo import data_pack, day_plan, egg_sightings
+    if data_pack.busy():                        # 正在展开，这会儿去问窗口要停十来秒
+        return False
+    nests = [nest for region in day_plan.maps_of(name) for nest in egg_sightings.there(region)]
+    return bool(nests) and all(nest.shut for nest in nests)
 
 
 # ---- 每天刷新：跑图、宝箱、蛋，一趟接着做完 ----

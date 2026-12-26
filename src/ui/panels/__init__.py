@@ -171,6 +171,7 @@ class Feed:
     advanced: bool = False
     tested: object = None              # 和测过的样子比出来什么，p_tested.Told。正在跑、还没准备好的是 None
     guide: tuple = ()                  # 新手清单那四件，newbie.Item
+    map: tuple | None = None           # 摆在旁边的那张地图现在画着什么，MapTab.shown()。眼前没有的是 None
 
 
 class Body(QWidget):

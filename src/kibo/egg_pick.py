@@ -1,6 +1,7 @@
 """飞到蛋巢附近以后，把蛋捡起来。只决定下一步做什么；看画面、按键都由 port 去做，自动跑图任务给它。
 
 照小地图定位飞到大约正上方，再把镜头压到底，照画面上的蛋图标一段一段往下降、挪准，停在蛋上面两三米下坐骑，人直直落进巢里。
+从上面下不去的，从旁边开着的那一面平着飞进去（side_way），下坐骑以后是一样的。
 不能骑着压到底：坐骑身子大，会被蛋顶到一旁，人就落在巢外面。蛋在背后时不给提示，要原地转身。看到「神秘的蛋？？」按 F，
 三秒后全屏弹出「获得！」，按 Esc 关。实机怎么量的见 docs/spec/eggs.md。"""
 import math
@@ -31,11 +32,13 @@ RIM_M = 5.               # 钉在画面边缘的图标，写的米数和推算�
 UPS, LOW_OFF_M = 2, .7   # 已经很低了还偏这么多：升回去对准再下，最多几次
 EARLY_S, OFFER_S = .9, .9    # 下来以后站稳要这么久，马上按 F 没反应；「神秘的蛋」等这么久，没有就转个身再等
 TURNS = None, 180, 0, 270, 90    # 依次朝镜头的哪边转：先不动，再后、前、左、右，转完回到原处
+FAR_STEPS = 8            # 从旁边进去的，下来的地方离得远一点，最多挪这么多下
 BESIDE_M, STEP_M = .45, .35      # 下来之前看着还偏这么多，就先朝蛋那边挪；点一下大约挪多少
 TAKES, WAIT_S, AGAIN_S = 3, 6., 2.           # F 最多按几次；「获得」最多等这么久；过这么久提示还在就是没按上
 SPECIAL = "旁边有特殊奇波"                      # 一刀都不挥，走开，这一趟不再来
 STRAYED = "缠上来的奇波打掉了，可是没能回到原来站的地方"            # 这种多给一回：重新飞过来捡
 SILENT = "按了 F，没看到「获得」", "按了几次 F 都没反应"      # 够得着，按了却没捡起来的两种。连着好几个都这样，多半是蛋的背包满了
+ROOFED, CAVED = "头顶有东西盖着，从旁边也飞不进去", "在山洞里，从旁边也飞不进去"
 ROOF_M, CAVE_M = 1.5, 3.  # 有东西悬在蛋上面这么高以上，从上面下不去；地面比蛋还高出这么多，蛋在地底下
 EGG = "蛋"
 GATHER = ("灌木", "红果", "清月果", "苦阳果", "桃荔子", "汁石", "斑红菇", "雾荧蕈", "晶幽莓",       # 挡在蛋前面、采了也没关系的：灌木、浆果、
@@ -64,6 +67,9 @@ class Port(Protocol):
     def turn(self, degrees): ...
     def face(self, way): ...                # 站在地上，朝镜头的这一边（度，顺时针）转过去，会挪小半步
     def look_down(self): ...                # 镜头压到底
+    def level(self): ...                    # 镜头放平
+    def pitch(self): ...                    # 放平以后镜头还低着几度
+    def scan(self): ...                     # 换个人，附近的蛋图标会冒出来
     def forward(self, seconds): ...
     def lift(self, way, seconds): ...       # 原地升降，中途碰到东西返回 True
     def gave_up(self): ...                  # 连着几次按了升降键，人都没动
@@ -78,26 +84,35 @@ class Port(Protocol):
 
 
 def closed(ground, nest, zones=(), bosses=()):
-    """这个巢为什么不去，能去是空串。ground 是真实地面（exact_ground），zones 是禁飞区，bosses 是 [(位置, 领地半径)]，都按底图像素。"""
+    """这个巢为什么不去，能去是空串。ground 是真实地面（exact_ground），zones 是禁飞区，bosses 是 [(位置, 领地半径)]，都按底图像素。
+    知道从旁边哪一面进得去的（nest.side），地形就不拦了。"""
     x, y = nest.x, nest.y
-    base = ground.surface(x, y)
-    if any(zone.contains((x, y)) for zone in zones):
+    side = getattr(nest, "side", None)
+    spots = [(x, y), *(side.path(nest, ground.scale) if side else ())]           # 从旁边进的，外头那一点、飞进去的那条线也不许碰着
+    if any(zone.contains(at) for zone in zones for at in spots):
         return "在禁飞区里"
-    if any(math.dist((x, y), xy) <= radius for xy, radius in bosses):
+    if any(math.dist(at, xy) <= radius for xy, radius in bosses for at in spots):
         return "在首领的领地里"
+    if side:
+        return ""
+    base = ground.surface(x, y)
     if base is None:
         return "没有那里的地形"
     if base > nest.height + CAVE_M:
-        return "在山洞里"
+        return CAVED
     if any(low > nest.height + ROOF_M for low, _ in ground.overhead(x, y)):
-        return "头顶有东西盖着，从上面下不去"
+        return ROOFED
     return ""
 
 
 def pick(port, nest, scale):
     """捡起来，返回是什么蛋；没捡成抛 Miss。nest 有 x、y（底图像素）和 height（绝对高度）；scale 是米每像素。"""
-    _over(port, (nest.x, nest.y), nest.height, scale)
-    ways = _towards(*_down(port, nest.height))
+    if side := getattr(nest, "side", None):
+        from src.kibo import side_way
+        ways = _towards(*side_way.enter(port, nest, side, scale, settle=side_way.below), FAR_STEPS)
+    else:
+        _over(port, (nest.x, nest.y), nest.height, scale)
+        ways = _towards(*_down(port, nest.height))
     port.dismount()
     if port.mounted() is not False:
         raise Miss("下不了坐骑")
@@ -115,10 +130,10 @@ def pick(port, nest, scale):
     raise Miss(SILENT[1])
 
 
-def _over(port, spot, height, scale):
-    """照定位飞到大约正上方，比蛋高十几米。"""
+def _over(port, spot, height, scale, high=HIGH_M, band=BAND_M):
+    """照定位飞到大约正上方，比蛋高十几米（high 到 high 加 band）。返回镜头朝哪，不知道是 None。"""
     port.sleep(CALM_S)                                      # 刚飞到，还在往前滑
-    way, yaw = Approach(spot, height + HIGH_M, scale, port.seconds, REACH_M, BAND_M), port.yaw()
+    way, yaw = Approach(spot, height + high, scale, port.seconds, REACH_M, band), port.yaw()
     last, lost, climbs, roofs = None, 0, 0, 0               # last：上一步往前走之前在哪、该走多远
     port.gave_up()                                          # 路上留下的不算
     for _ in range(STEPS):
@@ -148,28 +163,30 @@ def _over(port, spot, height, scale):
             what, much = way.step(*at, yaw, z)
         port.note(egg_step=what, egg_much=round(much, 2), egg_at=list(at), egg_yaw=yaw and round(yaw), egg_high=None if z is None else round(z - height, 1))
         if what in ("there", "lost"):                       # 不知道多高也行：低头看图标上写的米数
-            return
+            return yaw
         if what == "turn":
             port.turn(much)
             yaw = (yaw + much) % 360
         elif what == "forward":
             last = at, min(way.gap(*at), 12.) if yaw is not None else 0.
             port.forward(min(much, HOLD_S))
-        elif port.lift(1 if what == "up" else -1, much) and what == "up":
-            roofs += 1
+        elif port.lift(1 if what == "up" else -1, much):
+            roofs += what == "up"
             if roofs >= ROOFS:                                  # 再按也一样，换个方向重新飞过来
                 raise Miss("头顶有东西挡着，升不上去")
+            if what == "down" and not high:                     # 从旁边进的要降到差不多高，先踩到地了：推算的比真的高
+                return yaw
         if port.gave_up():                                      # 再按也一样，以前每两秒再试一次，走完步数才停（两回实飞各站了四十来秒）
             raise Miss("按了升降键，人没动，先放过这一个")
         port.sleep(CALM_S)
     raise Miss("绕来绕去，没停到它上面")
 
 
-def _find(port, high):
-    """低头看着，这个巢的蛋在哪：(在人右边几米, 前面几米, 下面几米, 米数读出来没有)。high 是大约比它高多少，不知道是 None。
+def _find(port, high, looks=LOOKS):
+    """低头看着，这个巢的蛋在哪：(在人右边几米, 前面几米, 下面几米, 米数读出来没有)。high 是大约比它高多少，不知道是 None。looks 不到三眼就不转身。
     图标写着的米数最准，推算的高度可能差十几米，不能拿它去否定图标。找了好几眼、换了方向都没有是 None。"""
     best, since, k, blanks = None, 0, 0, 0
-    while k < LOOKS:
+    while k < looks:
         marks = port.marks()
         if marks is None:
             blanks += 1
@@ -243,10 +260,10 @@ def _down(port, height):
     return right, ahead
 
 
-def _towards(right, ahead):
-    """落下来时蛋还在旁边：依次朝镜头的哪边点一下，能挪到它跟前。"""
+def _towards(right, ahead, most=5):
+    """落下来时蛋还在旁边：依次朝镜头的哪边点一下，能挪到它跟前。最多点几下。"""
     ways = []
-    while math.hypot(right, ahead) > BESIDE_M and len(ways) < 5:
+    while math.hypot(right, ahead) > BESIDE_M and len(ways) < most:
         if abs(right) > abs(ahead):
             ways.append(90 if right > 0 else 270)
             right -= math.copysign(STEP_M, right)

@@ -17,13 +17,14 @@ STEP_M, FALL_M = 1.2, 3.         # 一步最多迈上这么高、掉下这么深
 CLEAR_M = 5.                     # 跑的时候离首领圈和禁飞区至少这么远
 KNEE_M, TALL_M = 1., 1.7         # 比脚高出这一截里有东西，就是撞着墙
 NO_FOOT, WRAPPED = "旁边没有落脚的地方", "像是裹在石头里，要先看过画面"
+SHUT = egg_pick.ROOFED, egg_pick.CAVED, NO_FOOT, WRAPPED         # 地形挡着的几种：从旁边进得去的话不算
 
 
-def tread(ground, wx, wz, cap):
+def tread(ground, wx, wz, cap, close=False):
     """从 cap 那么高垂直下来，先踩到多高的面：地形、水面、碰撞体一起算。底下什么都没有是 None。
-    不能用 ground.surface：窄石头、台子不在里面，会说低几十米。"""
+    平常连周围八格一起看，碰撞体会胖出一米；close 只看脚下这一格。不能用 ground.surface：窄石头、台子不在里面，会说低几十米。"""
     base = ground.data.surface.at(wx, wz)
-    tops = [hi for _, hi in ground.data.solids.intervals(wx, wz)] + ([] if base is None else [base])
+    tops = [hi for _, hi in (ground._solid if close else ground.data.solids.intervals)(wx, wz)] + ([] if base is None else [base])
     return max((top for top in tops if top <= cap), default=None)
 
 
@@ -50,14 +51,19 @@ def _step(ground, spot, way, metres):
 
 
 def beside(ground, spot, shut, bosses, near=()):
-    """箱子旁边能落脚的 ((x, y, 高), …)，好的在前。near 是附近的刷新点，挑背着它们的那一侧。"""
+    """箱子旁边能落脚的 ((x, y, 高), …)，好的在前。near 是附近的刷新点，挑背着它们的那一侧。
+    一处都没有的，只看脚下那一格再找一遍：旁边一米的石头也算到脚下，好好的平地会说没处落脚（100703、100903）。"""
+    return _beside(ground, spot, shut, bosses, near, False) or _beside(ground, spot, shut, bosses, near, True)
+
+
+def _beside(ground, spot, shut, bosses, near, close):
     out, found = ways(ground, spot, shut, bosses), []
     here = spot.x, spot.y
     near = [one for one in near if math.dist(one, here) * ground.scale <= KIBO_M]
     for k in range(SIDES):
         way = k * 360 / SIDES
         wx, wz, xy = _step(ground, spot, way, ASIDE_M)
-        height = tread(ground, wx, wz, spot.height + FROM_M)
+        height = tread(ground, wx, wz, spot.height + FROM_M, close)
         if (height is None or abs(height - spot.height) > LEVEL_M or _wet(ground, xy, height) or _shut(xy, shut, bosses)
                 or any(low > height + HEAD_M for low, _ in ground.overhead(*xy))):
             continue
@@ -94,5 +100,7 @@ def wrapped(ground, spot):
 
 def closed(ground, spot, shut, bosses):
     """这一处为什么不去，能去是空串。真去以前照本机地形再问一遍；「裹在石头里」照随包那份写的，看过画面才放开。"""
+    if getattr(spot, "side", None):                          # 从旁边进：只看首领圈、禁飞区
+        return egg_pick.closed(ground, spot, shut, bosses)
     return (egg_pick.closed(ground, spot, shut, bosses) or ("" if beside(ground, spot, shut, bosses) else NO_FOOT)
             or (WRAPPED if spot.closed == WRAPPED else ""))

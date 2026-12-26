@@ -27,7 +27,7 @@ from ok.util.explorer import reveal_in_explorer
 from ok.util.file import get_downloads_folder
 from ok.util.log_export import build_log_archive
 
-from src.kibo import stats_cloud
+from src.kibo import chest_book, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import look
 from src.ui.floating import LAYOUT, main_window
@@ -550,7 +550,7 @@ class TroublePanel(Setting):
 
 
 # ---- 还能做什么 ----
-MORE = (("watch", "look", False), ("goto", "move", True), ("egg", "move", False), ("raise", "tap", False), ("hunt", "move", True), ("box", "tap", True), ("ai", "send", True), ("stats", "look", False))      # (哪个功能, 牌子, 试得少不少)
+MORE = (("daily", "move", False), ("tools", "look", False), ("watch", "look", False), ("goto", "move", True), ("raise", "tap", False), ("hunt", "move", True), ("box", "tap", True), ("ai", "send", True), ("stats", "look", False))      # (哪个功能, 牌子, 试得少不少)
 IN_ADVANCED = "hunt", "box", "ai", "stats"
 
 
@@ -589,7 +589,7 @@ class MorePanel(Setting):
 
     def sync(self) -> None:
         for id, note in self.notes.items():
-            note.say(t(f"more.{id}_note") + (t("more.adv") if id in IN_ADVANCED and not self.advanced() else ""))
+            note.say(t("more.daily_plain" if id == "daily" and not chest_book.READY else f"more.{id}_note") + (t("more.adv") if id in IN_ADVANCED and not self.advanced() else ""))
 
 
 # ---- 按键小抄（进阶） ----

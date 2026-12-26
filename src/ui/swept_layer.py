@@ -130,9 +130,14 @@ class SweptLayer(QObject):
             self._tell()
 
     def _join(self, tracker):
-        for key in self._books:
+        for key in list(self._books):
             live = tracker.books.get(key)
             if live is None:
+                continue
+            if not swept.alike(self._books[key], live):     # 地形、登记点中途换过，合不起来：丢掉旧的，照新的重读
+                del self._books[key]
+                self._stamps.pop(key, None)
+                self._fresh.discard(key)
                 continue
             stamp = live, live.changes                      # 先记编号再抄：抄的时候又变了，下一秒还看得出来
             if self._stamps.get(key) != stamp:
@@ -179,9 +184,12 @@ class SweptLayer(QObject):
         self._failed.discard(key)
         if book is None:
             self._failed.add(key)
-        elif key in self._books:
+        elif key in self._books and swept.alike(self._books[key], book):
             self._add(key, book)
         else:
+            if key in self._books:                          # 地形、登记点换过，整屏重画
+                self._stamps.pop(key, None)
+                self._drawn = self._stale = self.picked = None
             self._books[key] = book
         self._grew = self._grew or key == self._key
         self.refresh()

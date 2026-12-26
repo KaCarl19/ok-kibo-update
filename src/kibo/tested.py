@@ -31,7 +31,7 @@ LIVE, PLAYER, OFFLINE, CODE, GUESS = "实机", "玩家", "离线", "代码", "�
 UNSURE = "说不准"                        # 最近一趟是哪天查不到
 SERVERS = {"zh-CN": "国服", "ja": "日服", "zh-TW": "繁中服"}
 BACK, DESKTOP = "后台桌面", "自己的桌面"
-DESK = True                             # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。2026-12-25 19:26 实机过了：四页全读对
+DESK = False                            # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。2026-12-25 实机四页全读对，打开过；12-26 玩家说翻完以后键盘走不动，要重开游戏，没查清以前关着
 
 FULL, MINE, MY_REPLAY, AUTO = "整图全覆盖", "路线文件", "回放我的录制", "自动规划未扫奇波"      # 「路线来源」的几个值
 LENT = "去捡蛋", "反复打一种奇波", "去一个地方"                      # 这几件事的路线是软件自己借好的，不是用户选的
@@ -114,7 +114,7 @@ def _choice(names, other="{}"):
 # 趟数是从记录和设置的备份里数的，到 2026-12-24。132 是认得出的趟数，不是都跑完了；同一个值下跑完过整趟，这一点是真的。
 # 测过：至少有一趟从头到尾没出错。跑图跑完一张图，捡蛋走完一轮，打群落打满 10 分钟。
 
-D24, D23 = "2026-12-24", "2026-12-23"
+D25, D24, D23 = "2026-12-25", "2026-12-24", "2026-12-23"
 
 
 def _game(id, tab, name, tried, act, proof, why, **more):
@@ -169,7 +169,8 @@ ITEMS = (
           odd={SLOT_AUTO: (WARN, LIVE, "软件自己选坐骑试过 6 趟，都没选成，有 2 趟还换上了别的")},
           show=_choice({STAY: "不换", SLOT_AUTO: "软件自己选"}, "「{}」那一格")),
     # 骑在背上的（龙、鹰、鳐）停稳了升降 5.5 米一秒，吊挂的 8 米（实机标定）：照录制的按那么久，高度对不上
-    _soft("s.kind", (), "坐骑", (Tried(HANG, 132, D24),), WARN, GUESS, "只飞过几段，没飞完过一张图", fix="有蝴蝶坐骑的，换成它。",
+    # 整张图飞完过两趟：20261225_141611 骑龙，新芽 9/9；143914 骑鹰，弗利斯 11/11。慢多少由 slower 说
+    _soft("s.kind", (), "坐骑", (Tried(HANG, 132, D24), Tried(FIXED, 2, D25, (RUN,))), WARN, GUESS, "跑整张图跑得完，就是慢；做别的还没骑它试过", fix="有蝴蝶坐骑的，换成它。",
           odd={f"{FIXED}，{RECORDED}": (ASK, LIVE, "这种坐骑升降慢，照录制的按键飞，高度会对不上", LOW_AGAIN)},
           show=_choice({HANG: "吊挂的，比如蝴蝶", FIXED: "骑在背上的", f"{FIXED}，{RECORDED}": f"骑在背上的，{RECORDED}"})),
     _soft("s.height", (FOLLOW, LIFT, LOW), "飞多高", (Tried(15., 91, D24),), WARN, GUESS, UNTRIED, fine=(Span(15., 30.),), put=LOW_AGAIN,
@@ -387,6 +388,28 @@ def pc(look, server="") -> dict:
     return seen | ({"p.server": server} if server else {})
 
 
+# ---- 骑得慢的，多花几分钟 ----
+
+BUTTERFLY = 10.24                       # 蝴蝶加速到头以后的平飞速度（米/秒）
+SLOW = .1                               # 比它慢这么多才说。龙 9.33 慢不到一成，不说
+# 一张图里有多少秒的快慢跟着坐骑走。照真跑完的几趟配的：弗利斯骑蝴蝶 26.3、29.0 分钟，蝙蝠（8.04）32.8，鹰（7.57）31.4；新芽骑蝴蝶 19.6、20.8 分钟，龙 21.3
+FLY_S = {"xysg": ("新芽山谷", 520.), "fls": ("弗利斯城邦", 870.)}
+
+
+def later(speed, region) -> float:
+    """平飞每秒 speed 米的，跑这张图比蝴蝶大约多几分钟。"""
+    return FLY_S[region][1] * (BUTTERFLY / speed - 1) / 60
+
+
+def slower(speed, regions) -> str:
+    """上次骑的那只比蝴蝶慢得多的，说一句。没飞过（0）、差不多快的是空的。regions：从头跑的那几张图，各说大约多几分钟；一张都没有的只说慢多少。"""
+    if not speed or 1 - speed / BUTTERFLY < SLOW:
+        return ""
+    tenths = "一两三四五六七八九"[int((1 - speed / BUTTERFLY) * 10) - 1]
+    more = "、".join(f"{FLY_S[region][0]}大约多 {later(speed, region):.0f} 分钟" for region in regions if region in FLY_S)
+    return f"你上次骑的那只每秒飞 {speed:.1f} 米，比蝴蝶慢{tenths}成多。还骑它的话，{more or '会跑得久一点'}。"
+
+
 # ---- 请他自己对的三样 ----
 
 # 日服设置页上的写法（选项表 optionData、optionData_class）：(分页, 哪一项, 该选什么)。关着的，真图上写「閉じる」或「OFF」。「方向固定」「フィールドボスの登場演出」「その他」「グラフィック」也有真图，别的没有
@@ -490,11 +513,12 @@ class Notes:
             return {key: value for key, value in rows.items() if type(value) is kind} if isinstance(rows, dict) else {}
         self._rows = {name: book(name, str) for name in ("known", "told", "asked")}        # 点过「知道了」的、开跑时弹过一次的、问过「照现在的跑」的：{id: 那时写的值}
         self._sheet, self._kind = book("sheet", int), book("kind", str)                   # {号的编号前几位: 单子的版本}、{号的编号前几位: 上次骑的哪一类坐骑}
+        self._speed = book("speed", float)                          # {号的编号前几位: 那只加速到头以后平飞每秒几米}
         self.again = data.get("again") is True                      # 他点开看过游戏里要改的，下次开始重看一遍
 
     def _save(self):
         try:
-            write(self.path, {**self._rows, "sheet": self._sheet, "kind": self._kind, "again": self.again})
+            write(self.path, {**self._rows, "sheet": self._sheet, "kind": self._kind, "speed": self._speed, "again": self.again})
         except OSError:
             logger.warning("点过「知道了」的没存下来", exc_info=True)
 
@@ -544,10 +568,19 @@ class Notes:
         """这个号上次骑的是哪一类坐骑（flight_motion.HANG、FIXED），没飞过是空的。"""
         return self._kind.get(who, "")
 
-    def rode(self, who, kind) -> None:
+    def speed(self, who) -> float:
+        """这个号上次骑的那只平飞每秒几米，没飞稳过是 0。"""
+        return self._speed.get(who, 0.)
+
+    def rode(self, who, kind, speed=None) -> None:
+        """speed 还没飞稳的不给：还是那一类的，先留着上次的。"""
         with self._lock:
-            if self._kind.get(who) != kind:
+            fast = float(speed) if speed else self._speed.get(who) if self._kind.get(who) == kind else None
+            if (self._kind.get(who), self._speed.get(who)) != (kind, fast):
                 self._kind[who] = kind
+                self._speed.pop(who, None)
+                if fast:
+                    self._speed[who] = fast
                 self._save()
 
     def look_again(self, again) -> None:

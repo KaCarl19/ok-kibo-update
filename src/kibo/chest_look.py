@@ -27,6 +27,11 @@ CORE = .42                             # 正中这么多是深蓝的
 COVERED = .12                          # 那块地被盖住这么多，就不算看得见：光圈露一条边也不能当成没有
 SURE_M, NEAR_M = 4., 2.                # 高度账误差不到 SURE_M 时，就在该在的地方 NEAR_M 以内找，露出一段弧也认
 ARC, OPEN = .72, 5                     # 露出来的段里亮到这么多、亮的不少于这么多段，才算那一段弧
+BESIDE_M, WHOLE, KERNEL, LIGHTER = 1., .85, .35, 10.       # 就在该在的地方这么近，亮到 WHOLE、正中 KERNEL 是深蓝的，不管紫不紫、像不像翅膀都认；比里外亮出 LIGHTER 也算亮
+WELL_UP_M = 10.                        # 比箱底高出这么多才这样找：再低，翅膀上的眼斑、身子自己就能凑出一整圈
+BODY = .15, .19                        # 从背后看，人的腿和垂下来的飘带就在正中左右、上下这么一块里：圈的正中落在这里的不算（2026-12-24、25 空地照片 100803_2、100810）
+GAP, GAP_DEEP = .50, .25               # 同样近、深浅差不到这几成的，亮五成也认：树枝挡掉小半边。误认多不多见 docs/spec/chests.md
+STRAY_M = 1.8                          # 位置当场认出来、高度可信、又在 WELL_UP_M 以上看的，离该在的地方比这还远就不信：真的 45 处最远 1.55 米（2026-12-24、25 实机）
 APART_M, DEEP_M = 3.5, 5.              # 光圈说的位置、高度和账上最多差这么多（高度另加账的误差）
 SOLID = .74                            # 一整圈亮到这么多、正中又有深蓝的箱子：高度和账上差多少都信它，账会错几十米（碰到树顶当成碰到地面，2026-12-24 实机）。压在按键上的不算：花加「G」键凑出过 0.81
 OPEN_DEG, OPEN_V = 45., .12            # 从蝴蝶正面看，身子下面左右各这么多度、比 OPEN_V 低的那一块，翅膀怎么都盖不到
@@ -45,8 +50,8 @@ class Ring:
 
 
 class Rings(tuple):
-    """一眼里的光圈，好的在前。bare：哪里看得见地（没被翅膀、身子盖着）；purple：每一点有多紫，照账上的位置再去细看。"""
-    bare = purple = None
+    """一眼里的光圈，好的在前。bare：哪里看得见地（没被翅膀、身子盖着）；purple：每一点有多紫，照账上的位置再去细看；plain：没动过的（多紫、多亮、是不是深蓝）。"""
+    bare = purple = plain = None
 
 
 def _purple(image):
@@ -114,7 +119,8 @@ def rings(frame, body=None) -> Rings:
     image = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     tall, across = image.shape[:2]
     ground = _open(tall, across, body)
-    purple, over = np.clip(_purple(image), -40, 60), _covering(image, ground)
+    raw, over = np.clip(_purple(image), -40, 60), _covering(image, ground)
+    purple = raw
     hue, much, light = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2HSV))
     if ground is not None:
         purple = np.clip(purple + np.float32(GLOW) * ground * (light.astype(np.float32) - np.median(light[ground])), -60, 90).astype(np.float32)
@@ -153,7 +159,7 @@ def rings(frame, body=None) -> Rings:
         else:
             kept.append((score, x, y, wide))
     out = Rings(Ring((x - across / 2) / TALL, (y - tall / 2) / TALL, wide, score) for score, x, y, wide in kept)
-    out.bare, out.purple = 1 - over, purple
+    out.bare, out.purple, out.plain = 1 - over, purple, (raw, cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32), blue)
     return out
 
 
@@ -178,8 +184,8 @@ def _bare(seen, u, v, wide) -> bool:
     return part.size > 0 and float(part.mean()) > 1 - COVERED
 
 
-def _arc(seen, dx, dz, below):
-    """账信得过的时候，照该有的大小在该在的地方找：翅膀盖掉一半，露出来的那几段都亮就算。没有是 None。"""
+def _arc(seen, dx, dz, below, near=math.inf):
+    """账信得过的时候，照该有的大小在该在的地方找：翅膀盖掉一半，露出来的那几段都亮就算。离得不到 near 米的先挑。没有是 None。"""
     if seen.purple is None:
         return None
     tall, across = seen.purple.shape
@@ -194,20 +200,69 @@ def _arc(seen, dx, dz, below):
                 u, v = project(dx + right, dz + ahead, high)
                 wide = FOCAL * WIDE_M / (BEHIND_M + high * _S + (dz + ahead) * _C)
                 share, lit, bare = _lit(seen.purple, over, across / 2 + u * tall, tall / 2 + v * tall, wide * tall / 2, .25)
-                if lit >= OPEN and lit >= ARC * bare and (best is None or (lit, share) > best[0]):
-                    best = (lit, share), Ring(u, v, wide, share)
+                if lit >= OPEN and lit >= ARC * bare and (best is None or (math.hypot(right, ahead) <= near, lit, share) > best[0]):
+                    best = (math.hypot(right, ahead) <= near, lit, share), Ring(u, v, wide, share)
     return best and best[1]
 
 
-def judge(seen, dx, dz, below, sigma):
-    """dx、dz 是它在人的右边、前面几米，below 是下面几米，sigma 是高度账可能差几米。返回（有、没有、没看清, 光圈）。"""
+def _beside_box(seen, dx, dz, below):
+    """就在该在的地方 BESIDE_M 以内，照该有的大小找一整圈：光圈晒得发白、底下的石板像翅膀，上面两样都认不出来（2026-12-25 照片 102207、102104）。
+    比里外紫、比里外亮有一样就算亮，不问盖没盖着；换来的是要差不多一整圈，正中有深蓝的箱子，比圈外蓝，或者比圈外暗。自己的身子压着的那一块不找。没有是 None。"""
+    if seen.plain is None or below < WELL_UP_M:
+        return None
+    tall, across = seen.plain[0].shape
+    spots = []
+    for high in below * np.array((.85, .92, 1., 1.08, 1.16)):
+        for right, ahead in _near():
+            u, v = project(dx + right, dz + ahead, high)
+            if clear(u, v) and not (abs(u) < BODY[0] and v < BODY[1]):
+                spots.append((u, v, FOCAL * WIDE_M / (BEHIND_M + high * _S + (dz + ahead) * _C)))
+    if not spots:
+        return None
+    (cos, sin), far = _sector(), np.arange(.10, 1.42, .06)
+    u, v, wide = np.array(spots).T[:, :, None, None]
+    r = far[None, :, None] * wide * tall / 2
+    px, py = (part.reshape(-1, len(cos)).astype(np.float32) for part in (across / 2 + u * tall + r * cos, tall / 2 + v * tall + r * sin))
+    purple, light, blue = (cv2.remap(image, px, py, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(len(spots), len(far), SECTORS, 4).mean(3) for image in seen.plain)
+    on, inside, outside = (far > .78) & (far < 1.12), (far > .5) & (far < .72), far > 1.2
+    over = [image[:, on].max(1) - np.maximum(image[:, inside].mean(1), image[:, outside].mean(1)) for image in (purple, light)]
+    share = ((over[0] > LIT) | (over[1] > LIGHTER)).mean(1)
+    core, rim = blue[:, far < .32].mean((1, 2)), blue[:, outside].mean((1, 2))
+    middle = light[:, far < .32].mean((1, 2))
+    apart = (core > rim + .1) | (middle < light[:, outside].mean((1, 2)) - 2 * LIGHTER)        # 底下也是蓝的：箱子要比石板暗出一截
+    good = np.where((share >= WHOLE) & (core >= KERNEL) & apart & (middle < light[:, on].max(1).mean(1)), share + core / 100, 0)       # 一样齐的，照正中最像箱子的那个
+    best = int(good.argmax())
+    return Ring(*map(float, spots[best]), float(share[best])) if good[best] else None
+
+
+@lru_cache(maxsize=1)
+def _near():
+    steps = np.arange(-BESIDE_M, BESIDE_M + .01, .2)
+    return [(right, ahead) for right in steps for ahead in steps if math.hypot(right, ahead) <= BESIDE_M + .01]
+
+
+def judge(seen, dx, dz, below, sigma, fresh=False):
+    """dx、dz 是它在人的右边、前面几米，below 是下面几米，sigma 是高度账可能差几米，fresh：位置是不是当场认出来的。返回（有、没有、没看清, 光圈）。
+    没看清也带着光圈的，是离得太远、不信的那一个：既不算看到过，也不许因此说没有。"""
     room = DEEP_M + min(2 * sigma, FARTHEST)
     good = [ring for ring in seen if (abs((high := depth(ring)) - below) <= room or ring.score >= SOLID and clear(ring.u, ring.v)) and NEAREST - 1 <= high <= FARTHEST + DEEP_M
             and math.dist(offset(ring.u, ring.v, high), (dx, dz)) <= APART_M]
-    if good and good[0].score >= RING:
-        return "有", good[0]
-    if sigma < SURE_M and (ring := _arc(seen, dx, dz, below)) is not None:
-        return "有", ring
+    away = lambda ring: math.dist(offset(ring.u, ring.v, depth(ring)), (dx, dz))
+    most = STRAY_M if fresh and sigma < SURE_M and below >= WELL_UP_M else math.inf
+    far = None
+    for ring in good:
+        if ring.score >= RING:
+            if away(ring) <= most or ring.score >= SOLID and clear(ring.u, ring.v):
+                return "有", ring
+            far = far or ring
+    if sigma < SURE_M:
+        gap = next((ring for ring in good if ring.score >= GAP and abs(depth(ring) - below) <= GAP_DEEP * below and away(ring) <= BESIDE_M), None)
+        if (ring := _beside_box(seen, dx, dz, below) or gap or _arc(seen, dx, dz, below, most)) is not None:
+            if away(ring) <= most:
+                return "有", ring
+            far = far or ring
+    if far is not None:
+        return "没看清", far
     u, v = project(dx, dz, below)
     if any(abs(depth(ring) - below) <= FAINT_DEEP * below + sigma for ring in good) or not _bare(seen, u, v, FOCAL * WIDE_M / (BEHIND_M + below)):
         return "没看清", None

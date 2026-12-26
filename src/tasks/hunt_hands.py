@@ -92,6 +92,11 @@ TURN_S = .2             # 原地转镜头人不动，只等画面跟上
 AIM_S, WALKED_M, STRODE_S = 8., 3., .8         # 小地图箭头是人脸朝哪边，往前走了这么久、走出去这么远，才和镜头一致；停下来以后，记下的方向加上自己转过的，这么久以内作数
 SETTLE_S, LATE_S = .3, 6.       # 下了坐骑每隔这么久看一次站稳没有；定位那边改口「没骑着」最多晚这么久，这一阵按已经下来算
 ASIDE_M, MOVED_M, ASIDE_S, NO_RIDE_M = 5., 2., 1.4, 5.          # 召不出坐骑：挪开这么远、真动了这么多才算、按着走多久；上回在这么近的地方没召出来，这回先挪再召
+TRAIL_S, TRAIL_M, FREE_MPS = 2., 2.5, 2.5         # 照走过的路认镜头朝哪边：看最近这么久，要走出去这么远；和记着的对不上时，还要走得这么快才信它：贴着石头滑过去的方向是歪的，也慢（记录里放开走一秒四米上下，滑着走一两米）
+SAME_WAY = 5.        # 小地图箭头两眼差不到这么多度，就是没动过
+SHAKE_M = .5         # 站着不动，认出来的位置自己也会晃这么远
+ASTRAY, FLIPPED = 60., 135.     # 和记着的方向差这么多度，就照走过的路改；和小地图箭头要差这么多才改：人滑着走最多偏九十度，差得更多的是箭头认反了（28 趟记录里往前走着、箭头认得出的 495 眼，认反的 5 眼都差 160 度以上，滑着走、镜头正在转的不到 135 度）
+LAST_ON_S = 120.        # 这么久以内认出过人在哪张图上，就当还在那张图上：换图要传送，路上一定又会认出来
 UNSURE_M = 4.           # 推算的高度误差比这大，就一直按到碰着地
 LIMITS = Limits(beat=.05, watch=45.)        # 打的时候两段之间几乎不停：停着的那一会儿既不出手也不躲。走到站位、转一圈、认名字，要半分钟
 MANY = 3000             # 图存到这么多张（约一百兆），以后十张只留一张
@@ -724,6 +729,9 @@ class HuntPort:
     """hunt_loop.Port 的每一样，写在 docs/spec/hunt.md 的表里。看不清的一律填「?」或 None，绝不能填成没有。"""
     ring = hunt_plan.LAND_NEAR_M, hunt_plan.LAND_FAR_M           # 落在离它们多近到多远
     plain, sparing = None, True                                  # 用户的设置（每次现问）；要不要给低的那一档留一张卡，见 _card_rules
+    lied = None                                                  # 小地图箭头被走过的路推翻的时候指着几度。没推翻过、又信得过了是 None
+    trail = ()                                                   # 一直往前走着的这一小段路，人都在哪：(时刻, 在哪, 镜头转过几度)。转过大弯、横着走过就从头记
+    last_on = "", -math.inf                                      # 最近一次认出人在哪张图上、什么时候
     no_ride = None                                               # 这一趟在哪几处没召出坐骑。空着的（跑图路上去抓的那个端口）召不出来不挪，照跑图的老办法
 
     def __init__(self, task, nav, state, fly, plan, land, *, order, record, told=lambda: False, level=None, hands=None, wings=None,
@@ -808,7 +816,8 @@ class HuntPort:
         while vars(self.task).get("_child") is None and his_keys() and self.clock() < until:
             self.task.sleep(.1)
         self._renew()
-        self.aim, self.sentry = None, self.senses.watch(self.told, keep=False)
+        self.aim, self.last_on = None, ("", -math.inf)          # 他可能自己传到别的图去了
+        self.sentry = self.senses.watch(self.told, keep=False)
 
     def enough(self, error):
         """不能再动手了，连收尾都不做：下一步当场放手，把话说清楚。"""
@@ -824,8 +833,8 @@ class HuntPort:
         self.loop.let_go(why or "软件停下了")
 
     def afresh(self):
-        """用户可能动过手（暂停过、在等他回答）：骑着的话，高度账和人对不上了，下一程先传送、落地重新定。"""
-        self.off_at = -math.inf
+        """用户可能动过手（暂停过、在等他回答）：骑着的话，高度账和人对不上了，下一程先传送、落地重新定。人在哪张图上也不能照先前的算。"""
+        self.off_at, self.last_on = -math.inf, ("", -math.inf)
         if self.state().mounted is not False:
             self.task._backfill_relocate = True
 
@@ -976,17 +985,34 @@ class HuntPort:
         return Result(False, note=STOLEN)
 
     def _read_tier(self):
-        return self._drive(tier.ReadTier(self.plan.region, consent=True, standing=self._at() is not None, log=lambda row: self.record.row(**row)))
+        return self._drive(tier.ReadTier)
 
     def _set_tier(self, **to):
-        return self._drive(tier.SetTier(to["tier"], self.plan.region, consent=True, standing=self._at() is not None, log=lambda row: self.record.row(**row)))
+        return self._drive(partial(tier.SetTier, to["tier"]))
 
     def _drive(self, job):
         """开大地图读档位、换档位。先把快手收起来、站住。"""
+        from src.tasks.KiboRouteTask import KiboRouteTask
         self._put_down()
         self.task._hold_forward(False)
-        done = work.drive(self.hands, job)
+        outer = getattr(vars(self.task).get("_standing"), "key", "")
+        outer = "" if outer == "busy" else outer    # 那是看门狗说上一步太久，不是在等的，不用还
+        KiboRouteTask._stand(self.task, "tier")     # 十几秒，看门狗那条线会替它说话：说清楚在做这个
+        try:
+            done = work.drive(self.hands, job(self.plan.region, consent=True, standing=self._standing(), log=lambda row: self.record.row(**row)))
+        finally:
+            KiboRouteTask._stand(self.task, outer)
         return Result(done.ok, done.value, done.note or done.message)
+
+    def _standing(self):
+        """人是不是就站在要调等级的那张图上：现在认得出，或者两分钟内认出过、后来没认出在别的图上。都不是的，先站着等三秒。
+        刚关掉大地图，小地图要几秒才认得出：以前只看那一眼，紧接着再开、图名又被首领的头像压住的，就什么都不敢动（20261225_194221 收尾，两回开着地图白等 8 秒）。"""
+        for wait in (0., *(.5,) * 6):
+            if wait:
+                self.hands.sleep(wait)
+            if self._at() is not None or self.last_on[0] == self.plan.region and self.clock() - self.last_on[1] <= LAST_ON_S:
+                return True
+        return False
 
     def _go(self, place, spot=""):
         """去一群旁边，或者一只特殊奇波旁边：飞过去、落下来、下坐骑、站稳，自己的奇波收好。已经站在旁边就不飞。"""
@@ -1226,6 +1252,7 @@ class HuntPort:
         """游戏没了、掉线了：跑图自己有一套重开的办法，次数也由它管。"""
         if vars(self.task).get("_child") is None:       # 替他重新进游戏的那条路全靠后台桌面里的助手
             raise LaunchPaused("游戏掉线了。请重新进到大世界，再点开始。")
+        self.last_on = "", -math.inf
         if not self.task._recover_game("这一处"):
             self.task._restore_game()
         return Result(True)
@@ -1508,6 +1535,8 @@ class HuntPort:
     def _at(self):
         """人在哪（世界米），认不出是 None。"""
         fix = self.state()
+        if fix.located:
+            self.last_on = fix.region, self.clock()
         return self.data.world(fix.x, fix.y) if fix.located and fix.region == self.plan.region else None
 
     def _here(self):
@@ -1674,6 +1703,7 @@ class HuntPort:
     def _square_up(self, **more):
         """快手已经在手上，摆好这一场。哪种场合都一样的几样在这里：只普攻、不挑种类、放哨、记录写进这一趟的文件夹。"""
         team, policy = play.careful()
+        self.trail, self.lied = (), None
         self.fight = play.Play(self.quick, team, policy, level=self.level, lookout=self.senses.watch(self.told), reader=self.senses.reader(),
                                diary=_Page(self.record, self.record.t(), self.number), names=self.anyone, alone=True,
                                tall={SPECIES[code][0]: metres for code, metres in self.tall.items() if code in SPECIES}, **more)
@@ -1688,14 +1718,62 @@ class HuntPort:
         fix, here = self.state(), self._here()
         if here is None:
             return None
+        self._tread(here)
         look = self._facing(fix, sure)
         return dist(here, post), None if look is None else angle_diff(bearing(*self.data.pixel(*here), *self.data.pixel(*post)), look)
 
     def _facing(self, fix, sure=False):
         """镜头朝哪边（度），不知道是 None。小地图箭头是人脸朝哪边，正往前走着的才和镜头一致，这时候就信它，顺手记下来；没走起来的，信刚记下的加上自己转过的。
-        sure：锁定带着镜头转过、记下的也旧了，就说不知道，不拿老箭头顶。"""
+        sure：往站位走的时候问的，要照它转镜头。锁定带着镜头转过、记下的也旧了，就说不知道，不拿老箭头顶；不知道的、和刚走过的路差得太多的，照走过的路算，顺手记下来。
+        水边、亮的地上箭头认不出，记着的又是锁定转镜头以前的：以前就这么背着它们走，一场从十三米走到四十七米，花了一百多秒（20261225_155555 第 18 场）。"""
+        look, trod, arrow = self._reckoned(fix, sure), self._trod() if sure else None, fix.heading is not None
+        if trod is None or arrow and self.fight.strode() <= STRODE_S:           # 箭头认得出的，等它走起来就准了
+            return look
+        aim, free = trod
+        way = aim + self.fight.heads.pan
+        doubt = self._lying(fix.heading)
+        if look is not None and not (free and abs(angle_diff(way, look)) >= (FLIPPED if arrow and not doubt else ASTRAY)):
+            self.aim_at = self.clock() if doubt and free else self.aim_at           # 还在照记着的走，走得也对：别让它过了时，又去信那个箭头
+            return look
+        if arrow and look is not None and not doubt:
+            self.lied = fix.heading
+        self.aim, self.aim_at = aim, self.clock()
+        return way
+
+    def _tread(self, here):
+        """记一笔人走到哪了。刚转过大弯、刚横着走过、锁定刚带着镜头转过的那一会儿不记：人还没转过去，定位也慢半拍。"""
+        now, since = self.clock(), self.fight.straight()
+        since = math.inf if since is None else max(since, self.fight.heads.led_at) + STRODE_S
+        self.trail = tuple(one for one in (*self.trail, (now, here, self.fight.heads.pan)) if since <= one[0] and now - one[0] <= TRAIL_S)
+
+    def _trod(self):
+        """照最近这一小段路，镜头没转过的时候朝哪边：(几度, 是不是放开了走的)。没走出去多远是 None。一边走一边十几度地转着的，每一步各减掉那时候转过的，再加起来。
+        去掉挪得最远的那一步，剩下的也得是往那边去：定位跳了一下的，只有那一步是，人并没有走过去。"""
+        steps = []
+        for (_, a, _), (_, b, pan) in zip(self.trail, self.trail[1:]):
+            step, way = dist(a, b), math.atan2(b[0] - a[0], b[1] - a[1]) - math.radians(pan)
+            steps.append((step, step * math.sin(way), step * math.cos(way)))
+        if not steps:
+            return None
+        (_, *leap), east, north = max(steps), sum(one[1] for one in steps), sum(one[2] for one in steps)
+        far, rest, toward = math.hypot(east, north), (east - leap[0], north - leap[1]), math.degrees(math.atan2(east, north))
+        if far < TRAIL_M or math.hypot(*rest) < SHAKE_M or abs(angle_diff(toward, math.degrees(math.atan2(*rest)))) > 45.:
+            return None
+        return (toward, far >= FREE_MPS * (self.trail[-1][0] - self.trail[0][0]))
+
+    def _lying(self, heading):
+        """小地图箭头刚让走过的路推翻过，还信不得：等它换了个数、又和记着的对得上。记着的方向旧了，没得比，就照旧信它。
+        它会连着几眼停在一个错的数上（20261225_194221 第 5 场连着四眼 230.5 度），掉过头又信它，就来回转。"""
+        now = self.clock()
+        known = self.aim is not None and now - self.aim_at < AIM_S and self.fight.heads.led_at < self.aim_at
+        if self.lied is None or not known or heading is not None and abs(angle_diff(heading, self.lied)) > SAME_WAY and abs(angle_diff(heading, self.aim + self.fight.heads.pan)) < ASTRAY:
+            self.lied = None
+        return self.lied is not None
+
+    def _reckoned(self, fix, sure):
+        """照小地图箭头、照记下的，镜头朝哪边。"""
         here, heads, now = self._at(), self.fight.heads, self.clock()
-        if fix.heading is not None and self.fight.strode() > STRODE_S:
+        if fix.heading is not None and self.fight.strode() > STRODE_S and not self._lying(fix.heading):
             self.aim, self.aim_at = fix.heading - heads.pan, now
             return fix.heading
         walked = here is not None and self.stood is not None and self._walked(here)
@@ -1713,7 +1791,11 @@ class HuntPort:
     def _clear(self, way, metres):
         """从人这里往镜头的右边 way 度走这么几米，走不走得过去：没有坎、没有水、没有不许去的，也没有走得离这一群太远。认不出自己在哪、朝哪的，说不准，是 None。"""
         fix, here = self.state(), self._here()
-        if here is None or (look := self._facing(fix)) is None or not self._walked(here):          # 刚落地还没走开，朝哪边没核对过：问的可能是另一边
+        look = None if here is None or self._lying(fix.heading) else self._facing(fix)
+        if here is not None and look is None:           # 箭头认不出、刚被走过的路推翻过：照刚记下的方向
+            self._tread(here)
+            look = self._facing(fix, sure=True)
+        if look is None or not self._walked(here):          # 刚落地还没走开，朝哪边没核对过：问的可能是另一边
             return None
         a, stray = math.radians(look + way), lambda at: min(dist(at, stand[:2]) for stand in self._stands(self.loop.spot))
         ahead = lambda far: (here[0] + far * math.sin(a), here[1] + far * math.cos(a))
@@ -1724,6 +1806,7 @@ class HuntPort:
         fix, here = self.state(), self._here()
         if here is None:
             return None
+        self._tread(here)
         degrees = lambda way: None if way is None else round(float(way), 1)
         return dict(at=[round(v, 1) for v in here], arrow=degrees(fix.heading), aim=degrees(self.aim),
                     spots=[[round(dist(here, at[:2]), 1), round(bearing(*self.data.pixel(*here), *self.data.pixel(*at[:2])))] for at in self._stands(self.loop.spot)])

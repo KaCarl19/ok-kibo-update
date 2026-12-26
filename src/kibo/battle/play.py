@@ -97,6 +97,7 @@ BLINK = .35                 # 满血的血条不见了这么久以内又看到�
 FAINT = 18                  # 血剩到百分之几以下，不见了就可能只是认不出来。小怪低于约 8%、贴着脸的精英低于约 17% 就认不出
 STUCK, STRIDE = 2., 2.      # 走了这么久没有变近就是卡住；按满三秒游戏会自己一直往前跑，所以两秒松一次再按
 CHASE = 20.                 # 追一只最多追这么久
+STROLL, AMISS_M = 1., 4.     # 松开往前走这么久以内，还算在走；不知道朝哪边、走着走着比最近的时候还远了这么多米，就是走反了
 MISS = 12.                  # 打了这么久对方几乎没掉血就停
 SHY, TRY_M = 2., 10.     # 隔着远打了三秒没打着，先走近这么久再试；顶着血条、飞得高的，走近到这么多米以内才拿它试谁够得着
 LEGIBLE = 9.                # 顶着血条的，走到这么多米以内才打：头上的 SPECIAL 十米以内才有，再远没写着不说明什么
@@ -990,6 +991,7 @@ class Play:
         self.leg = self.search = self.toward = None     # (往哪走, 什么时候按下的)；正转着找的这一轮；这一只从什么时候开始朝它走
         self.rested = -math.inf             # 走路键松开以后，什么时候才能再按
         self.strode_at = None               # 从什么时候起一直往前走着、没转过弯
+        self.forth_at = self.bent_at = -math.inf        # 最近一次按着往前走；最近一次转了大半个弯、横着走、往后退
         self.struck_at = None               # 第一次出手
         port.aside(.05, self.lookout.far)
         port.aside(.12, lambda frame, t: self.heads.take(frame, t, self.reader))
@@ -2540,14 +2542,17 @@ class Play:
         self.way[2] = t
         if way is not None and way[0] < self.way[0] - .5:
             self.way[:2] = way[0], t
-        if way is not None and way[0] > HOME_M and t - self.way[1] > STUCK and self.detours:         # 隔得还远、人却走不动：让石头、灌木卡住了。横着挪开再走，左右各一回
+        if way is not None and way[1] is None and way[0] > self.way[0] + AMISS_M:       # 朝哪边一直说不准，可越走越远：掉头
+            way = way[0], 180.
+        amiss = way is not None and way[1] is not None and abs(way[1]) > 90. and t >= self.turn_at and self.way[3] < 3          # 走着才知道走反了：不是让什么卡住了，也不是到了
+        if way is not None and way[0] > HOME_M and t - self.way[1] > STUCK and self.detours and not amiss:         # 隔得还远、人却走不动：让石头、灌木卡住了。横着挪开再走，左右各一回
             side = self.detours.pop(0)
             if self.clear is None or self.clear(-90. if side == "left" else 90., 3.) is not False:
                 self.sidle = t + (.8 if self.detours else 1.6), side
                 self.way[1] = self.sidle[0]
                 self._note(stuck=round(way[0], 1), aside=side)
             return True
-        if way is not None and way[0] <= ARRIVED or t - self.way[1] > STUCK + (way is None):
+        if way is not None and way[0] <= ARRIVED or t - self.way[1] > STUCK + (way is None) and not amiss:
             self._note(arrived=way and round(way[0], 1), left=len(self.goals) - 1)
             self.goals.pop(0)
             self.way, self.heading = None, False
@@ -2566,7 +2571,7 @@ class Play:
             self._turn(way[1])
             self.turn_at = t + .7
             if abs(way[1]) >= 45. and self.way[3] < 3:         # 刚才是朝别处走的：走没走近，从头算。老在转的不算
-                self.way[1], self.way[3] = t, self.way[3] + 1
+                self.way[0], self.way[1], self.way[3] = way[0] if amiss else self.way[0], t, self.way[3] + 1
         self._say("正在往这一群那边走")
         self._go("forward")
         return True
@@ -2724,11 +2729,19 @@ class Play:
             self.leg = way, now
             self._note(go=KEYS[way][1])
         self.strode_at = (self.strode_at or now) if down and way == "forward" else None
+        if down and way == "forward":
+            self.forth_at = now
+        elif down:
+            self.bent_at = now
         return bool(down)
 
     def strode(self):
         """往前走了几秒没停、没转过弯：走起来，人才转到镜头那边，小地图箭头才作数。"""
         return 0. if self.strode_at is None else self.port.now() - self.strode_at
+
+    def straight(self):
+        """从什么时候起只往前走过：没横着走、没往后退、没转过大弯（人要跟过去半秒）。这以后人挪到哪边，镜头就朝哪边。中间站住一下不要紧：认不出位置的那几眼都会站住。没在往前走的是 None。"""
+        return self.bent_at if self.port.now() - self.forth_at <= STROLL else None
 
     def _stop(self):
         """旁边有不该打的，要转镜头以前先站住，下一眼再转：一边走一边转，远的近的挪得各不一样，谁是谁就对不上了。返回刚才是不是还在走。"""
@@ -2745,6 +2758,7 @@ class Play:
         self.heads.turned(degrees, self.port.now())
         self.nudge = self.port.now(), degrees + (self.nudge[1] if self.nudge else 0.), self.nudge[2] if self.nudge else [(head.x, head.y) for head in self.heads.all if head.seen == self.heads.at]
         self.tally.turned(degrees)
+        self.bent_at = self.port.now() if abs(degrees) >= 45. else self.bent_at
         if self.strode_at is not None:      # 边走边转：人要跟过去，转得多的要多半秒
             self.strode_at = self.port.now() + .5 * (abs(degrees) >= 45.)
         self._note(turn=round(degrees))

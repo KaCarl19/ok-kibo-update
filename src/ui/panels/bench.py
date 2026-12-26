@@ -256,6 +256,8 @@ class Panel(QFrame):
         """搬来的旧页面自己带一圈边。和别的块摆在一起时去掉，不然比旁边的矮一截、窄一圈。"""
         if self.edges is not None:
             self.content.vBoxLayout.setContentsMargins(QMargins() if on else self.edges)
+        if (sit := getattr(self.content, "sit_beside", None)) is not None:        # 大地图不在自己那一页上，只留一张地图
+            sit(on and self.parentWidget().current != self.slot)
 
     def share(self, on: bool, editing: bool) -> None:
         """这一页上还有没有别的块。"""

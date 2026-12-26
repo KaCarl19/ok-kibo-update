@@ -9,13 +9,17 @@ import os
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
-from src.kibo import game_data
+from src.kibo import boss_territory, game_data, no_go, side_way
 from src.kibo.records import BEIJING
 from src.kibo.swept import started
 
-FILE = Path(__file__).resolve().parents[2] / "user_data" / "eggs.json"
+ROOT = Path(__file__).resolve().parents[2]
+FILE, TERRITORY = ROOT / "user_data" / "eggs.json", ROOT / "user_data" / "boss_territory.json"
+SHIPPED = ROOT / "assets" / "nests.json"          # 随包的：软件去不了哪几个巢、为什么（tools/build_nest_shut.py）
 HAS, NONE, TAKEN, UNKNOWN = "有", "没有", "捡了", "不知道"
 FIT_M = 6.                   # 图标上的米数和算出来的差不到这么多，才算对得上
 SURE = 3                     # 只对得上这一个巢的读数，至少几个才说有蛋。真有蛋的 12-22 最少 10 个，没蛋的都是 0 个
@@ -33,6 +37,8 @@ class Nest:
     height: float            # 蛋点的高度，和贴地飞行用的是同一个零点
     state: str = UNKNOWN
     at: datetime | None = None
+    shut: str = ""           # 软件为什么去不了，去得了是空串
+    side: object = None      # 从上面下不去、从旁边哪一面进得去（side_way.Side）
 
     @property
     def fixed(self):
@@ -59,6 +65,43 @@ def _map(region):
             except (OSError, ValueError, KeyError):
                 return None
     return None
+
+
+@lru_cache(maxsize=1)
+def _shipped():
+    try:
+        return json.loads(SHIPPED.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("去不了的蛋巢那张表读不出来，当都去得了", exc_info=True)
+        return {}
+
+
+def circles():
+    """首领圈那份文件几时改的：圈学大了，去不了的会变多。攒着账的要一起看它。"""
+    try:
+        return TERRITORY.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _shut(region, data, nests):
+    """这张图上软件去不了的巢：{编号: 为什么}，和 egg_pick.closed 判的一样，可是不用读碰撞体，界面能问。随包的表只写地形挡着的；
+    禁飞区现算（他可以有自己的一份）；首领圈会越学越大，表里记着多远，照这台电脑学到的现比。地形换了版、表还没跟着重做的，当都去得了，到时候任务自己还会看一遍。"""
+    table = _shipped()
+    if table.get("data") != data.version or region not in table:
+        return {}
+    learned = boss_territory.load(TERRITORY)
+    near = {int(nest): "在首领的领地里" for nest, bosses in table[region]["bosses"].items()
+            if any(metres <= boss_territory.radius(learned, region, (x, y)) for x, y, metres in bosses)}
+    zones, sides, banned = no_go.zones(region, data.scale), side_way.sides(region, data.version), {}
+    for row in nests:
+        nest, at = row["id"], data.pixel(row["x"], row["z"])
+        way = sides[nest].path(SimpleNamespace(x=at[0], y=at[1]), data.scale) if nest in sides else ()          # 从旁边进的，飞进去的那条线也不许碰着
+        if any(zone.contains(one) for zone in zones for one in (at, *way)):
+            banned[nest] = "在禁飞区里"
+        if any(math.dist(one, (x, y)) * data.scale <= boss_territory.radius(learned, region, (x, y)) for x, y, _ in table[region]["bosses"].get(str(nest), ()) for one in way):
+            near[nest] = "在首领的领地里"
+    return {int(nest): why for nest, why in table[region]["shut"].items() if int(nest) not in sides} | near | banned          # 几样都占的，说哪一样和 closed 一样
 
 
 def _load():
@@ -153,19 +196,24 @@ def known(region, when=None):
     if found is None:
         return []
     data, nests = found
-    kept, out = _load().get(region, {}), []
+    kept, out, shut, sides = _load().get(region, {}), [], _shut(region, data, nests), side_way.sides(region, data.version)
     for n in nests:
         nest = Nest(n["id"], n["name"], *data.pixel(n["x"], n["z"]), n["y"])
         state, at = kept.get(str(nest.id), (UNKNOWN, None))
         at = at and datetime.fromisoformat(at)
         if at and (at < week_of(when) if not nest.fixed else state != HAS and when - at >= AGAIN):
             state, at = UNKNOWN, None
-        out.append(Nest(nest.id, nest.name, nest.x, nest.y, nest.height, state, at))
+        out.append(Nest(nest.id, nest.name, nest.x, nest.y, nest.height, state, at, shut.get(nest.id, ""), sides.get(nest.id)))
     return out
 
 
-def todo(region, when=None):
-    """知道有蛋、还没捡的。"""
+def there(region, when=None):
+    """知道有蛋、还没捡的，软件去不了的也在里面（shut 写着为什么）：大地图上都画，去不了的他可以自己去捡。"""
     if not _load().get(region):
         return []                       # 这张图一趟都没记过，不用为它去读地形：新电脑第一次打开，画地图时就会来问，窗口要陪着等数据包展开
     return [nest for nest in known(region, when) if nest.state == HAS]
+
+
+def todo(region, when=None):
+    """知道有蛋、还没捡、软件也去得了的。去不了的不算还剩：算进去的话，捡完了还一直叫人「接着做」，一开始就结束（玩家 2026-12-26）。"""
+    return [nest for nest in there(region, when) if not nest.shut]

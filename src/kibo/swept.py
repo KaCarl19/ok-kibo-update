@@ -361,10 +361,11 @@ def game_day(when):
 
 class Tracker:
     """一趟跑图的账。跑图线程每写一行记录就 feed 一次（同一个字典，t 是记录里的秒数），books 按 (游戏日, 图) 分开。
-    平时接着当天的存档往上加；resume=False 时从空的开始。"""
+    平时接着当天的存档往上加；resume=False 时从空的开始。hand：不是跑图，是开着「帮我盯着」自己玩（watch.HandTracker）。"""
 
-    def __init__(self, run, root=None, rule=None, resume=True):
-        self.run, self.root, self.rule, self.resume = str(run), root, rule, resume
+    def __init__(self, run, root=None, rule=None, resume=True, hand=False):
+        self.run, self.root, self.rule, self.resume, self.hand = str(run), root, rule, resume, hand
+        self._kept = {}           # keep 上一次存到哪一步，没变就不写
         self.start = started(self.run)
         if self.start is None:
             raise ValueError(f"跑图记录的名字不是时间：{run}")
@@ -406,8 +407,50 @@ class Tracker:
         for book in self.books.values():
             save(book, self.root)
 
+    def keep(self):
+        """边记边存，手动的账用。它没有跑图记录可以重算，存以前先把存档里别人写的并进来，谁也不盖掉谁。没变化不写。"""
+        with _files:
+            for key, book in list(self.books.items()):
+                if self._kept.get(key) == book.changes:
+                    continue
+                have = load(*key, self.root)
+                with self._lock:
+                    if have is not None:
+                        book.merge(have)
+                        book.wiped = {**book.wiped, **have.wiped}
+                    save(book, self.root)
+                    self._kept[key] = book.changes
+
 
 _live, _live_lock = None, Lock()
+_due = False             # 地形数据、刷新点换过了，格子和登记点还欠着没重算
+
+
+def renew():
+    """地形数据、刷新点刚装上、换过：格子、登记点下次照新的算。正有账在记的先欠着：那本是照旧的建的，中途换了两边长短对不上。"""
+    global _due
+    with _live_lock:
+        _due = True
+        _forget()
+
+
+def due():
+    """欠着没重算。手动的账看到了就存好、放手，照新的重开一本。"""
+    return _due
+
+
+def _forget():
+    """没有账在记了，欠着的现在做。拿着 _live_lock 叫。"""
+    global _due
+    if _due and _live is None:
+        _due = False
+        cells_for.cache_clear()
+        spots_for.cache_clear()
+
+
+def alike(a, b):
+    """两本是不是照同一套地形、登记点记的。不是就合不起来。"""
+    return a.cells.version == b.cells.version and a.spots.digest == b.spots.digest
 
 
 def set_live(tracker):
@@ -415,10 +458,33 @@ def set_live(tracker):
     global _live
     with _live_lock:
         _live = tracker
+        _forget()
+
+
+def claim(tracker):
+    """手动的账来登记：正有别的账在记就不登记，返回登记上没有。"""
+    global _live
+    with _live_lock:
+        _live = tracker if _live is None else _live
+        return _live is tracker
+
+
+def release(tracker):
+    """撤掉自己登记的。已经换成别的账了就不动。"""
+    global _live
+    with _live_lock:
+        _live = None if _live is tracker else _live
+        _forget()
+
+
+def flying():
+    """正在自动跑图的那本账，没在跑是 None：自己玩时记的不算。"""
+    tracker = live()
+    return None if getattr(tracker, "hand", False) else tracker
 
 
 def live():
-    """正在跑的那趟的 Tracker，没在跑是 None。跑图线程还在往里记：用 books.get 取一本，看 changes 变没变，自己另抄一份再画。"""
+    """正在记的那本 Tracker（自动跑图，或者开着「帮我盯着」自己玩），没有是 None。另一个线程还在往里记：用 books.get 取一本，看 changes 变没变，自己另抄一份再画。"""
     with _live_lock:
         return _live
 
@@ -481,6 +547,14 @@ def runs_of(day, runs=None):
 
 def _file(day, region, root):
     return Path(ROOT if root is None else root) / f"{day}-{region}.npz"
+
+
+def kept(root=None):
+    """存着档的每一天每张图：{(游戏日, 图)}。只看文件名。"""
+    try:
+        return {(path.stem[:10], path.stem[11:]) for path in Path(ROOT if root is None else root).glob("[0-9]*-*.npz") if path.stem[10:11] == "-"}
+    except OSError:
+        return set()
 
 
 def _tag(book):

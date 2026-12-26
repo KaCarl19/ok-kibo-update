@@ -20,9 +20,10 @@ REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说
     "hotkey": ("用你自己的桌面去捡，得先有一个能用的停止键。现在没定，或者被别的软件占了。", "hotkey"),
     "soon": ("慢一点，刚点过。", ""),
     "busy": ("软件正忙着，先停下才能去捡蛋。", ""),
-    "update": ("正在更新软件，更新好会自己重开，到时候再点。", ""),
+    "update": ("正在更新软件，更新好再点。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能去捡。", ""),
     "admin": ("游戏是用管理员身份开的，软件不是，捡不了。用管理员身份重开软件，再回来点「去捡蛋」。", "admin"),
+    "far": (t("toast.egg_far"), ""),
     "none": ("软件还没准备好，等几秒再点。", "")}
 NOWHERE = ("现在还不知道哪里有蛋。\n\n先跑一趟图：路过蛋巢时，软件会认出里面有没有蛋，画在大地图上。跑完再点「去捡蛋」，它就一个一个飞过去捡。\n\n"
            "大部分蛋巢每周三凌晨 4 点换一批蛋。")
@@ -50,9 +51,9 @@ class EggLayer:
             stamp = egg_sightings.FILE.stat().st_mtime_ns
         except OSError:
             stamp = None
-        key = self.canvas.region, stamp, egg_sightings.week_of(egg_sightings.now()), data_pack.changes()
+        key = self.canvas.region, stamp, egg_sightings.circles(), egg_sightings.week_of(egg_sightings.now()), data_pack.changes()
         if key != self._key:
-            self._key, self._nests = key, egg_sightings.todo(self.canvas.region)
+            self._key, self._nests = key, egg_sightings.there(self.canvas.region)
         return self._nests
 
     def paint(self, painter):
@@ -63,8 +64,10 @@ class EggLayer:
         size = SIZE * (.75 if self.canvas.zoom < .25 else 1.)
         for nest in self.nests():
             at = self.canvas._screen(nest.x, nest.y)
+            painter.setOpacity(.5 if nest.shut else 1.)               # 软件去不了的淡一点，他可以自己去
             if -size < at.x() < self.canvas.width() + size and -size < at.y() < self.canvas.height() + size:
                 painter.drawPixmap(QRectF(at - QPointF(size / 2, size / 2), at + QPointF(size / 2, size / 2)), icon, QRectF(icon.rect()))
+        painter.setOpacity(1.)
 
 
 class EggToggle(Button):
@@ -75,7 +78,7 @@ class EggToggle(Button):
         self.layer = layer
         self.setCheckable(True)
         self.setChecked(True)
-        self.setToolTip("跑图路过时认出来的，这些蛋巢现在有蛋，图上画着蛋。会换的那些每周三凌晨 4 点换一批。点一下就不画")
+        self.setToolTip("跑图路过时认出来的，这些蛋巢现在有蛋，图上画着蛋。会换的那些每周三凌晨 4 点换一批。画得淡的软件去不了，要自己去捡。点一下就不画")
         self.toggled.connect(self._show)
 
     def _show(self, on):
@@ -106,7 +109,7 @@ class EggGo(Button):
         """去捡这几张图上的。地图上点的只捡眼前这张，首页点的两张都捡。"""
         if data_pack.busy():                    # 正在展开，有没有蛋这会儿说不准，去问的话窗口要停十来秒
             return self.tell(WAIT)
-        counts = {region: len(self.layer.nests() if region == self.layer.canvas.region else egg_sightings.todo(region)) for region in regions}
+        counts = {region: sum(not nest.shut for nest in self.layer.nests()) if region == self.layer.canvas.region else len(egg_sightings.todo(region)) for region in regions}
         counts = {region: count for region, count in counts.items() if count}
         if not counts:
             return self.tell(self.nowhere())
@@ -135,7 +138,7 @@ class EggGo(Button):
         abroad = ABROAD.format(server=SERVERS.get(game_version.server(), "外服")) if data.kind == "abroad" else ""
         here = self.layer.canvas.region
         there = [f"{name}有 {count} 处" for region, name in MAPS.items() if region != here and (count := len(egg_sightings.todo(region)))]
-        return (ELSEWHERE.format(here=MAPS.get(here, "这张图"), there="、".join(there)) if there else NOWHERE) + abroad
+        return (ELSEWHERE.format(here=MAPS.get(here, "这张图"), there="、".join(there)) if there else REFUSED["far"][0] if any(egg_sightings.there(region) for region in MAPS) else NOWHERE) + abroad
 
     def ask(self, text):
         return QMessageBox.question(self, "去捡蛋", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes

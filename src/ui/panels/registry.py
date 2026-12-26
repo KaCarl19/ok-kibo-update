@@ -163,7 +163,7 @@ STATS = _new(
 HELP = _new(
     PageSpec("help", "nav.help", "help", group="bottom", wide=((4, ("trouble", "check")), (4, ("guide", "more", "keys")))),        # 窄的时候右边并到下面：来这一页的多半是出了毛病，先看到它
     PanelSpec("guide", "help.guide", GuidePanel, tall=170 + 38),
-    PanelSpec("more", "more.title", MorePanel, min_w=360, tall=634 + 38),
+    PanelSpec("more", "more.title", MorePanel, min_w=360, tall=687 + 38),
     PanelSpec("keys", "help_adv.keys", KeysPanel, modes=ADVANCED, tall=171 + 38),
     PanelSpec("trouble", "help.trouble", TroublePanel, min_w=360, min_h=420, grow=True),
     PanelSpec("check", "help_adv.tools", CheckPanel, modes=ADVANCED, tall=130 + 38))

@@ -53,7 +53,8 @@ def read(day, region, records, root=None, runs=None):
 
 
 def history(records, root=None, runs=None, since="", until="9999", rest=lambda: None):
-    """有跑图记录或发现记录的每一天、每张图。标成看错了的不算。没存过档的天要从跑图记录重建，每趟零点几秒，放后台线程。
+    """有跑图记录、扫过的存档、发现记录的每一天、每张图。标成看错了的不算。没存过档的天要从跑图记录重建，每趟零点几秒，放后台线程。
+    自己玩时看过的（watch.HandTracker）只有存档：出没出过都要算进来，只在出过的那天算，机会就偏高了。
     rest 每数一天一张图之前叫一次：让一让界面，或者抛个错不数了。数完的都存着档，下次接着来很快。"""
     records = [one for one in records if not one.wrong]
     try:
@@ -62,7 +63,7 @@ def history(records, root=None, runs=None, since="", until="9999", rest=lambda: 
         starts = []
     flown = {swept.game_day(t + timedelta(days=n)) for t in starts if t for n in (0, 1)}       # 跨凌晨 4 点的要算两天
     days = {(day, region) for day in flown if swept.runs_of(day, runs) for region in snap.REGIONS.values()}
-    days |= {(game_day(r.time_bj), r.region) for r in records if r.region in snap.REGIONS.values()}
+    days |= {(day, region) for day, region in (*swept.kept(root), *((game_day(r.time_bj), r.region) for r in records)) if region in snap.REGIONS.values()}
     got = []
     for key in sorted(days):
         if since <= key[0] <= until:

@@ -318,10 +318,22 @@ def _tiers(levels):
     return "、".join(tier.s.TIER_NAMES[level - 1] for level in levels or ())
 
 
+def _stands_on(hands, region):
+    """定位说人就站在 region 那张图上：图名被首领的头像压住的时候靠它。刚关掉大地图要等一会儿才认得出。没指名哪张图的不用问，定位没开着的问不到。"""
+    from src.kibo.map_service import MapService
+    service, name = MapService.running() if region else None, lambda one: tier.REGIONS.get(one, one)
+    for _ in range(7 if service else 0):
+        here = service.state()
+        if here.fix:
+            return name(here.region) == name(region)
+        hands.sleep(.5)
+    return False
+
+
 def difficulty_read(hands, region=""):
     hands.say("正在看世界等级")
     go(hands, OUTDOORS)
-    job = tier.ReadTier(region, consent=True, log=lambda row: logger.info("%s", row))
+    job = tier.ReadTier(region, consent=True, standing=_stands_on(hands, region), log=lambda row: logger.info("%s", row))
     done = drive(hands, job, say=True)
     if not done.ok:
         return Report(False, done.message)
@@ -394,7 +406,7 @@ def difficulty_set(hands, level, region=""):
     while True:
         hands.say(f"正在把世界等级换成「{name}」")
         go(hands, OUTDOORS)
-        job = tier.SetTier(int(level), region, consent=True, log=lambda row: logger.info("%s", row))
+        job = tier.SetTier(int(level), region, consent=True, standing=_stands_on(hands, region), log=lambda row: logger.info("%s", row))
         done = drive(hands, job, say=True)
         if done.ok or not job.chased or fled == FLEES or not fly_off(hands, fled > 0):
             break
@@ -1076,7 +1088,7 @@ def clear_of_bosses(hands, look):
             break
         hands.sleep(STEP)
     else:
-        raise Halted("没认出你在地图上的哪里，看不出附近有没有首领，没有开打。请打开「大地图」那一页，等它认出位置再点一次。")
+        raise Halted("没认出你在地图上的哪里，看不出附近有没有首领，没有开打。请打开「地图」那一页，等它认出位置再点一次。")
     if (away := boss_within(here)) is not None:
         raise Halted(f"这里离首领只有 {away:.0f} 米，在它的领地里，没有开打。请走远一点，再点一次。")
 

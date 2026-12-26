@@ -5,8 +5,9 @@ import re
 from threading import Lock
 import time
 
-from src.kibo import kicked
+from src.kibo import game_screen, kicked
 from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, SERVERS, canonical, detect, game_exe
+from src.kibo.run_recorder import keep_newest
 
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
@@ -162,6 +163,7 @@ _RESOURCE_ACTIONS = (*UPDATE_WORDS, "校验", "检查中", "正在检查")
 _STATIC_UPDATE_WORDS = ("更新说明", "任务已更新", "活动更新", "版本说明", "公告更新")
 _LOGIN_WORDS = ("登录", "登陆", "密码", "验证码", "手机号", "账号", "帐号", "扫码", "授权",
                 "实名认证", "身份证", "用户协议", "隐私政策")
+_LAUNCHER_ACTIONS = ("立即", "允许", "跳过", "重启", "前往", "打开", "关闭", "选择", "切换", "同意", "检查")
 _MODAL_WORDS = ("确定", "确认", "取消", "退出", "同意", "拒绝", "继续", "重试", "知道了",
                 "弹窗", "提示", "警告", "异常", "错误", "失败", "是否", "稍后", "返回登录")
 
@@ -275,10 +277,33 @@ def _icon_noise(name: str) -> bool:
     return len(name) == 2 and name.isascii()
 
 
-def _ambiguous_entry(names: list[str], *, launcher: bool) -> bool:
+def _title_furniture(name: str, box, size) -> bool:
+    """标题页上位置固定的那几样被认断、认错了：右边一列图标、左上角版本号、底下版权行、断成两截的「开始旅程」。
+
+    2026-12-26 实测：背景在动，大约每八眼就有一眼把图标认成「中」、把版本号或版权行认断，连着三眼赶上就停在标题页。
+    只看位置和大小，别处的字照旧算没见过的。size：这张图的（高, 宽）。"""
+    h, w = size
+    try:
+        x, y, high, wide = (box.x + box.width / 2) / h, (box.y + box.height / 2) / h, box.height / h, box.width / h
+    except (AttributeError, TypeError, ZeroDivisionError):
+        return False
+    if w / h - x < .12 and .38 < y < .78:
+        return (max(high, wide) < .055 and len(name) <= 2 and name.upper() not in _CONTROL_GLYPHS
+                and not set(name) & (_button_chars() - {"中"}))
+    if y < .1 and x < .6:
+        return re.fullmatch(r"[A-Za-z]{0,7}[:：]?[\d.,:：]{12,}", name) is not None
+    if y > .9:
+        return any(word in name for word in _TITLE_FOOTER_FIELDS)
+    return abs(x - w / h / 2) < .1 and .78 < y < .86 and name in ("开始", "旅程", "开始旅", "始旅程")
+
+
+def _ambiguous_entry(names: list[str], *, launcher: bool, on_title: bool | None = None) -> bool:
+    """on_title：是不是标题页。先去掉过固定那几样的，照没去掉以前的字判，不然弹框盖住按钮时会当成没弹框。"""
     targets = START_WORDS if launcher else ENTRY_WORDS
     count = sum(name in targets for name in names)
-    if not count and (launcher or not title_screen("\n".join(names))):
+    if on_title is None:
+        on_title = title_screen("\n".join(names))
+    if not count and (launcher or not on_title):
         return False
     if count > 1:
         return True
@@ -309,7 +334,7 @@ def _boot_progress(names: list[str]) -> bool:
         r"正在(?:检查|校验)(?:更新|资源|文件)?[.…·]*(?:[（(]\d{1,3}(?:\.\d{1,2})?%[）)])?", rest[0]) is not None)
 
 
-def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None):
+def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, size=(1080, 1920)):
     languages = {detect(b.name) for b in boxes}
     foreign = lang in ("ja", "zh-TW") or bool(languages.intersection(("ja", "zh-TW")))
     # 标题按钮前后有装饰点，OCR 会读成「·开始旅程」（2026-12-10 1.0.4 实测停在标题画面）。Claude
@@ -357,7 +382,8 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None):
     paid = _paid(names)
     if foreign:
         return ("遇到氪金画面" if paid else "请手动把游戏开到大世界后再开始跑图"), None
-    if _ambiguous_entry(names, launcher=False):
+    if _ambiguous_entry([name for name, box in zip(names, boxes) if not _title_furniture(name, box, size)],
+                        launcher=False, on_title=title_screen(text)):
         return ("遇到氪金画面" if paid else "需要人工确认标题画面"), None
     # 每日 04:00 月卡奖励「获得 … 点击下方空白处关闭」（2026-12-10 04:00 实拍）：开关打开且无购买字样时点下方空白处。Claude
     if (reward or card) and (not close_monthly or "前往" in joined or _paid(names, exempt="月卡")):
@@ -593,6 +619,7 @@ def watch_version(manager, leaving):
         try:
             now = game_open()
             if was and not now:
+                game_screen.back()
                 look_once(manager())
             was = now
         except Exception:
@@ -716,6 +743,53 @@ def _news_headlines(names, regions):
     return rows
 
 
+_STOP_NOTICE = re.compile(r"\d{1,2}月\d{1,2}日(?:更新维护停机|停机维护更新|停机更新维护)公告")
+
+
+def _stop_notices(names, regions, button):
+    """「几月几日更新维护停机公告」这种标题，页签没认全时也认得出。2026-12-24 四次：三个页签只读出一两个，它就被当成要更新。
+    三样都要：整句一字不差；同一行右边不远有「月.日」；在画面左半边、和按钮差不多高的那几行（弹窗在正中，更新按钮在右边）。"""
+    east, south = button
+    return {i for i, name in enumerate(names) if _STOP_NOTICE.fullmatch(name)
+            and regions[i][0] < min(.5, east - .3) and -.12 <= regions[i][1] - south <= .03
+            and any(_NEWS_DATE.fullmatch(names[j]) and x < .5 and abs(y - regions[i][1]) <= .012 and 0 < x - regions[i][0] <= .30
+                    for j, (x, y) in enumerate(regions))}
+
+
+_told = None                                        # 这回开启动器，上一次写进日志的是哪一种情形
+
+
+def _tell_why_not(boxes, names, regions, raw, unknown, button):
+    """按钮认出来了却不敢点，在日志里写下为什么。画面上的字不写，里面可能有名字、号码：
+    命中的只写词表里的词，没见过的只写在哪、几个字、多有把握、像哪一类。start_via_launcher 看到写了新的一行就存一张图，
+    要看原文，看本机 user_data/launch_shots；有登录字样的不存。"""
+    global _told
+    joined = "".join(raw)
+    hits = [*_startup_matches(raw), *(w for w in (*_PAYMENT_WORDS, *_LOGIN_WORDS, *_LAUNCHER_ACTIONS) if w in joined)]
+    if _modal(joined):
+        hits += [w for w in _MODAL_WORDS if w in joined]
+    if PRICE.search("\n".join(raw)) or PRICE.search(joined):
+        hits.append("价格")
+    hits = "、".join(dict.fromkeys(hits)) or "无"
+
+    def kind(i):
+        if _STOP_NOTICE.fullmatch(names[i]):
+            return "停机公告"
+        x, y = regions[i]
+        if any(_NEWS_DATE.fullmatch(names[j]) and abs(v - y) <= .012 and 0 < u - x <= .30 for j, (u, v) in enumerate(regions)):
+            return "带日期的标题"
+        return "中文" if re.search(r"[\u4e00-\u9fff]", names[i]) else "字母" if re.search(r"[^\W\d_]", names[i]) else "数字符号"
+
+    sure = lambda i: f"{getattr(boxes[i], 'confidence', None) or 0:.2f}"
+    tabs = " ".join(f"{tab}{'有' if tab in names else '无'}" for tab in _NEWS_TABS)
+    same = hits, tabs, tuple((kind(i), len(names[i])) for i in unknown)
+    if _told == same:                                   # 同一个画面连着看几眼，只写一次
+        return
+    _told = same
+    strange = "；".join(f"{kind(i)} {len(names[i])} 字，在 {regions[i][0]:.2f},{regions[i][1]:.2f}，把握 {sure(i)}" for i in unknown) or "无"
+    logger.info("启动器先不点：命中=%s，没见过的=%s，页签=%s，按钮把握=%s", hits, strange, tabs, sure(button))
+
+
 def launcher_labels(boxes, frame):
     """从官方启动器 OCR 中剥离静态公告，窗口化桌面帧只保留保守局部区域。"""
     names = [b.name.replace(" ", "").strip() for b in boxes]
@@ -761,7 +835,7 @@ def launcher_labels(boxes, frame):
     # 只接受唯一精确文字，且必须在右下区域，避免把桌面其它文字当成目标。
     candidates = [start] if start is not None else []
     candidates.extend(i for i in windowed if i not in candidates)
-    news = _news_headlines(names, regions)
+    headlines = _news_headlines(names, regions)
     for candidate in candidates:
         # 完整布局仍要求左下固定宣传语作为来源证据。窗口化布局的宣传语
         # 可能在桌面合成或 OCR 中丢失，只要右下唯一按钮和敏感词门禁通过，
@@ -769,6 +843,7 @@ def launcher_labels(boxes, frame):
         if not promo and candidate not in windowed:
             continue
         sx, sy = regions[candidate]
+        news = headlines | _stop_notices(names, regions, regions[candidate])
         # 完整桌面帧中的启动器通常约占屏幕的 16:9 中央区域。按钮右下锚点
         # 只能推出一个有上限的区域，避免把任务栏、桌面图标和其它窗口混进门禁。
         # 区域内未知文字仍保留，交给 block_sensitive 触发人工确认。
@@ -793,17 +868,10 @@ def launcher_labels(boxes, frame):
                                  if i in scope and i not in promo and i not in news and i != candidate])
         joined = "".join(raw)
         blocked = (_startup_matches(raw) or _paid(raw) or _modal(joined)
-                   or any(word in joined for word in (*_LOGIN_WORDS, "立即", "允许", "跳过", "重启",
-                                                      "前往", "打开", "关闭", "选择", "切换", "同意", "检查")))
+                   or any(word in joined for word in (*_LOGIN_WORDS, *_LAUNCHER_ACTIONS)))
         confidence = getattr(boxes[candidate], "confidence", None)
         if blocked or unknown:
-            logger.info(
-                "启动器 OCR 诊断 candidate=%r confidence=%r inside=%r raw=%r blocked=%r unknown=%r",
-                names[candidate], confidence,
-                [(names[i], round(regions[i][0], 4), round(regions[i][1], 4),
-                  getattr(boxes[i], "confidence", None)) for i in sorted(inside)],
-                raw, blocked, [names[i] for i in unknown],
-            )
+            _tell_why_not(boxes, names, regions, raw, sorted(unknown), candidate)
         if not blocked and not unknown and (confidence is None or confidence >= .65):
             return [names[candidate]]
     tabs = [unique(label, x, .795, .025, .02)
@@ -951,12 +1019,12 @@ def _keep_block_shot(frame, names):
         logger.info("启动器截图没有保存成功")
 
 
-def _check_launcher_page(names, frame, *, update_shot=True):
-    """update_shot=False：更新提示还在等它自己消失的那几帧不留截图，真正停下的那一帧才留。"""
+def _check_launcher_page(names, frame, *, shot=True, update_shot=True):
+    """shot=False：这个画面已经留过图了。update_shot=False：更新提示还在等它自己消失的那几帧先不留，真正停下的那一帧才留。"""
     try:
         block_sensitive(names, launcher=True)
     except LaunchPaused as error:
-        if update_shot or not isinstance(error, UpdateRequired):
+        if shot and (update_shot or not isinstance(error, UpdateRequired)):
             _keep_block_shot(frame, names)
         raise
 
@@ -1029,6 +1097,8 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
     path = launcher_path(game)
     if path is None:
         raise LaunchPaused("未找到游戏启动器 launcher.exe，请先用启动器打开游戏")
+    global _told
+    _told = None
     started = time.monotonic()
     deadline = started + timeout
 
@@ -1042,6 +1112,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
     stale, clicked_at = 0, 0.
     waiting = None
     update_frames = 0
+    pictured = None                                  # 最近存了图的那一眼，画面上是哪些字
 
     def still_loading():
         """启动器刚打开时新闻栏还没画完，新闻标题里的「更新」会被当成更新提示（2026-12-21 实测）。
@@ -1076,11 +1147,16 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
             else:
                 frame = agent.frame()
                 boxes = read_text(frame) if frame is not None else ()
+                told = _told
                 names = launcher_labels(boxes, frame)
+                fresh = _told is not told                # 日志里写了新的一行，就留一张图：多半看一两眼就自己过去，等停下才存就没有了
                 if frame is None and seen == "no_window":
                     seen = "no_picture"
+                if fresh:
+                    pictured = names
+                    _keep_block_shot(frame, names)
                 try:
-                    _check_launcher_page(names, frame, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
+                    _check_launcher_page(names, frame, shot=names != pictured, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
                 except UpdateRequired:
                     if not still_loading():
                         raise
@@ -1159,6 +1235,7 @@ def save_shot(frame):
         ok, image = cv2.imencode(".jpg", frame)
         if ok:
             (folder / f"{time.time_ns()}.jpg").write_bytes(image.tobytes())
+            keep_newest(folder, r"\d+\.jpg", 60)          # 以前只存不收，主人那台攒了 868 张
     except (OSError, cv2.error):
         logger.warning("画面没存下来", exc_info=True)
 
@@ -1222,6 +1299,7 @@ def _wait_for_slow_world(agent, session, hwnd, deadline, check, inspect, sleep, 
 
 _TITLE_UNCLEAR = "需要人工确认标题画面"
 _TITLE_UNCLEAR_LIMIT = 3
+_TITLE_UNCLEAR_S = 20.                           # 标题页上有说不准的字：背景在动，多半过一会儿就好，连着这么久都是才停
 _LOGIN = "需要手动登录"
 _LOGIN_WAIT_S = 600                              # 停在登录页就等用户登好，最多这么久
 PASSING = (_TITLE_UNCLEAR, "需要人工确认弹窗", _LOGIN, "需要手动处理游戏更新")       # 过场时常认错的几种，连着三眼都是才算
@@ -1279,7 +1357,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
     home_requested = False
     home_finished = False
     waiting = None
-    unclear = 0
+    unclear, firm, unsure_from = 0, 0, 0.          # 连着几眼过场时常认错的；其中像登录、弹窗、更新的连着几眼；从什么时候起
     signing = False                             # 等用户登录，还没登好
     doubts, shop, walks = 0, None, 0            # 连着几眼像付费画面，和头一眼的图；走回来过几次
     outs, still, shut, shuts = [], None, None, 0        # 「退出登录」的框：连着几眼看到的，那张图；(什么时候点的 ×, 关的是哪一种)，关过几个
@@ -1336,6 +1414,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     if code != "maybe_here":
                         raise LaunchPaused(HERE[code])
                     tell(HERE[code])
+                game_screen.fill()
                 start_via_launcher(agent, game, read_text, check, press_launcher, session=session, sleep=sleep,
                                    language=language)
                 tell("游戏开起来了，正在加载，等待进入大世界，一般要一两分钟")
@@ -1403,6 +1482,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     closed_layers.clear()
                     signing = home_requested = home_finished = world_seen = False
                     title_hwnd, waiting, since, late, said = None, None, ("", 0.), "", ""
+                    unclear = firm = 0
                     shut, shuts, outs, deadline = (time.monotonic(), out.kind), shuts + 1, [], time.monotonic() + 180
                     sleep(1.5)
                     continue
@@ -1438,7 +1518,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                 if state in WAITS and seen_at - since[1] < SURE_S:          # 从头一眼算到真看见它的那一眼，中间画面卡住的不算
                     state = "未知"
                 if state in LOOKED:
-                    unclear, world_seen = 0, False
+                    unclear, firm, world_seen = 0, 0, False
                 if state in ("家园", INSIDE):    # 人在游戏里面：关掉框的那个人自己登进去了，看到过的不算了
                     puzzled[:] = [one for one in puzzled if one is kicked.UNSEEN]
                 if state in (INSIDE, STRANGE):
@@ -1509,8 +1589,10 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                 if state in PASSING:
                     # 过场画面一帧一个样：标题页淡入时文字没显示完整、加载提示里带「提示」「失败」字样、
                     # 登录横幅一闪而过。这些状态要连续三轮都在才停下，期间不点击。付费画面不在此列。
-                    unclear += 1
-                    if unclear < _TITLE_UNCLEAR_LIMIT:
+                    unclear, firm = unclear + 1, 0 if state == _TITLE_UNCLEAR else firm + 1
+                    if unclear == 1:
+                        unsure_from = time.monotonic()
+                    if firm < _TITLE_UNCLEAR_LIMIT and (unclear < _TITLE_UNCLEAR_LIMIT or time.monotonic() - unsure_from < _TITLE_UNCLEAR_S):
                         sleep(1.5)
                         continue
                     login = state == _LOGIN and not closed_layers       # 已经在关奖励了还冒出登录字样，是认错了，照旧停
@@ -1530,7 +1612,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                         sleep(3.)
                         continue
                 else:
-                    unclear = 0
+                    unclear = firm = 0
                 if state not in ("等待", "未知", "点击"):
                     if state != "需要手动登录" and not signing:
                         save_shot(frame)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from collections import deque
@@ -26,6 +27,22 @@ _CLOSE_SECONDS = 2.0
 KEEP_RUNS = 5            # 画面只留最近这么多趟（主人 2026-12-22 定），日志和小结一直留着
 
 
+def pictures_of(folder):
+    """一趟里存着的画面，一张一张给（os.DirEntry）：趟文件夹、frames、每次下探的 probe_0001_burst。数占多少（p_found.disk_use）和清，都只认这一份。"""
+    places = [folder, os.path.join(folder, "frames")]
+    try:
+        with os.scandir(folder) as found:
+            places += [one.path for one in found if re.fullmatch(r"probe_\d+_burst", one.name) and one.is_dir(follow_symlinks=False)]
+    except OSError:
+        return
+    for place in places:
+        try:
+            with os.scandir(place) as files:
+                yield from (one for one in files if os.path.splitext(one.name)[1].lower() in (".jpg", ".png"))
+        except OSError:
+            continue
+
+
 def prune(root=ROOT, keep=KEEP_RUNS, writing=None):
     """删掉旧趟的画面，返回 (删了几张, 省了多少字节)。没有画面的趟不占名额；正在写的、放了 keep.txt 的、
     文件夹名不是时间的都不动。2026-12-23 以前每趟另存在旁边 visual_height 里的测高样张，现在没人用，一起删。"""
@@ -36,8 +53,7 @@ def prune(root=ROOT, keep=KEEP_RUNS, writing=None):
     for folder in sorted(root.iterdir(), reverse=True):
         if not re.fullmatch(r"\d{8}_\d{6}", folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
-        pictures = [p for place in (folder, folder / "frames") if place.is_dir()
-                    for p in place.iterdir() if p.suffix.lower() in (".jpg", ".png")]
+        pictures = [Path(one.path) for one in pictures_of(folder)]
         if pictures and not (folder / "keep.txt").exists() and folder != (Path(writing) if writing else None):
             runs.append(pictures)
     samples = root.parent / "visual_height"
@@ -54,6 +70,30 @@ def prune(root=ROOT, keep=KEEP_RUNS, writing=None):
         with suppress(OSError):                  # 里面还有别的就留着
             samples.rmdir()
     return count, size
+
+
+def keep_newest(folder, pattern, most, bytes_=None, *, young=0., at_once=50):
+    """软件自己一张一张存下来、没有人收的图，只留最近的 most 张，bytes_ 给了的合起来也不超过它。返回删了几张。
+    只认名字整个对得上 pattern 的文件；不到 young 秒的不删；删不掉的跳过。一次最多删 at_once 张：攒了几千张的电脑分几次收，免得正开着的游戏卡住。"""
+    try:
+        with os.scandir(folder) as found:
+            files = [(one.stat(), one.path) for one in found if re.fullmatch(pattern, one.name) and one.is_file(follow_symlinks=False)]
+    except OSError:
+        return 0
+    files.sort(key=lambda file: file[0].st_mtime, reverse=True)
+    spare, total, before = [], 0, time.time() - young
+    for n, (stat, path) in enumerate(files):
+        total += stat.st_size
+        if (n >= most or bytes_ is not None and total > bytes_) and stat.st_mtime <= before:
+            spare.append(path)
+    gone = 0
+    for path in reversed(spare):
+        if gone >= at_once:
+            break
+        with suppress(OSError):
+            os.unlink(path)
+            gone += 1
+    return gone
 
 
 def _burst_image(frame):

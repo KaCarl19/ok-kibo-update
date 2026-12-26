@@ -23,8 +23,8 @@ SAME = 2                # 连着几眼看到的一样才算数
 OTHER = 3               # 连着几眼都停在不该在的画面，才停下。付费画面也是：头一眼起就不再按，连着几眼都是才下结论
 TRIES = 3               # 同一步最多发几次
 WAIT_S = 8.             # 发出去以后，最多等这么久证据
-FX_S = 4.               # 切完以后大地图上有约 4 秒的动画，放完再读
-SOON_S = 4.2            # 换完以后头一下 Esc 不算：左上角读得出新的一档了，动画却还没放完（实机两次都是）。还停在地图上就早点再按，不等满 WAIT_S
+FX_S = 4.5              # 切完以后大地图上有动画，放完再读、再按 Esc。12-24、25 的 32 回：4.0 到 4.3 秒就按的 16 回，13 回没反应，各白等 4.2 到 4.9 秒；4.4 秒以后按的 16 回全都关掉了
+SOON_S = 4.2            # 换完以后头一下 Esc 不算：左上角读得出新的一档了，动画却还没放完。电脑慢、动画放得久的才碰得上了：还停在地图上就早点再按，不等满 WAIT_S
 REGION_ZONE = (.42, .03, .58, .07)      # 大地图顶上正中间写着是哪张图，真图在 (.50, .05)
 NAME_ZONE = (.40, .29, .60, .39)        # 面板正中大球下面，选中那一档的名字，真图在 (.50, .34)
 STATE_ZONE = (.35, .72, .65, .86)       # 再下面写着它的状态，真图在 (.50, .77) 和 (.50, .81)
@@ -35,6 +35,7 @@ OPEN, LOCK, NONE, UNCLEAR = "能选", "锁", "没有", "看不清"
 NOW, FREE, SHUT = "就是现在这一档", "可以启用", "还没解锁"
 STATES = (("当前地图等级", NOW), ("启用该难度", FREE), ("后解锁", SHUT))      # 最后一句取自客户端文字「完成主线任务…后解锁」，没有真图
 OPENING, APPLYING, OPENED = "点等级按钮", "点「启用该难度」", "自己开过大地图"
+BESIDE, SHUTTING = "teleport", "收起传送点那一栏"         # 自己开的大地图上冒出来的那一栏，按 Esc 收起来接着做，上面的按钮一个都不点（20261225_194221：点小球的时候冒出来过一回，缘故没查清）
 COVERED = "请看看左上角的小地图、右侧的按键提示是不是被挡住了，再点继续。"        # 停在大世界时说这一句：人就在那里，不能叫他「回到大世界」
 CHASED = "战斗中换不了等级：旁边有奇波在打你，先脱战再换。"
 UNSURE = "还没认出游戏是不是国服，没有动游戏。请把游戏停在大世界，再试一次。"
@@ -255,8 +256,11 @@ class _Job:
         view = place, got = self._read(self.here.get(self._scene, self._scene), look, frame)
         self._same = self._same + 1 if view == self._view else 1
         self._view = view
-        if place not in HERE.values() and self._same >= OTHER:
-            raise _Stop()
+        if place not in HERE.values() and self._same >= OTHER and self.doing != SHUTTING:
+            if place != BESIDE or not self.tries[OPENED]:
+                raise _Stop()
+            self._clear = now
+            return self._send(SHUTTING, Press(s.key_for("back", self.keys)), lambda place, got: place in ("map", "world"), now)
         if clear := got is not None and self._same >= SAME:
             self._clear = now
         if self._sent:
@@ -265,7 +269,7 @@ class _Job:
             ok = clear and now - sent >= early and proof(place, got)
             if not (ok or said or now - sent >= late):
                 return Rest()
-            self.log(dict(event="tier", step=step, ok=ok, place=place, said=said, seconds=round(now - sent, 1)))
+            self.log(dict(event="tier", step=step, ok=ok, place=place, said=said, seconds=round(now - sent, 1), standing=bool(self.standing)))
             self._sent = None
             if said and not ok:
                 self._refused(said)

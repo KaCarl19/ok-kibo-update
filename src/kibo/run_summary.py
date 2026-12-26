@@ -283,6 +283,11 @@ class RunSummary:
         """这一趟看到过、现在还没看清的几只。marks 是 KiboMarks：看准了的、多半看错的它自己不算。飞到跟前看过、还是说不准的不算，那是看错了还没判。"""
         self.unsure = sum(mark["last"] >= self.since and not self.looked.get(mark["id"])
                           for region, result in self.maps.items() if result.segments for mark in marks.likely(region))
+        same = marks.same()                  # 路上先当成另一只、后来算成同一只的，只数一次：要和地图上的星一样多
+        for result in self.maps.values():
+            for mark_id in [one for one in result.sightings if one in same]:
+                star, seen = same[mark_id], result.sightings.pop(mark_id)
+                result.sightings.setdefault(star["id"], (star["x"], star["y"], seen[2]))
 
     def _only(self, kept):
         """剩下的时间只够留给后面图上的特殊奇波了。"""
@@ -339,7 +344,7 @@ class RunSummary:
             parts.append(f"抓到 {ends['caught']} 只")
         if left := ends["spared"] + ends["left"] + ends["unsure"]:      # 跑掉的不在了，不算留着的
             parts.append(f"留给你 {left} 只")
-        return f"{head}：" + "，".join(parts) + "。" + ("去「大地图」看位置。" if found or self.unsure else "") + self._far()
+        return f"{head}：" + "，".join(parts) + "。" + ("去「地图」看位置。" if found or self.unsure else "") + self._far()
 
     def _far(self):
         return "".join(f"{name}那里面可能还有 {n} 只特殊奇波，只看到方向，要你自己进去看。" for name, n in self.afar.items() if n)
@@ -411,7 +416,7 @@ class RunSummary:
                 yield "本轮无触地配对，未计算中位数和平均绝对误差。"
         # 一行不打扰的赞助提示（主人 2026-12-10 要求软件里放赞助内容）
         yield ""
-        yield "ok-kibo 免费开源。觉得好用可以在「关于」页赞助支持（爱发电 / GitHub Sponsors），赞助者每月投票决定下一个功能。"
+        yield "ok-kibo 免费开源。觉得好用可以在「设置」的「更新和关于」里赞助支持（爱发电 / GitHub Sponsors），赞助者每月投票决定下一个功能。"
 
     def write(self, folder, books, names, log):
         lines = list(self.lines(books, names))

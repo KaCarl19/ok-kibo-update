@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import pairwise
 import json
 
 from PySide6.QtCore import QSize, Qt
@@ -24,13 +25,13 @@ from src.ui.panels import Body, Button, Feed, Link, Text
 from src.ui.panels.p_home import BigButton, DeskLeft, glyph_of
 from src.ui.panels.p_set import Ask, Setting, find, going, put, small
 from src.ui.texts import t
-from src.ui.ui_state import Button as Press, CHOICES, barred_words, day_left, day_now, nothing_words, rest_words, stands, why_not
+from src.ui.ui_state import Button as Press, CHOICES, barred_words, day_left, day_now, far_words, nothing_words, rest_words, stands, why_not
 
 ICONS = {RUN: "play", CHEST: "box", EGG: "egg"}
 PACE = {"xysg": (1.6, 1.6), "fls": (1.6, 1.6)}       # 一处宝箱大约几分钟：选「不管它」，选「打掉」「抓」。2026-12-24 实机连飞带看，一处平均不到 2 分钟
 FOLD = 150                             # 问话的时候，上面那几块剩不到这么高就先让开
 GONE = "stop_all", "cancel_count"
-WHYS = "abroad", "ground"              # stands 说的里头，去不了的那几种，各有一句短的（daily.tick_…）
+WHYS = "abroad", "ground", "far"              # stands 说的里头，去不了的那几种，各有一句短的（daily.tick_…）
 
 
 # ---- 只算，不画 ----
@@ -127,6 +128,20 @@ def chest_card(f, name: str) -> Card:
     return Card(say, why or t("daily.chest_what", n=round(total("daily"))), time_words(minutes_of(f, name)[CHEST]), go)
 
 
+def on_map(f, now, name: str, kind: str) -> tuple:
+    """宝箱、蛋后面那两行字：(第一行写什么, 点了看哪张图, 有没有「不画了」)。now 是旁边那张地图现在的样子（MapTab.shown），眼前没有是 None。
+    正看着这一样的，第一行换成看另一张。"""
+    maps = [region for region in MAPS if region in ({region for region, _one in f.stock} if kind == CHEST else {row[0] for row in f.nests if row[1]} | {region for region, _why in f.far})]
+    if not maps:
+        return "", "", False
+    here, looked, drawn = now or (None, "", ())
+    others = [region for region in maps if region != here]
+    if kind == looked and others:
+        return t("daily.other_map"), others[0], True
+    first = chest_map(f, name) if kind == CHEST else next((region for region in day_plan.maps_of(name) if region in maps), maps[0])
+    return t("daily.chest_where"), first, kind in drawn
+
+
 def _where(rows) -> str:
     return "，".join(t("daily.egg_at", map=MAPS[region], n=left) for region, left, _took in rows if left)
 
@@ -134,9 +149,11 @@ def _where(rows) -> str:
 def egg_card(f, name: str) -> Card:
     rows = [row for row in f.nests if row[0] in day_plan.maps_of(name)]
     left, took = sum(row[1] for row in rows), sum(row[2] for row in rows)
-    say = t("daily.egg_known", n=left, where=_where(rows)) if left else t("daily.egg_done", n=took) if took else t("daily.egg_unknown" if day_left(f, name).run else "daily.egg_unseen")
+    how, far = stands(f, EGG, name), sum(region in day_plan.maps_of(name) and region not in f.bare for region, _why in f.far)
+    say = (t("daily.egg_known", n=left, where=_where(rows)) if left else t("daily.egg_done", n=took) if took else t("daily.egg_only_far", n=far) if how == "far" else
+           t("daily.egg_more", n=far) if how == "unknown" and far else t("daily.egg_unknown" if day_left(f, name).run else "daily.egg_unseen"))
     able = not why_not(f, EGG, name) and EGG in _todo(day_now(f, name, (EGG,)))
-    return Card(say, barred_words(f, EGG, name) or t("daily.egg_what"), time_words(minutes_of(f, name)[EGG]), _press(t("daily.egg_go"), name, EGG, on=able and not f.unpacking))
+    return Card(say, barred_words(f, EGG, name) or far_words(f, name) or t("daily.egg_what"), time_words(minutes_of(f, name)[EGG]), _press(t("daily.egg_go"), name, EGG, on=able and not f.unpacking))
 
 
 CARDS = {RUN: run_card, CHEST: chest_card, EGG: egg_card}
@@ -302,10 +319,20 @@ class DailyPanel(Setting):
         self.where.addWidget(self.region, 0, Qt.AlignmentFlag.AlignLeft)
         self.cards = {kind: Block(kind, self._pressed) for kind in ALL}
         self._make_mimic(self.cards[CHEST])
-        self.see = Link(t("daily.chest_where"))                    # 只是看，不动游戏：忙着、没点过头，都点得了
-        self.see.setAccessibleName(f"{t('daily.chest')}：{t('daily.chest_where')}")
-        self.see.clicked.connect(lambda: self.ask(Press("", "see_day_chests", chest_map(self.fed.facts, self.region.current_key()))))
-        self.cards[CHEST].row.insertWidget(1, self.see, 0, Qt.AlignmentFlag.AlignTop)
+        self.sees, self.offs = {}, {}                             # 只是看，不动游戏：忙着、没点过头，都点得了
+        for kind, do in ((CHEST, "see_day_chests"), (EGG, "see_day_eggs")):
+            see, off = self.sees[kind], self.offs[kind] = Link(), Link(t("daily.map_off"))
+            see.clicked.connect(lambda _on, kind=kind, do=do: self.ask(Press("", do, on_map(self.fed.facts, self.fed.map, self.region.current_key(), kind)[1])))
+            off.clicked.connect(lambda _on, kind=kind: self.ask(Press("", "hide_day", kind)))
+            off.setAccessibleName(f"{t(f'daily.{kind}')}：{t('daily.map_off')}")
+            links = QVBoxLayout()
+            links.setSpacing(0)
+            for link in (see, off):
+                link.setMinimumHeight(24)                         # 两行合起来和右边的按钮、时间一样高，这一块不会变高
+                links.addWidget(link, 0, Qt.AlignmentFlag.AlignRight)
+            links.addStretch(1)
+            self.cards[kind].row.insertLayout(1, links)
+        self.offs[CHEST].setToolTip(t("daily.map_key"))
         self.area, inside = QScrollArea(), QWidget()
         self.area.setWidgetResizable(True)
         self.area.setFrameShape(QFrame.Shape.NoFrame)
@@ -319,8 +346,9 @@ class DailyPanel(Setting):
             column.addWidget(widget)
         column.addStretch(1)
         self.area.setWidget(inside)
-        for one, after in ((self.cards[RUN].go, self.see), (self.see, self.cards[CHEST].go)):       # 按 Tab 走的先后照眼前看到的
-            QWidget.setTabOrder(one, after)
+        for before, kind in ((RUN, CHEST), (CHEST, EGG)):          # 按 Tab 走的先后照眼前看到的
+            for one, after in pairwise((self.edit if before == CHEST else self.cards[before].go, self.sees[kind], self.offs[kind], self.cards[kind].go)):
+                QWidget.setTabOrder(one, after)
         self.box.addWidget(self.area, 1)
         self._make_bottom()
         self.question, self.talk = Ask(), QScrollArea()           # 小窗里一屏放不下的问话，自己滚
@@ -617,7 +645,7 @@ class DailyPanel(Setting):
             self._hush()
         name, want, asking = f.daily[0] if doing else self.name, self.want, self.asking
         offers = not (doing or taken(f)) and actions.offers_clear()
-        now = f, view, name, want, asking, offers, self.unfolded, self.refused, chest_book.READY, look.color("text"), self.devicePixelRatioF()
+        now = f, view, self.fed.map, name, want, asking, offers, self.unfolded, self.refused, chest_book.READY, look.color("text"), self.devicePixelRatioF()
         if now == self._drawn:
             return
         self._drawn = now
@@ -631,6 +659,12 @@ class DailyPanel(Setting):
             block.setVisible(kind in kinds)
             if kind in kinds:
                 block.show_card(CARDS[kind](f, name), on)
+        for kind, see in self.sees.items():
+            text, _region, drawn = on_map(f, self.fed.map, name, kind)
+            see.setText(text)
+            see.setAccessibleName(f"{t(f'daily.{kind}')}：{text}")
+            see.setVisible(bool(text))
+            self.offs[kind].setVisible(drawn)
         if CHEST in kinds:
             self._draw_mimic(f, doing)
         for kind, tick in self.ticks.items():
@@ -728,7 +762,7 @@ class DailyHome(Body):
 
     def cares(self, feed: Feed):
         f = feed.facts
-        return f.stock, f.nests, f.flights, f.bare, f.server, f.where, f.can_back, f.region, taken(f), chest_book.READY
+        return f.stock, f.nests, f.far, f.flights, f.bare, f.server, f.where, f.can_back, f.region, taken(f), chest_book.READY
 
     def fill(self, feed: Feed) -> None:
         f, free = feed.facts, not taken(feed.facts)
@@ -744,4 +778,5 @@ class DailyHome(Body):
             self.chest.show_row(full(CHEST, words, left), free and CHEST in _todo(day_now(f, BOTH, (CHEST,))))
         known, took = any(row[1] for row in f.nests), any(row[2] for row in f.nests)
         self.egg.show_row(full(EGG, t("daily.home_egg", where=_where(f.nests)), True) if known else
+                          t("daily.home_egg_far", n=sum(region not in f.bare for region, _why in f.far)) if stands(f, EGG, BOTH) == "far" else
                           t("daily.home_egg_done" if took else "daily.home_egg_none" if day_left(f, BOTH).run else "daily.home_egg_unseen"), free and EGG in _todo(day_now(f, BOTH, (EGG,))))

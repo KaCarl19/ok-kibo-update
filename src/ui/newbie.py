@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from src.kibo import chest_book
 from src.kibo.kibo_marks import OVER
 from src.ui.texts import t
 from src.ui.ui_state import Button, blind, view
@@ -107,7 +108,7 @@ class Tip:
     first: bool = False                # 头一次翻到这一页时自己出来。只有会抢鼠标的那两页
 
 
-TIPS = {"map": ("tap", True), "found": ("look", False), "raise": ("tap", False), "auto": ("move", False), "hunt": ("move", True), "box": ("tap", False), "ai": ("send", False),
+TIPS = {"map": ("tap", True), "found": ("look", False), "daily": ("move", False), "tools": ("look", False), "raise": ("tap", False), "auto": ("move", False), "hunt": ("move", True), "box": ("tap", False), "ai": ("send", False),
         "stats": ("look", False)}
 
 
@@ -116,4 +117,5 @@ def tip(page: str, f) -> Tip | None:
     if page not in TIPS:
         return None
     label, first_time = TIPS[page]
-    return Tip(t("tip.hunt_desk" if page == "hunt" and f is not None and f.where == "desk" else f"tip.{page}"), label, first_time)
+    key = "tip.hunt_desk" if page == "hunt" and f is not None and f.where == "desk" else "tip.daily_plain" if page == "daily" and not chest_book.READY else f"tip.{page}"          # 捡宝箱关回去的时候，哪里都不提它
+    return Tip(t(key), label, first_time)

@@ -442,7 +442,7 @@ class StartPanel(Body):
 
     def __init__(self):
         super().__init__()
-        self.view, self.facts, self.settled = None, None, Settled()
+        self.view, self.facts, self.settled, self.stay = None, None, Settled(), False
         self.opened = ""                                        # 点开了哪一张：要帮忙时的 others、pack，和测过的不一样的 tested，用卡的清单 cards，开始前先问的 ask
         self.wanted, self.listed, self.refused = None, None, ""         # 清单问的是哪一个开始；照哪一份列的；列不出来是为什么
         self.told, self.asking = None, None                     # 和测过的比出来什么 p_tested.Told；正问着的 (哪一个开始, 哪几样, 哪个服的单子)
@@ -912,10 +912,17 @@ class StartPanel(Body):
         self.mini_go.clicked.connect(lambda: self._press(self.mini_go))
         self.mini_more = Link(t("start.mini_more"))
         self.mini_more.clicked.connect(lambda: self.ask(Press("", "enlarge", self)))
+        self.mini_back = Link(t("start.go_desk"))
+        self.mini_back.clicked.connect(lambda: self.ask(self.view.second))
         box = QVBoxLayout(self.mini)
         box.setContentsMargins(14, 10, 14, 12)
         box.setSpacing(8)
-        for widget in (self.mini_say, self.mini_row, self.mini_line, self.mini_more):
+        head = QHBoxLayout()                                    # 「切到游戏」跟在那句话后面：另占一行，最矮的小条就把停止键挤下去了
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(self.mini_say, 1)
+        head.addWidget(self.mini_back)
+        box.addLayout(head)
+        for widget in (self.mini_row, self.mini_line, self.mini_more):
             box.addWidget(widget)
         box.addStretch(1)
         box.addWidget(self.mini_go)
@@ -1002,7 +1009,10 @@ class StartPanel(Body):
 
     def _show_settled(self) -> None:
         main, second = self._buttons()
-        self.settled.show((main.text if main else "", main.do if main else "", second.text if second else "", self.listed, self.refused, self.asking))         # 重列过的清单，也要先看一会儿
+        word = main.text if main else "", main.do if main else "", second.text if second else "", self.listed, self.refused, self.asking                    # 重列过的清单，也要先看一会儿
+        if (old := self.settled.word) != word:
+            self.stay = bool(self.settled) and not old[2] and old == (*word[:2], "", *word[3:])                    # 大按钮没变，只是旁边多出一个：点的还是它，不用等
+        self.settled.show(word)
 
     def _fill_full(self, view) -> None:
         cards, asks = self.opened == "cards", self.opened == "ask"
@@ -1193,12 +1203,13 @@ class StartPanel(Body):
         self.mini_go.setVisible(press is not None)
         if press is not None:
             self.mini_go.show_press(press)
-        self.mini_more.setVisible(bool(view.steps))
+        self.mini_more.setVisible(bool(view.steps) or view.extra is not None and not press.on)               # 大按钮点不动、「马上放手」在底下的，放大了才看得见
+        self.mini_back.setVisible(view.id in ("away", "pause") and view.second is not None and view.second.do == "go_game")
 
     # ---- 按 ----
     def _press(self, button: BigButton) -> None:
         """字刚换过的那一会儿点了不算：界面卡一下的时候，手冲着「开始」去，按下去已经是「停止」了。"""
-        if self.settled and button.press is not None and button.press.do:
+        if (self.settled or self.stay and button is not self.second) and button.press is not None and button.press.do:
             self.ask(button.press)
 
     def _open(self, what: str) -> None:

@@ -4,11 +4,9 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QCursor, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 from ok.ui.qt.kit import Button, Pill
-
-from src.ui.floating import main_window
 
 
 ART = Path(__file__).resolve().parents[2] / "assets/ui"
@@ -112,23 +110,16 @@ class _RouteActivity(QObject):
         super().__init__(view)
         self.tab = tab
         self._active_at = time.monotonic()
+        self._here = None
         self._last_activity = None
         self._result = _RouteResult()
         logger = logging.getLogger("ok")
         logger.addHandler(self._result)
         self.destroyed.connect(lambda *_, handler=self._result: logger.removeHandler(handler))
 
-        QApplication.instance().installEventFilter(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self.timer.start(1000)
-
-    def eventFilter(self, obj, event):
-        kind = event.type()
-        if kind in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel, QEvent.TouchBegin):
-            if isinstance(obj, QWidget) and main_window(obj) is main_window(self.parent()):
-                self._active_at = time.monotonic()
-        return False
 
     def poll(self):
         executor = self.tab.executor
@@ -139,9 +130,11 @@ class _RouteActivity(QObject):
         event = str(info.get("Log", ""))
         stamp, result = self._result.latest
         activity = (task.start_time if task else 0, stamp, event)
-        if running or (executor and executor.current_task) or activity != self._last_activity:
+        # 人在不在：软件在最前面时，看鼠标和键盘焦点挪没挪。不给整个软件装过滤器，那样每个事件都要过一遍 Python
+        here = (QCursor.pos(), QApplication.focusWidget()) if QApplication.activeWindow() else self._here
+        if running or (executor and executor.current_task) or activity != self._last_activity or here != self._here:
             self._active_at = now
-        self._last_activity = activity
+        self._last_activity, self._here = activity, here
         if task and result and stamp >= task.start_time:
             event = result
         if running:

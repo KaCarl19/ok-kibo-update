@@ -410,7 +410,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
     from src.kibo.map_service import APMAP_DIR  # noqa: F401  初始化定位模块搜索路径
     from bsm.calibrate import detect_minimap
     from bsm.mount import detect_mount_state
-    from src.kibo import account, game_launcher as launch, game_locale, helpers_alive, kicked
+    from src.kibo import account, game_launcher as launch, game_locale, helpers_alive, kicked, launcher_off
     from src.kibo.camera_agent import ChildInputError
     from src.kibo.channel import lost, scenes
     from src.kibo.channel.navigate import Navigator, Options, Tools
@@ -448,7 +448,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
     def inspect(frame):
         boxes, circle = read_text(frame), detect_minimap(frame) is not None
         world = circle and (detect_mount_state(frame) is not None or launch.world_text([b.name for b in boxes]))
-        state, box = launch.decision(boxes, world, close_monthly=monthly and language() == "zh-CN", lang=language())
+        state, box = launch.decision(boxes, world, close_monthly=monthly and language() == "zh-CN", lang=language(), size=frame.shape[:2])
         if state != "等待" or not launch.daily_claim(boxes):
             claiming.clear()
         elif launch.time.monotonic() - claiming.setdefault("since", launch.time.monotonic()) > CLAIM_S:
@@ -583,6 +583,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
                                    notify=say, language=language, sleep=sleep, bound_agent=agent, allow_entry=entry, walk_back=walk_back,
                                    puzzled=puzzled, here=launch.on_own_desktop)
             kicked.entered()
+            launcher_off.in_world()
             break
         except (AgentError, ChildInputError, launch.LaunchPaused) as error:
             if turn + 1 == HELPER_TURNS or not helpers_alive.KEEPER.watching or not _helper_broke(error):

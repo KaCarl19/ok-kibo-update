@@ -25,7 +25,7 @@ from src.kibo.place_text import MAPS
 from src.kibo.plain_words import HELP
 from src.kibo.records import BEIJING, RESET_HOUR_BEIJING, game_day
 from src.kibo.run_index import ASIDE, TIME, day_of
-from src.kibo.run_recorder import KEEP_RUNS
+from src.kibo.run_recorder import KEEP_RUNS, pictures_of
 from src.ui import look
 from src.ui.actions import Settled
 from src.ui.panels import Body, Button, Feed, Link, Text
@@ -220,13 +220,10 @@ def disk_use(root, keep: int = KEEP_RUNS, rest=lambda: None) -> Disk:
         return Disk()
     for folder in folders:
         count = took = 0
-        for place in (folder.path, os.path.join(folder.path, "frames")):
+        for file in pictures_of(folder.path):
             try:
-                with os.scandir(place) as files:
-                    for file in files:
-                        if os.path.splitext(file.name)[1].lower() in (".jpg", ".png"):
-                            count, took = count + 1, took + file.stat().st_size
-            except OSError:
+                count, took = count + 1, took + file.stat().st_size
+            except OSError:                              # 数着数着没了
                 continue
         size += took
         if count and os.path.exists(os.path.join(folder.path, "keep.txt")):

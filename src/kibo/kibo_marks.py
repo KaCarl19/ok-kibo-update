@@ -35,7 +35,9 @@ LINES = 4                # 眼数不够，但有这么多条方向线交得准�
 METRED, MEASURED = "画面测距＋小地图", 2             # 小地图边上的方向和画面上的米数对得上。站在空气墙里看到这么多眼，就算看准了：里面飞不近
 OVER = ("caught", "gone", "away")                 # 不在了的几种：抓到了、它跑了、他去了没有
 RIM_M, SIDE_M = 30, 15    # 图标夹在小地图边上，说明它在 43 米开外（留一点余地）；已经知道在哪的那只，方向线从它旁边多远以内过才算是它
+SIGHT_M = 115            # 图标最远画到 100 米，留一点位置误差：再远的星，方向线指着它也不是它
 TOGETHER = 3             # 离得比 MERGE_M 近的两条，同一拍里各认出过一个图标、有这么多拍，才是两只；没有的多半是同一只走开了
+STRAY_M = 60             # 只看准过一眼、离哪个刷新点都太远的，这么近有一颗对得上的星，就是它。12-25 那颗假星离真的 40 来米
 HELD = 4096              # 还没认准是哪个游戏号的时候，最多攒这么多眼。每秒最多八眼，够攒好几分钟
 
 
@@ -123,11 +125,11 @@ class KiboMarks:
                 self._held = deque(maxlen=HELD)
 
     def release(self) -> list:
-        """认准了：攒着的照当时看到的时刻补记。返回其中确认了的，长期记录也要补。"""
+        """认准了：攒着的照当时看到的时刻补记。返回其中够写进长期记录的（is_sure），那边也要补。"""
         with self.lock:
             held, self._held = self._held or (), None
             seen = [self.observe(*sight, **more) for sight, more in held]
-            return list({mark["id"]: mark for mark in seen if mark and is_confirmed(mark)}.values())
+            return list({mark["id"]: mark for mark in seen if mark and is_sure(mark)}.values())
 
     @staticmethod
     def _day(now: float) -> str:
@@ -189,6 +191,13 @@ class KiboMarks:
                 kept.append(mark)
         return kept[sure:]
 
+    def same(self):
+        """算到别的一颗头上的那几条：{它的编号: 那一颗}。"""
+        with self.lock:
+            self.ensure_day()
+            stars = {m["id"]: m for m in self.data["marks"]}
+            return {m["id"]: deepcopy(stars[m["same_as"]]) for m in self.data["marks"] if m.get("same_as") in stars}
+
     def suspect_count(self, region=None):
         with self.lock:
             self.ensure_day()
@@ -215,7 +224,7 @@ class KiboMarks:
             return len(found)
 
     def _place(self, mark):
-        """对到刷新点。同一个点上有两条的是同一只（同一只有时会同时画出两个图标），只算最早看到的那条。"""
+        """对到刷新点，再看哪几条是同一只。"""
         if self.snapper is None:
             return
         crossed = mark.get("source") == CROSSED and mark.get("radius", 55) <= CROSSED_M
@@ -223,12 +232,22 @@ class KiboMarks:
             got = self.snapper(mark["region"], [*mark.get("arrivals", ()), (mark["x"], mark["y"])])
             if got.get("id") or not (mark.get("snap") or {}).get("id"):      # 已经对上的，不因为它走动几步就撤回
                 mark["snap"] = got
+        self._pair()
+
+    def _pair(self):
+        """同一个点上有两条的是同一只（同一只有时会同时画出两个图标），只算最早看到的那条。
+        只看准过一眼、离哪个刷新点都太远的，旁边有一颗对得上的，也是同一只。"""
         first = {}
         for m in sorted(self.data["marks"], key=lambda m: m.get("first", 0)):
             m.pop("same_as", None)
             point = m["region"], (m.get("snap") or {}).get("id")
             if point[1] and is_confirmed(m) and first.setdefault(point, m["id"]) != m["id"]:
                 m["same_as"] = first[point]
+        stars = [m for m in self.data["marks"] if is_confirmed(m) and (m.get("snap") or {}).get("id") and not m.get("same_as")]
+        for m in filter(_stray, self.data["marks"]):
+            near = [(away, one["id"]) for one in stars if (away := _gap_m(m, one)) <= STRAY_M and _together(m, one) < TOGETHER and not _gone_before(one, m)]
+            if near:
+                m["same_as"] = min(near)[1]
 
     def _priority(self, mark, x, y, distance, now, edge, frame_key):
         # 归档坐标是多帧中位数，移动时有滞后。只用本次会话的精确帧延续短轨迹。
@@ -253,6 +272,8 @@ class KiboMarks:
         for other in self._claimed - {mark["id"]}:
             together = mark.setdefault("together", {})
             together[other] = together.get(other, 0) + 1
+        if self._claimed - {mark["id"]}:
+            self._pair()
         self._claimed.add(mark["id"])
 
     def next_sighting(self, sightings, frame_key):
@@ -276,14 +297,15 @@ class KiboMarks:
             return min(range(len(sightings)), key=rank)
 
     def next_edge(self, sightings, frame_key):
-        """一拍里有几个方向：离哪条标记最准的先认，剩下的再认别的。"""
+        """一拍里有几个方向：指着已经知道在哪的那只的先认，再看离哪条标记最准。"""
         with self.lock:
             def rank(i):
-                region, ray = sightings[i][0], (*sightings[i][:8], None, None, None)[7]
+                region, x, y, _edge, _score, source, _radius, ray = (*sightings[i][:8], None, None, None)[:8]
                 here = no_go.pocket(region, *ray[:2]) if ray else 0
-                sides = [side for m in self.data["marks"] if m["region"] == region and not (self._frame == frame_key and m["id"] in self._claimed)
-                         and (side := _on_way(m, ray, SIDE_M, here)) is not None] if ray else []
-                return min(sides, default=inf), i
+                free = [m for m in self.data["marks"] if m["region"] == region and not (self._frame == frame_key and m["id"] in self._claimed)] if ray else []
+                known = [side for m in free if (side := _at_star(m, x, y, source, ray, here)) is not None]
+                sides = [side for m in free if (side := _on_way(m, ray, SIDE_M, here)) is not None]
+                return not known, min(known or sides, default=inf), i
             return min(range(len(sightings)), key=rank)
 
     def observe(self, region, x, y, edge, now=None, *, source=None, radius=None, ray=None,
@@ -341,6 +363,11 @@ class KiboMarks:
                 return self._priority(m, x, y, distance(m), now, edge, frame_key)
 
             mark = min(eligible_marks, key=priority, default=None)
+            star = None
+            if edge and ray:        # 多远是猜的，差几十米；方向准得多。先看它指着哪颗星，再看猜的地方旁边有什么
+                stars = [(side, m["id"], m) for m in free if m["region"] == region and (side := _at_star(m, x, y, source, ray, here)) is not None]
+                star = min(stars)[2] if stars else None
+                mark = star or mark
             if source == SCREEN_ONLY and mark is not None and is_confirmed(mark):
                 # 抓、打都用 last 判断它还在不在。远远看到浮标不能续这个时间。
                 mark["float_at"] = now
@@ -349,12 +376,12 @@ class KiboMarks:
             source = source or ("小地图边缘方向" if edge else "小地图图标推算")
             radius = radius or (55 if edge else 8)
             changed = True
-            if edge and ray and (mark is None or distance(mark) > MERGE_M):
+            if edge and ray and (mark is None or distance(mark) > MERGE_M):      # star 就在猜的地方旁边的，照平常往下走
                 # 2026-12-08 实测：同一只奇波飞离时图标退到小地图边缘，边缘推算点离精确点约 97 米，
                 # 超过 MERGE_M 被当成第二只（主人发现两个标识离得很近）。边缘观测只知道方向：
                 # 射线方向上已有标点（横向偏差在精度内、前方 150 米内）就并进去。
                 hits = [(_on_way(m, ray, radius, here), m) for m in free if m["region"] == region and not m.get("doubt")]
-                hits = [h for h in hits if h[0] is not None]
+                hits = [(0, star)] if star else [h for h in hits if h[0] is not None]
                 if hits:
                     mark = min(hits, key=lambda h: h[0])[1]
                     if not measured or is_confirmed(mark):
@@ -370,6 +397,8 @@ class KiboMarks:
                 self.data["marks"].append(mark)
             else:
                 prior = mark["x"], mark["y"], mark["edge"], mark.get("source"), mark.get("radius")
+                if not edge and not is_confirmed(mark) and self._separate(mark):
+                    mark["early"] = True            # 地图上本来就画着它的问号，见 _stray
                 previous_radius = mark.get("best_radius", mark.get("radius", 55 if mark["edge"] else 8))
                 if ray:
                     rays = mark.setdefault("rays", [])
@@ -480,11 +509,13 @@ class KiboMarks:
             self.ensure_day()
             for mark in self.data["marks"]:
                 if mark["id"] == mark_id:
-                    gone = [mark, *(m for m in self.data["marks"] if m.get("same_as") == mark_id)]    # 一起算一只的一起删
+                    point = (mark.get("snap") or {}).get("id")      # 同一个刷新点上的一起删。旁边只看准过一眼的（_stray）留着：说的不是它，删了那一带今天就再也不收了
+                    gone = [mark, *(m for m in self.data["marks"] if point and m.get("same_as") == mark_id and (m.get("snap") or {}).get("id") == point)]
                     self.data["deleted"] += gone
                     self.data["marks"] = [m for m in self.data["marks"] if m not in gone]
                     self.saved.pop(mark_id, None)
                     self._recent_precise.pop(mark_id, None)
+                    self._pair()
                     self.version += 1
                     self._save()
                     return True
@@ -561,7 +592,17 @@ def _placed(mark):
     return is_confirmed(mark) and mark.get("best_radius", 55) <= CROSSED_M
 
 
-def _on_way(mark, ray, wide, here=0):
+def _at_star(mark, x, y, source, ray, here):
+    """方向线指着这颗已经知道在哪的星：返回从它旁边几米过，不是它、它已经不在了，就返回 None。
+    量到了米数的，算出来的地方（x, y）还得在它跟前：差得远就是同一个方向上的另一只。人在空气墙里、只看到画面上标记的不这么认。"""
+    if here or not ray or mark.get("same_as") or not _placed(mark) or is_over(mark) or source == SCREEN_ONLY:
+        return None
+    if source == METRED and hypot(mark["x"] - x, mark["y"] - y) * METERS_PER_PIXEL[mark["region"]] > MERGE_M:
+        return None
+    return _on_way(mark, ray, SIDE_M, far=SIGHT_M)
+
+
+def _on_way(mark, ray, wide, here=0, far=150):
     """人在 ray 那里、朝那个方向看，会不会是这一条：返回方向线从它旁边几米过，不会是它就返回 None。知道它在哪的要对得更准，人也得离得够远，图标才会夹在边上。
     here：人在哪一块空气墙里。在里面的一律照宽的认。"""
     ox, oy, angle = ray
@@ -569,20 +610,40 @@ def _on_way(mark, ray, wide, here=0):
     dx, dy = mark["x"] - ox, mark["y"] - oy
     ahead = (dx * sin(angle) - dy * cos(angle)) * scale
     side = abs(dx * cos(angle) + dy * sin(angle)) * scale
-    return side if (RIM_M if placed else 0) < ahead <= 150 and side <= (SIDE_M if placed else max(SIDE_M, wide)) else None
+    return side if (RIM_M if placed else 0) < ahead <= far and side <= (SIDE_M if placed else max(SIDE_M, wide)) else None
+
+
+def _gap_m(a, b):
+    return hypot(a["x"] - b["x"], a["y"] - b["y"]) * METERS_PER_PIXEL[a["region"]] if a["region"] == b["region"] else inf
+
+
+def _together(a, b):
+    """同一拍里各认出过一个图标，有几拍。"""
+    return sum((m.get("together") or {}).get(n["id"], 0) for m, n in ((a, b), (b, a)))
+
+
+def _stray(mark):
+    """只看准过一眼，离哪个刷新点都太远。几个刷新点里分不清是哪个的不算：那里真会出。
+    看准以前地图上就画着问号的（early）也不算：是飞过去看它的，不能连问号一起没了。看准以后攒的不作数：那一眼要是错的，旁边那只的方向线会漏一些过来。"""
+    snap = mark.get("snap")
+    return is_confirmed(mark) and bool(mark.get("precise_hits")) and not is_sure(mark) and not mark.get("early") and snap is not None and not snap.get("id") and not snap.get("kibo")
+
+
+def _gone_before(star, mark):
+    """star 先不在了（抓到了、它跑了、他去了没有），后来才看准 mark：是另一只。"""
+    return is_over(star) and mark.get("near_at", 0) > max((star.get(key) or {}).get("at", 0) for key in ("mine", "catch"))
 
 
 def _beside(a, b):
     """对到同一个刷新点，或者挨得比看得准的程度还近。"""
     points = [(m.get("snap") or {}).get("id") for m in (a, b)]
     return a["region"] == b["region"] and (bool(points[0]) and points[0] == points[1]
-                                           or hypot(a["x"] - b["x"], a["y"] - b["y"]) * METERS_PER_PIXEL[a["region"]] <= SIDE_M)
+                                           or _gap_m(a, b) <= SIDE_M)
 
 
 def _apart(a, b):
     """分得开，是两只：离得够远，或者同一拍里各认出过一个图标。"""
-    return not _beside(a, b) and (a["region"] != b["region"] or hypot(a["x"] - b["x"], a["y"] - b["y"]) * METERS_PER_PIXEL[a["region"]] > MERGE_M
-                                  or sum((m.get("together") or {}).get(n["id"], 0) for m, n in ((a, b), (b, a))) >= TOGETHER)
+    return not _beside(a, b) and (_gap_m(a, b) > MERGE_M or _together(a, b) >= TOGETHER)
 
 
 def intersect(rays, scale):
@@ -653,6 +714,12 @@ def is_confirmed(mark):
     """主人 2026-12-10 实地核对：精确命中过的 7/7 都对，只有边缘推算（precise_hits=0）的 7/7 都不对。
     玩家手动恢复的删除记录视为确认。站在空气墙里、画面上量到过几米的（measured）也算：里面飞不到它跟前。"""
     return bool(mark.get("restored") or (not mark.get("review") and (mark.get("precise_hits", 0) > 0 or mark.get("measured", 0) >= MEASURED)))
+
+
+def is_sure(mark):
+    """可以写进长期记录：那一本擦不掉。要看准过两眼；只有一眼的，对上了刷新点、抓到了，也不会是晃到的假的。地图上的星、提醒只要 is_confirmed。"""
+    return is_confirmed(mark) and (bool(mark.get("restored") or (mark.get("snap") or {}).get("id")) or outcome(mark) == "caught"
+                                   or max(mark.get("precise_hits", 0), mark.get("measured", 0)) >= 2)
 
 
 def outcome(mark) -> str:

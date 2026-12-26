@@ -38,8 +38,8 @@ MAX_TAP = 1.8
 TAP_SLACK = .15
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
-COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "card_page", "launcher_click", "release_all", "quit"}
-VERSION = 13  # 按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
+COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "card_page", "launcher_click", "launcher_off", "release_all", "quit"}
+VERSION = 14  # 帮着关启动器。第 13 版起按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
 GAME_CLASS = "UnityWndClass"
 
 WALK_TAP_KEYS = {"w", "s"}
@@ -683,6 +683,10 @@ class InputServer:
 
     def handle(self, msg: dict, *, connection=None) -> dict:
         cmd = msg.get("cmd")
+        if msg == {"cmd": "launcher_off"}:          # 不是键鼠：人进了大世界，关掉这边管理员身份的启动器。关谁不听吩咐，照 launcher_off 的规矩自己找
+            from src.kibo import launcher_off
+            launcher_off.lend_hand()
+            return {"ok": True}
         with self.lock:
             if cmd != "ping":
                 previous_step, self.card_step = self.card_step, None
@@ -1034,10 +1038,10 @@ class OwnInput:
 
 
 def serve_connection(server: InputServer, conn):
-    """一个连接：先 hello 鉴权，之后一行一个 JSON 命令。断开时松开所有键。"""
+    """一个连接：先 hello 鉴权，之后一行一个 JSON 命令。断开时松开所有键；从头到尾没发过按键的（只问一声的、请它关启动器的）断开不松，那是别的连接按着的。"""
     conn.settimeout(.5)
     buf = b""
-    authed = False
+    authed = used = False
     connection = object()
     try:
         while not server.quit.is_set():
@@ -1067,10 +1071,12 @@ def serve_connection(server: InputServer, conn):
                         conn.sendall(b'{"error": "unauthorized"}\n')
                         return
                 else:
+                    used |= msg.get("cmd") not in ("ping", "launcher_off")
                     reply = server.handle(msg, connection=connection)
                 conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode())
     finally:
-        server.release_all()
+        if used:
+            server.release_all()
         try:
             conn.close()
         except OSError:
@@ -1648,6 +1654,20 @@ class ChildInputClient:
             except OSError:
                 pass
         self.sock = None
+
+
+def launcher_off():
+    """请后台桌面的助手关掉那边的启动器，见 launcher_off.py。返回请到没有；没有助手可请是 None。发得了按键的客户端不给出去。"""
+    if not CONN_FILE.exists():
+        return None
+    client = ChildInputClient()
+    try:
+        client.call("launcher_off")
+        return True
+    except (ChildInputError, OSError):
+        return False
+    finally:
+        client.close()
 
 
 if __name__ == "__main__":

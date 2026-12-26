@@ -29,7 +29,7 @@ REFUSED = {                   # actions.go_to 没开始成的原因 → 说什�
     "hotkey": ("用你自己的桌面飞，得先有一个能用的停止键。现在没定，或者被别的软件占了。", "hotkey"),
     "soon": ("慢一点，刚点过。", ""),
     "busy": ("软件正忙着，先停下才能去。", ""),
-    "update": ("软件正在下载新版本，好了会自己重开。重开以后再去。", ""),
+    "update": ("正在更新软件，更新好再去。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能去。", ""),
     "admin": ("游戏是用管理员身份开的，软件不是，飞不了。用管理员身份重开软件，再回来点「去这里」。", "admin"),
     "none": ("软件还没准备好，等几秒再点。", "")}
@@ -281,7 +281,7 @@ class GoBar(Card):
         return self.canvas.height() - self.height() - EDGE
 
     def place(self) -> None:
-        """贴着地图下边，居中；会把他点的那一处压住的，改贴上边。地图变大变小时再叫一次。"""
+        """贴着地图下边，居中；会把他点的那一处压住的，改贴上边，右上角露着「打开地图」又碰得到的，让到它下面。地图变大变小时再叫一次。"""
         if self.goal is None:
             return
         self.go.layout().activate()                                         # 按钮刚换过字，先让它自己量好，不然说明会少算一行
@@ -289,10 +289,13 @@ class GoBar(Card):
         wide = max(min(WIDE, self.canvas.width() - 2 * EDGE), self.minimumSizeHint().width())
         high = self.layout().totalHeightForWidth(wide)
         left, low = (self.canvas.width() - wide) // 2, self.canvas.height() - high - EDGE
+        top, door = EDGE, self.canvas.whole
+        if door is not None and door.isVisibleTo(self.canvas) and left + wide > self.canvas.width() - 2 * EDGE - door.sizeHint().width():
+            top += door.sizeHint().height() + 6
         if self.up is None:
             at = self._at()
-            self.up = left <= at.x() <= left + wide and at.y() >= low and at.y() >= EDGE + high
-        self.setGeometry(left, EDGE if self.up else low, wide, high)
+            self.up = left <= at.x() <= left + wide and at.y() >= low and at.y() >= top + high
+        self.setGeometry(left, top if self.up else low, wide, high)
 
     def _at(self) -> QPointF:
         """他点的那一处，现在画在哪。要停在旁边的也是他点的地方：停在哪一侧，出发的时候才定。"""

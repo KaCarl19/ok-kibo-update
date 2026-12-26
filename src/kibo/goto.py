@@ -291,7 +291,7 @@ def called(goal):
 def ending(goal, why="", left=None, seen=0):
     """最后那一句。why 空的就是到了；left 是离它还有几米，不知道是 None；seen 是路上看到几只特殊的。
     开头两种写法和跑图总结一样，界面照它认出是到了还是出了事。"""
-    rare = f"路上看到特殊奇波 {seen} 只，去「大地图」看位置。" * bool(seen)
+    rare = f"路上看到特殊奇波 {seen} 只，去「地图」看位置。" * bool(seen)
     if not why:
         return f"跑完了：到了{called(goal)}，{goal.note or '停在那里'}。{rare}"
     return f"没跑完（{why}）：没到{called(goal)}" + ("。" if left is None else f"，停在离它约 {left:.0f} 米的地方。") + rare

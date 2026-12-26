@@ -267,7 +267,7 @@ def open_launcher(manager):
     """请后台桌面里的助手把官方启动器打开，不登录、不点里面的任何东西。返回 "opened" 开了，"already" 里面的游戏已经开着，"unknown" 不知道启动器在哪，"failed" 没开成。"""
     from ok.child_session import win_api
     from ok.child_session.protocol import AgentError
-    from src.kibo import game_launcher as launch, helper_trail
+    from src.kibo import game_launcher as launch, game_screen, helper_trail
     session = win_api.child_session_id()
     if any(launch.game_exe(name) for where, _pid, name in launch._processes() if where == session):
         return "already"
@@ -277,6 +277,7 @@ def open_launcher(manager):
         path = None
     if path is None:
         return "unknown"
+    game_screen.fill()
     try:
         manager.child_session_client().call("launch", path=str(path), cwd=str(Path(path).parent))
     except AgentError as error:

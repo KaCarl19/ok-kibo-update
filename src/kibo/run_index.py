@@ -24,8 +24,11 @@ from src.kibo.run_summary import CLOSED as REFILL_OFF, UNSURE
 
 ROOT = Path("user_data") / "runs"
 BOTH = "两图都跑"
-BUNDLED = {"xysg": (24, 29), "fls": (31, 37)}      # 没跑过时先估飞一遍几分钟：照录制的高度、贴着地面。补漏另算
-TAIL, TAIL_MIN = 16, 1.                # 先估的补漏分钟数；飞完以后还忙了这么久，才算补过漏
+# 没跑过时先估飞一遍几分钟，补漏另算。2026-12-24、25 飞齐的八趟：新芽山谷骑蝴蝶 16.9、17.3，骑别的 21.3；弗利斯城邦骑蝴蝶 23.8、25.8，骑别的 31.2、31.4。
+# 骑什么都用这一个数，取在中间偏多：宁可多说两三分钟
+BUNDLED = {"xysg": 20, "fls": 30}
+TAIL, TAIL_MIN = 5, 1.                 # 先估的补漏分钟数，那几趟是 2 到 3 分钟；飞完以后还忙了这么久，才算补过漏
+PUT_BACK = 12                          # 打开软件时，最近这么多趟没记下用了几分钟的，再从日志补一次
 HABIT_UNTIL = .25                      # 这趟跑了不到这么多，快慢还说明不了什么
 LIVE_S = 180.                          # 日志这么久没动静，才当作那一趟断了
 TIME = "%Y-%m-%d %H:%M:%S"
@@ -186,11 +189,17 @@ class RunIndex:
                 logger.warning("每趟的索引没写进去", exc_info=True)
 
     def fill(self, rest: float = 0.) -> int:
-        """把索引里没有的旧趟从日志补出来，返回补了几趟。只看比最新一条还新的文件夹。
+        """把索引里没有的旧趟从日志补出来，返回补了几趟。只看比最新一条还新的文件夹；最近几趟飞齐了、没记下用了几分钟的，也照日志补上。
         两百趟约一两秒，放在后台线程里叫，rest 是每看完一趟歇几秒，免得软件刚打开时界面发卡。"""
         with self._lock:
             newest = max(self._runs, default="")
+            short = [run for run in self._newest if run.whole and not run.route and run.first == 1 and set(run.regions) - set(run.minutes)
+                     and (run.ended == "done" or len(run.regions) > 1)][:PUT_BACK]
         found = []
+        for run in short:
+            time.sleep(rest)
+            if (seen := read_run(self.root / run.id)) is not None and set(seen.minutes) - set(run.minutes):
+                found.append(replace(run, minutes=seen.minutes | run.minutes))
         for folder in self._folders(newest):
             time.sleep(rest)
             run = read_run(folder)
@@ -219,8 +228,7 @@ class RunIndex:
         """飞一遍这张图要几分钟，是不是量出来的：同一种飞法最近三趟的中间那个。"""
         spent = [run.minutes[region] for run in self._newest
                  if region in run.minutes and ((run.tail or 0) >= TAIL_MIN) == bool(fill)][:3]
-        guess = BUNDLED.get(region)
-        return (median(spent), True) if spent else (guess and guess[1 if fill else 0], False)
+        return (median(spent), True) if spent else (BUNDLED.get(region), False)
 
     def _tail(self, fill) -> tuple:
         """飞完以后补漏要几分钟。fill 是设置里最长给几分钟，0 是不补。"""

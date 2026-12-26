@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 from threading import RLock, Thread, current_thread
 
-from src.kibo import helpers_alive
+from src.kibo import helpers_alive, launcher_off
 from src.kibo.apmap_client import MapState
-from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed
+from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed, is_sure
 
 APMAP_DIR = Path(__file__).resolve().parents[2] / "apmap"
 if str(APMAP_DIR) not in sys.path:
@@ -91,11 +91,14 @@ def latest(within=10.):
     return frame if frame is not None and time.monotonic() - asked <= within else None
 
 
-def newest(executor):
-    """手里最晚的那张整窗画面，没有新的一张时用。跑图和定位各要各的，一张只给一边：弹出来的框可能只有定位那边拿到了。"""
+def newest(executor, since=0.):
+    """手里最晚的那张整窗画面，没有新的一张时用。跑图和定位各要各的，一张只给一边：弹出来的框可能只有定位那边拿到了。
+    since（time.time）：比这还早的不要，那可能是上一回开着游戏时留下的。"""
     frame, _, came = _seen
-    ours = getattr(executor, "_last_frame", None)
-    return frame if ours is None or frame is not None and came > getattr(executor, "_last_frame_time", 0.) else ours
+    ours, at = getattr(executor, "_last_frame", None), getattr(executor, "_last_frame_time", 0.)
+    if ours is None or frame is not None and came > at:
+        ours, at = frame, came
+    return ours if at >= since else None
 
 
 def child_capture():
@@ -603,6 +606,9 @@ class MapService:
     def _note_late(self, payload):
         """画面送到时已经旧了、位置不能用：一分钟最多记一句，不然日志里看不出是电脑太忙。"""
         age = self.clock() - payload[6] if len(payload) == 8 and _number(payload[6]) else 0
+        if age > FIX_STALE_SECONDS and payload[1] is None and payload[2] == "抓屏失败":      # 等了几秒也没等到画面，多半是游戏最小化了
+            self.frame_at, self.status, self.fix, self.heading = time.time(), payload[2], None, None
+            return
         now = time.perf_counter()
         if age > FIX_STALE_SECONDS and not 0 <= now - self._late_said < 60:
             self._late_said = now
@@ -668,8 +674,9 @@ class MapService:
                     else:
                         self.apply_sightings(payload[2], stamp)
                     continue
-                if event == "frame":
+                if event in ("frame", "sweep_fix"):
                     self._framed, self._beat_at = True, time.time()
+                if event == "frame":
                     if not self._accept_frame(payload):
                         self._note_late(payload)
                         continue
@@ -743,7 +750,9 @@ class MapService:
             self._notify("special_kibo", stamp)
 
     def _record_confirmation(self, mark, stamp, alerted):
-        """只有本拍精确确认能触发写簿。失败不缓存坐标，在下次精确观测时重试。"""
+        """只有本拍精确确认、而且够得上长期记录的（is_sure）能触发写簿。失败不缓存坐标，在下次精确观测时重试。"""
+        if not is_sure(mark):
+            return
         day = self._check_day()
         if not day or ("last" in mark and KiboMarks._day(mark["last"]) != day):
             return
@@ -851,6 +860,7 @@ class MapService:
                     self.fix_at = self.frame_at
                     if not getattr(fix, "provisional", False):
                         self._sure = fix
+                        launcher_off.in_world()
                     if (len(source) == 2 and source[1] is False and _generation == self.generation
                             and not getattr(fix, "provisional", False) and type(source[0]) in (float, int)
                             and 0 < source[0] <= self.frame_at):
@@ -875,6 +885,8 @@ class MapService:
                     reason = "画面上看到了它头上的标记，大概在这一带，飞近了才知道在哪"
                 elif not is_confirmed(mark):
                     reason = "以前就没看清，这次也还没" if mark.get("review") else "只看到个方向，飞近了才知道在哪"
+                elif mark.get("same_as") and not (mark.get("snap") or {}).get("id"):
+                    reason = "旁边标过一只，这一眼先算它的。再看清一眼，才当另一只标上"
                 elif edge:
                     reason = "就是标过的那一只"
                 elif mark.get("precise_hits") == 1:

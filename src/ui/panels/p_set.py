@@ -17,7 +17,7 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack, game_version, stats_cloud
+from src.kibo import consent, data_pack, game_version, launcher_version, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
@@ -781,6 +781,7 @@ class AboutPanel(Setting):
         self.box.addStretch(1)
         self.paint_style()
         self.new, self.said, self._card, self._taps, self._tapped = "", ("", "text2"), None, 0, 0.       # said：最近一次的结果，和颜色
+        self._told = ""                                        # 从图标打开的：换哪一版时软件会先关掉，已经跟他说过了
 
     def css(self) -> str:
         return super().css() + f"""
@@ -833,17 +834,23 @@ class AboutPanel(Setting):
             self.new = next((str(item["version"]) for item in card.versions
                              if item.get("kind") in (None, "tag", "branch") and (card._direction(item) or 0) > 0), "")
         self._result((t("set.can_update", ver=self.new), "text") if self.new else (t("set.beta"), "text2") if worked and "-" in _version() else (t("set.newest"), "good") if worked else
-                     (t("set.check_failed"), "warn"), "" if worked else str(error or ""))
+                     (t("set.check_icon" if "does not support checking" in str(error) else "set.check_failed"), "warn"), "" if worked else str(error or ""))
 
     def _update(self) -> None:
-        """外壳来办：正在跑图时它会拦住，说先停下。"""
-        self.pressed.emit(Press("", "update", self.new))
+        """外壳来办：正在跑图时它会拦住，说先停下。从图标打开的，头一下只把软件会先关掉说清楚：摆在提醒条上，那里可能正收着，所以这里也写。"""
+        if not launcher_version.by_icon or self._told == self.new:
+            self.pressed.emit(Press("", "update", self.new))
+        else:
+            line = launcher_version.words()
+            self._told = self.new if line == "alert.update_switch" else ""
+            self.pressed.emit(Press("", "ask_update", self.new))
+            self._result((t(line, ver=self.new), "text"))
         self.sync()
 
     def _updated(self, result) -> None:
         worked, error = result
         self.new = "" if worked else self.new
-        self._result((t("set.update_done"), "good") if worked else (t("set.update_failed"), "warn"), "" if worked else str(error or ""))
+        self._result((t("set.updating_icon" if launcher_version.by_icon else "set.update_done"), "good") if worked else (t("set.update_failed"), "warn"), "" if worked else str(error or ""))
 
     def _result(self, said: tuple, detail: str = "") -> None:
         self.said = said
@@ -854,7 +861,7 @@ class AboutPanel(Setting):
         """它忙着的时候说它在忙什么，不管是从哪里点的；闲着就说最近一次的结果。"""
         busy = getattr(self._card, "_busy", False) is True
         looking = busy and not self._card.check_progress.isHidden()
-        text, ink = (t("set.checking"), "text2") if looking else (t("set.updating"), "text") if busy else self.said
+        text, ink = (t("set.checking"), "text2") if looking else (t("set.updating_icon" if launcher_version.by_icon else "set.updating"), "text") if busy else self.said
         self.news.say(text)
         self.news.dress(ink=ink)
         self.update_go.setVisible(bool(self.new) and not busy)

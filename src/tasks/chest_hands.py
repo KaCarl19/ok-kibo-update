@@ -1,12 +1,14 @@
 """捡每天刷新的宝箱：一处一处飞到上空看有没有，有就落到旁边，认清了「宝箱」才按 F，记账。约定见 docs/spec/chests.md。
 
 没有图标、没有米数，去了才知道有没有。认不清的一律记「没看清」，绝不当成没有；付费画面、要花东西的框、眼前有血条、自己的奇波没收好，都不按。
+从上面下不去的从旁边进去（side_way），那边看不见光圈，照定位进，落地认字。
 认箱子、认掉落的眼睛在 src/kibo/chest_look.py。按下去以后的样子 2026-12-24 实机看过（一箱真的、两只宝箱怪），见 result()。"""
 from __future__ import annotations
 
 import math
 import time
 from collections import Counter, namedtuple
+from dataclasses import replace
 from itertools import groupby
 from types import SimpleNamespace
 
@@ -14,7 +16,7 @@ from ok.task.exceptions import CaptureBusyException, CaptureException, WaitFaile
 import cv2
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import boss_territory, chest_book, chest_pick, consent, egg_pick, egg_tour, look_down, no_go
+from src.kibo import boss_territory, chest_book, chest_pick, consent, egg_pick, egg_tour, look_down, no_go, side_way
 from src.kibo.battle import play
 from src.kibo.battle.hud import BattleHud
 from src.kibo.channel import work
@@ -23,7 +25,7 @@ from src.kibo.egg_pick import (AHEAD, AIMS, BLANKS, CALM_S, DOWN, EARLY_S, GATHE
                                SPECIAL, STRAYED, TAKES, TURNS, UPS)
 from src.kibo.game_launcher import LaunchPaused
 from src.kibo.game_locale import only_runs
-from src.kibo.route import Waypoint, angle_diff
+from src.kibo.route import Waypoint, angle_diff, bearing
 from src.kibo.run_index import COSTS, SHUT, day_of
 from src.kibo.run_summary import FOUND, BackfillEnd
 from src.kibo.spot_approach import press_seconds
@@ -35,25 +37,31 @@ FIRST = CHESTING                 # 第一次用要点头，记在 consent 里
 PRESSED, PAID, UNREAD, LATE = "按了", "付费", "没认清", "没按"
 THERE = "有"                     # chest_look.judge 说的另外两种就是 NONE、UNSURE
 LOST_HEIGHT = "人有多高算不准，没敢下去"
-SEALED = "边界或禁飞区限制", "空气墙"                       # 飞不进去的，传送走再来也一样
+SEALED = "边界或禁飞区限制", "空气墙", "挡着，进不去"       # 飞不进去的，传送走再来也一样
 FLICKER = "先看到有，再看又没有了"
+UNCLEAR = "到了上面，没看清有没有"
 LEAVES, TOO_FAR = "宝箱头上有树，没看清有没有", "够不着宝箱"
+OWED = "照今天的名额算，那里应该有一个"           # 写在没看清的缘故后面；可能是有人先开过别的，所以不说一定
+ASIDE_NONE = "从旁边进去了，没看到宝箱"          # 不说今天没有：没有图标，平着也认不出光圈，可能是差了一两步
 LEAFY = "叶子挡着"               # 别的都看清了，只差宝箱头上有树：看见的可能是叶子
 FIGHTS = chest_book.HIT_OR_CATCH          # 「打掉」「抓」的手（chest_mimic.py）写好、看过它跳出来的录像以后再打开。没打开都当「不管它」
 
 WAIT_S, LOOKS = 3., 3            # 到了上空等这么久才许说没有；每个方向要看清几眼
 ASIDE = 0, 30, -30, 180          # 依次从哪几面看，离蝴蝶正面多少度。正面看得见身子下面一大块；背后只露一条缝，两侧翅膀正好盖在宝箱上（照 200 张照片量的）
+SHIFT_M, STEP_M, TWO = 4., 2., (0, 180)      # 没看清的，就地升或降这么多、往宝箱那边挪这么多，再从正面、背后看一回
 SPIN = 2.4                       # 停着转镜头，坐骑不跟着转；往前飞才慢慢转过来，每秒差的角度剩 e 的负 2.4 次方。29 趟对过，平均差 2 度，最多 12 度
 FACE_DEG = 12.                   # 离正面不到这么多度就不转了
 CAMERA_M, ROOF_M, LEAF_M = 4., 1.5, 2.       # 低头时镜头比人高这么多；看宝箱上头、落脚点身边这么大一圈有没有树
 LIGHT = 40                       # 刚冒出来是一团金白光，最多多看这么多眼等它变成光圈
 NEAR_M, SURE_M = 6., 4.          # 水平离它这么近、推算的高度误差不到这么多，才许说没有
+RIGHT_THERE_M = 1.               # 光圈离该在的地方这么近，几面加起来看见两眼就算（和 chest_look.BESIDE_M 是一个意思）
 AGREE_M, SETTLED_M = 2., 1.5     # 光圈量的高度和账上差到这么多（高的时候差两成）就改账；改完当它误差这么大
 REREAD_M, REREAD_SHARE = 5., .3  # 改完账升降过再看，光圈和账还差到这么多，就是有一眼认错了
 CLOSE = "够得着"                  # _down 说的：还骑着就已经写着「宝箱」了
 TWICE = "两头对过"                # _down 说的：没再挪过，隔着 3 米以上的两头都看见它在原处，最后一眼也看见了
 BLIND, MOVED_M, LOWER_M = 3, 1.5, 3.     # 对准以后最多连着几回看不见还照上一眼往下降；同一只前后两眼最多差几米；降了这么多还看见它在原处，高度就是准的
 QUIET_S, QUIET_MOST = 2., 5.     # 旁边连着这么久看清了没有特殊奇波才下去；最多看这么久
+SIDE_SURE_M, SIDE_STEPS = 3., 9  # 从旁边进的，推算的高度误差要在这以内；下来以后朝箱子最多挪几下
 STOP_M, FAR_M = 7., 10.          # 停在箱底往上这么高下坐骑（没有摔落伤害，再低翅膀就把箱子盖严了）；还高的先降到这么高再看一眼
 CLOSE_M, CLOSE_SHARE = 1., .15   # 离落脚点偏到这么多才挪。提示两三米内就出来，挪一下自己就有一两米的出入：捡蛋那样求准，越挪越偏（2026-12-24 实机）
 ON_TOP_M = .8                    # 正要落在箱子头上的，还是要挪开
@@ -77,6 +85,14 @@ class Miss(egg_pick.Miss):
     def __init__(self, why, state=UNSURE, again=True, extra=False):
         super().__init__(why, extra=extra)
         self.state, self.again = state, again
+
+
+class Unseen(Miss):
+    """在上空看过了，没看清有没有。adrift：人有多高已经说不准，下一处先传送走。"""
+
+    def __init__(self, why, again=True, adrift=False):
+        super().__init__(why, again=again)
+        self.adrift = adrift
 
 
 class Fighting(Miss):
@@ -211,9 +227,12 @@ class ChestHands(_EggHands):
         super().look_down()
 
     def level(self):
-        """镜头放平：压着底往前飞是往下扎，高度账也不记。"""
         self.awake()
-        self.task._level_camera()
+        super().level()
+
+    def scan(self):
+        self.awake()
+        super().scan()
 
     def dismount(self):
         super().dismount(going=self.mind)
@@ -356,7 +375,7 @@ def visit(port, look, spot, feet, ways, scale):
             port.sleep(CALM_S)
 
     over()
-    if (ring := _see(port, look, spot, scale)) is None:
+    if (ring := _twice(port, look, spot, scale)) is None:
         return NONE
     for left in (1, 0):                                 # 推算的高度会差几十米，照光圈改过来，再停到该停的高度重看，两眼对得上才下去
         if not _off(port, look, spot, ring):
@@ -364,7 +383,7 @@ def visit(port, look, spot, feet, ways, scale):
         port.settle(spot.height + _place(look, ring)[2])
         port.level()
         over()
-        ring = _see(port, look, spot, scale)            # 再看不见会自己抛：看到过的不说没有
+        ring = _twice(port, look, spot, scale, True)    # 再看不见会自己抛：看到过的不说没有
         if not _off(port, look, spot, ring, REREAD_M, REREAD_SHARE):
             if _off(port, look, spot, ring):            # 只差一点：光圈宽窄量得有出入。没有摔落伤害，照光圈的来
                 port.settle(spot.height + _place(look, ring)[2])
@@ -377,17 +396,50 @@ def visit(port, look, spot, feet, ways, scale):
     foot = feet[0]
     right, ahead, beside, sure = _down(port, look, spot, foot, scale)
     right, ahead, beside = _half_turn(port, look, spot, (right, ahead), beside, foot, ways, scale, sure)
+    moves = egg_pick._towards(*beside)
+    return _get_off(port, look, spot, foot, [*moves, *TURNS[1:], *egg_pick._towards(right, ahead)[:NUDGES - len(moves)]])
+
+
+def _get_off(port, look, spot, foot, moves):
+    """下坐骑，收好自己的奇波，照 moves 朝那几边挪，认清了就按。"""
     port.mind()
     port.dismount()
     if port.mounted() is not False:
         raise Miss("下不了坐骑")
     port.sleep(EARLY_S)
-    fought = port.clear()                               # 普通奇波追着打的先打掉。打过一场，镜头转过了，下面那几步朝哪边挪不作数
+    fought = port.clear()                               # 普通奇波追着打的先打掉。打过一场，镜头转过了，朝哪边挪不作数
     if not port.kibo_in():
         raise Miss("没看清自己的奇波收没收")
-    moves = egg_pick._towards(*beside)
-    moves = [*moves, *TURNS[1:], *egg_pick._towards(right, ahead)[:NUDGES - len(moves)]]
     return _open(port, look, spot, foot, [*TURNS[1:]] if fought else moves, fought)
+
+
+def visit_side(port, look, spot, scale):
+    """从上面下不去的：从旁边开着的那一面平着飞进去。每天的宝箱没有图标，全照定位和推算的高度；进去了没看到字的只能说没看清。"""
+    def where(port, spot, scale, yaw):
+        for _ in range(egg_pick.LOST):                  # 没有图标可找，换人、转镜头都没用，只等位置回来
+            at, z = port.where(), port.height()
+            if None not in (at, z):
+                return *_turned((spot.x - at[0]) * scale, (at[1] - spot.y) * scale, yaw), z - spot.height
+            port.sleep(.25)
+        raise Miss("进去的路上认不出自己在哪")
+
+    def ready():
+        if port.sigma() >= SIDE_SURE_M:
+            raise Miss(LOST_HEIGHT)
+        if not (calm := port.quiet()):
+            raise Miss("看不清旁边有没有特殊奇波" if calm is None else SPECIAL, again=calm is None)
+
+    try:
+        box = side_way.enter(port, spot, spot.side, scale, where, lambda: _close(port, look), ready)
+    except side_way.Shut as miss:
+        raise Miss(str(miss), again=False) from None    # 里头已经退出来再试过一回
+    foot = *spot.side.at(spot, scale, 0.), spot.height
+    try:
+        return _get_off(port, look, spot, foot, [*egg_pick._towards(*box, SIDE_STEPS), *TURNS[1:]])
+    except Miss as miss:
+        if str(miss) != TOO_FAR:
+            raise
+        raise Miss(ASIDE_NONE, again=False) from None
 
 
 def _close(port, look):
@@ -395,10 +447,7 @@ def _close(port, look):
     return look.named(port.offers()) == "box"
 
 
-def _turned(east, north, yaw):
-    """往东、往北几米 → 镜头的右边、前面几米。"""
-    a = math.radians(yaw)
-    return east * math.cos(a) - north * math.sin(a), east * math.sin(a) + north * math.cos(a)
+_turned = side_way.turned
 
 
 def _place(look, ring):
@@ -424,16 +473,16 @@ def _face(port, aside=0.):
 
 
 def _look(port, look, spot, scale):
-    """低头看一眼：(有、没有、没看清, 光圈)，没有画面是 None。"""
+    """低头看一眼：(有、没有、没看清, 光圈, 光圈是不是就在该在的地方)，没有画面是 None。"""
     rings = port.rings()
     if rings is None:
         return None
     at, yaw, z, sigma = port.where(), port.yaw(), port.height(), port.sigma()
     if at is None or yaw is None:
-        return UNSURE, None
+        return UNSURE, None, False
     dx, dz = _turned((spot.x - at[0]) * scale, (at[1] - spot.y) * scale, yaw)
     below, sigma = (HIGH_M, math.inf) if z is None else (max(1., z - spot.height), sigma)
-    says, ring = look.judge(rings, dx, dz, below, sigma)
+    says, ring = look.judge(rings, dx, dz, below, sigma, port.fresh)
     port.note(chest_says=says, chest_off=[round(dx, 1), round(dz, 1)], chest_below=round(below, 1), chest_body=round(port.body), chest_fresh=port.fresh, chest_sigma=round(min(sigma, 99.), 1),
               chest_ring=ring and [round(ring.u, 3), round(ring.v, 3), round(ring.wide, 3)])
     port.seen |= says == THERE and ring is not None
@@ -442,16 +491,45 @@ def _look(port, look, spot, scale):
         says = UNSURE
     if says == NONE and below + CAMERA_M > port.roof:
         says = LEAFY
-    return says, ring
+    return says, ring, ring is not None and math.dist(_place(look, ring)[:2], (dx, dz)) <= RIGHT_THERE_M
 
 
-def _see(port, look, spot, scale):
+def _twice(port, look, spot, scale, again=False):
+    """低头看；没看清、闪了一眼又没了的，就地换个高度再看一回，不传送走：传送走再来的 23 处，一处都没多开（2026-12-24、25 实机）。
+    again：还不行的话，要不要传送走再来。照光圈改过账又看不见的要：多半是账改坏了，得从头量。
+    高度账误差已经太大的不挪，传送走重来：不许说「没有」，再看也白看。往下降碰到东西的也是：账改成了脚下的地面，挂在树顶上会低十几米，还显得很准。"""
+    try:
+        return _see(port, look, spot, scale)
+    except Unseen as miss:
+        if port.sigma() >= SURE_M:
+            raise
+        port.still(f"chest_{spot.id}_before")
+        why = str(miss)
+    port.level()
+    if (z := port.height()) is not None:
+        high = z - spot.height
+        way = (1 if high + SHIFT_M <= min(HIGH_M + egg_pick.BAND_M, port.roof - CAMERA_M) else           # 升到树上面去，看清了空地也只能当叶子
+               -1 if high - SHIFT_M >= HIGH_M - 1. else 0)
+        if way and port.lift(way, port.seconds(way, SHIFT_M)) and way < 0:
+            raise Unseen(why)
+    if (at := port.where()) is not None and (yaw := port.yaw()) is not None and at != (spot.x, spot.y):
+        port.turn(angle_diff(bearing(*at, spot.x, spot.y), yaw))
+    port.forward(press_seconds(STEP_M))
+    port.sleep(CALM_S)
+    try:
+        return _see(port, look, spot, scale, TWO)
+    except Unseen as miss:
+        raise Unseen(str(miss), again, port.sigma() >= SURE_M) from None
+
+
+def _see(port, look, spot, scale, sides=ASIDE):
     """低头看它在不在：在的返回光圈，看清了没有是 None，看不清抛 Miss。
     先转到蝴蝶正面看，那边翅膀盖不着；还看不清就换一面。两个方向都看清了三眼空地就算没有；四面里只有一个方向看得清的，那个方向三眼都空也算。
+    光圈要连着两眼；就在该在的地方的，几面加起来两眼就算，中间夹着「没有」也不清零。sides 只给两面的是第二回，不用再等 3 秒。
     看到过一眼光圈的，后来再看不见也不说没有。宝箱头上有树的也只看清两面，飞几回看见的都是叶子，不再来。"""
     port.look_down()
-    until, bare, leafy, blanks, light = port.now() + WAIT_S, 0, 0, 0, 0
-    for aside in ASIDE:
+    until, bare, leafy, blanks, light, there = port.now() + (WAIT_S if sides is ASIDE else 0.), 0, 0, 0, 0, 0
+    for aside in sides:
         _face(port, aside) or port.sleep(CALM_S)
         hits = n = clean = leaves = 0
         while n < LOOKS:
@@ -461,8 +539,8 @@ def _see(port, look, spot, scale):
                 if blanks > BLANKS:
                     raise Miss("一直没有画面，看不见下面")
             elif seen[0] == THERE and seen[1] is not None:
-                hits += 1
-                if hits > 1:
+                hits, there = hits + 1, there + seen[2]
+                if hits > 1 or there > 1:
                     return seen[1]
             elif seen[0] == THERE and light < LIGHT:
                 light += 1                              # 还是一团光
@@ -473,12 +551,12 @@ def _see(port, look, spot, scale):
         leafy += clean < LOOKS == clean + leaves
         if clean == LOOKS and not aside:
             port.still(f"chest_{spot.id}_none")         # 正面的空地照片还太少，说「没有」的都留一张，回来对
-        if bare + leafy > 1:
+        if bare + leafy > 1 and not there:              # 就在该在的地方闪过一眼的，四面看完
             break
     if not bare + leafy:
-        raise Miss("到了上面，没看清有没有")
+        raise Unseen(UNCLEAR)
     if port.seen:
-        raise Miss(FLICKER)
+        raise Unseen(FLICKER)
     if leafy:
         raise Miss(LEAVES, again=False)
     return None
@@ -841,6 +919,30 @@ def _due(task, region, tried, more, again):
     return [one for one in rows if (one.id in more if one.id in tried else again or only is not None or one.state in ("", SEEN))]
 
 
+def _owed(task, region, closed):
+    """一圈走完，照名额倒推一定有、却没看清的那几处。按过 F 的不算：多半已经开了，缺的那一个就是它。closed(哪一处)：在这台电脑上为什么去不了。"""
+    rows = [one if one.closed or one.state else replace(one, closed=closed(one)) for one in chest_book.known(region)]
+    chance = chest_book.chance(region, rows, mimic(task) == "leave")
+    if odd := {group: "没有一处说不清" if share == math.inf else round(share, 2) for group, share in chance.items() if share > 1}:
+        task._recorder.flight(chest_over=odd)                    # 有一处「没有」说错了，或者有人先开过：回来对照片
+    tapped = clear_hands.tapped(task)
+    return [one for one in rows if one.state == UNSURE and chance.get(one.group) == 1 and (region, one.id) not in tapped and not one.why.startswith(PRESSED)]        # 比 1 大的，账本身就对不上，不照它多跑
+
+
+def _say_owed(task, region, closed):
+    """还没看清的，把「那里应该有一个」写进缘故：用户自己走一趟就拿得到。"""
+    for one in _owed(task, region, closed):
+        if OWED in one.why:
+            continue
+        why = f"{one.why}。{OWED}" if one.why else OWED
+        if any(where == region and row.id == one.id and state for where, row, state, _ in task._run_summary.chests[task._run_summary.chest_from:]):
+            _write(task._run_summary, region, one, UNSURE, why)
+        try:
+            chest_book.note(region, one.id, UNSURE, one.at, why)
+        except OSError:
+            return
+
+
 def _round(task, region, nav, state, fly):
     """一张图上该去的一处一处去。一圈走完再问一次账上还有没有，到空了为止。过了凌晨 4 点，照新的一天从头来，只来一次。"""
     place, scale, summary = REGION_NAMES[region], METERS_PER_PIXEL[region], task._run_summary
@@ -868,7 +970,7 @@ def _round(task, region, nav, state, fly):
                 _write(summary, region, one, "", why)
         return [one for one in rows if not closed(one)]
 
-    day, moved, laps = today(), False, 0
+    day, moved, laps, counted = today(), False, 0, False         # counted：一圈走完，照名额倒推过了
     tried, more = Counter(), set()
     again = not chest_book.todo(region, leave=leaving())         # 没看过的一处都不剩了还叫它来，是点了「再去看看」
     while True:
@@ -881,8 +983,15 @@ def _round(task, region, nav, state, fly):
             more = {one.id for one in chest_book.known(region) if one.state in (UNSURE, FAILED) and one.why != SPECIAL and one.id not in task._chest_enough}       # 刚过 4 点没弄成的那处，照样还有一次
             task._chest_seen.clear()                             # 昨天看到过的，和今天有没有不相干
             task._chest_enough.clear()
-            tried = Counter(more)
-        if laps >= LAPS or not (spots := due()):
+            tried, counted = Counter(more), False
+        spots = due()
+        if not spots and not counted and task.chest_only is None:
+            counted = True                                       # 一定有的，准许再去看一次；头上有树、旁边有特殊奇波、飞不进去的再去也一样
+            more |= {one.id for one in _owed(task, region, closed) if one.id in tried and one.why not in (LEAVES, SPECIAL) and not any(word in one.why for word in SEALED)}
+            spots = due()
+        if laps >= LAPS or not spots:
+            if task.chest_only is None and not spots:
+                _say_owed(task, region, closed)
             return
         laps += 1
         legs, minutes = _order(region, spots, doors, scale, state())
@@ -947,9 +1056,10 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
     got, why, again, stop, gots, lost = UNSURE, "", "", "", [], tries < 2         # lost：没飞到、传送走再来过一回了。一圈完了再去的那回不用
 
     while runs:
+        adrift = False
         again, when = runs.pop(0), chest_book.now()
         jammed = list(vars(task).get("_backfill_blocked") or ())
-        ok, why = fly(region, Waypoint(spot.x, spot.y, mount=True), label + again, direct or bool(again))
+        ok, why = fly(region, Waypoint(*(spot.side.at(spot, scale) if spot.side else (spot.x, spot.y)), mount=True), label + again, direct or bool(again))
         if not ok:
             got = UNSURE
             if lost or any(word in why for word in SEALED):
@@ -968,7 +1078,7 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
         short = task._chest_short.setdefault(spot.id, [])
         feet = tuple(sorted(feet, key=short.count))              # 落下去却够不着的那几处排最后：树叶不在地形数据里，换一处落
         try:
-            got, why = visit(hands, look, spot, feet, chest_pick.ways(*where), scale), ""
+            got, why = visit_side(hands, look, spot, scale) if spot.side else visit(hands, look, spot, feet, chest_pick.ways(*where), scale), ""
             if got == NONE and spot.id in task._chest_seen:      # 上一回看到过光圈：两回不一样，说不准
                 got, why = UNSURE, FLICKER
         except work.Halted as halt:
@@ -988,7 +1098,7 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
             got, why, summary.chest_shut = FAILED, COSTS, SHUT
             stop = "" if spend.back else "要花东西的框没能关掉，请你看一眼"
         except TROUBLE as miss:
-            got, why, more = getattr(miss, "state", UNSURE), str(miss), getattr(miss, "again", True)
+            got, why, more, adrift = getattr(miss, "state", UNSURE), str(miss), getattr(miss, "again", True), getattr(miss, "adrift", False)
             task.log_info(f"捡宝箱：{why}")
             if why == TOO_FAR and feet:
                 short.append(feet[0])
@@ -1010,11 +1120,13 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
         if here.mounted is False:                                # 站在地上，下一程从这里起飞。站在箱子旁边的话，脚下多高是准的
             task._mark_teleport_ground(here)
             nav.exact_stood = hands.stood
-        elif more:
-            task._backfill_relocate = True                       # 骑着卡在半路：下一程先传送走
+        elif more or adrift:
+            task._backfill_relocate = True                       # 骑着卡在半路，或者说不准自己多高：下一程先传送走
+        if spot.side:
+            task._backfill_relocate = True                       # 头顶盖着，在这里召坐骑会顶上去
         if not more:
             break
-    if why == LEAVES or gots == [UNSURE] * 2:              # 头上有树的飞几回都一样；到了上面看过两回的，一圈完了再去也一样（2026-12-24 实机补了 5 处、7 分钟，一处都没多开）。没开成的（够不着换一处落、旁边在打架）还值得去
+    if (why in (LEAVES, UNCLEAR, FLICKER) or spot.side and gots[-1:] == [UNSURE]) and not more or gots == [UNSURE] * 2:              # 头上有树的飞几回都一样；从旁边进不去的，里头已经试过两回；到了上面看过两回的，一圈完了再去也一样（2026-12-24 实机补了 5 处、7 分钟，一处都没多开）。没开成的（够不着换一处落、旁边在打架）还值得去
         task._chest_enough.add(spot.id)
     _write(summary, region, spot, got, why)
     try:

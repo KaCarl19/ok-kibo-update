@@ -33,6 +33,7 @@ from src.kibo import mesh_gaps, world_chests
 
 # 副屏/手机网页地图留到后续版本（主人 2026-12-10：1.0 不带）。代码保留，改成 True 即恢复入口。
 PHONE_MAP_ENABLED = False
+from src.kibo.day_plan import CHEST, EGG
 from src.kibo.kibo_marks import is_over
 from src.kibo.records import RecordBook
 from src.kibo.sweep_store import SweepStore
@@ -175,7 +176,11 @@ class MapCanvas(QWidget):
         self.day_chests = None  # 每日宝箱在哪，同上
         self.line = None   # 画的线和算出来的路线，同上
         self.go = None     # 点了一处以后的「去这里」，同上
+        self.whole = None  # 右上角的「打开地图」，摆在别的页旁边时才露，同上
         self._gap_wake = False
+        self._drawn = 0.
+        self._redraw = QTimer(self, singleShot=True)
+        self._redraw.timeout.connect(self.on_frame)
         self.show_hints = True  # 没看清但像真的那几只，默认画出，点「可能还有」能藏起来
         self.follow = True
         self._drag = None
@@ -279,6 +284,7 @@ class MapCanvas(QWidget):
         self.update()
 
     def dispose(self):
+        self._redraw.stop()
         self.set_public(False)
         if self.relief is not None:
             self.relief.dispose()
@@ -291,7 +297,12 @@ class MapCanvas(QWidget):
             super().update(*args)
 
     # ---- 数据 ----
-    def on_frame(self):
+    def on_frame(self, beside=False):
+        """来了新位置。beside：摆在别的页旁边的那一份，整张重画很费，0.3 秒里最多画一次，晚一点补上。"""
+        if beside and (wait := .3 - (time.monotonic() - self._drawn)) > 0:
+            if not self._redraw.isActive():
+                self._redraw.start(math.ceil(wait * 1000))
+            return
         fix = self.service.state()
         if not fix.fix:
             self.update()
@@ -434,6 +445,7 @@ class MapCanvas(QWidget):
     def paintEvent(self, _):
         if self.relief is not None and self.relief.isVisible():
             return
+        self._drawn = time.monotonic()
         # 回调或异常栈可能一直持有画笔，设备只在本次 paintEvent 内有效。
         with QPainter(self) as painter:
             self._paint_map(painter)
@@ -816,7 +828,7 @@ class SpecialNotice(QWidget):
         canvas = page.canvas
         if (self is not page.special_notice or not old.places or not canvas.isVisible()
                 or page._preview is not None or page.relief_button.isChecked()
-                or canvas.drawing or canvas._drag is not None or page.layers_button.isChecked()):
+                or canvas.drawing or canvas._drag is not None or page.layers_button.isChecked() and not page.beside):
             return
         index = self._index % len(old.places)
         target = alerts.locate(old, index)
@@ -830,6 +842,7 @@ class SpecialNotice(QWidget):
 
 class MapTab(CustomTab):
     start_requested = Signal()  # 跑图任务（其他线程）要求开启定位：排队到界面线程执行
+    beside = False              # 摆在别的页旁边：只剩一张地图，别的都收着，见 sit_beside
 
     def __init__(self):
         super().__init__()
@@ -837,7 +850,7 @@ class MapTab(CustomTab):
         self.service = MapService.instance()
         self.book = RecordBook()
 
-        bar = Card(look="inset")
+        bar = self.tools = Card(look="inset")
         toolbar = QVBoxLayout(bar)
         toolbar.setContentsMargins(12, 10, 12, 8)
         toolbar.setSpacing(6)
@@ -851,7 +864,7 @@ class MapTab(CustomTab):
         view_groups.addWidget(_toolbar_group(self.region_box, self.follow_button))
         self.swept_switch = Switch(True)
         self.swept_switch.setAccessibleName("看过的地方")
-        self.swept_switch.setToolTip("涂出今天自动跑图看过的范围，还没看的刷新点画红圈")
+        self.swept_switch.setToolTip("涂出今天看过的范围，还没看的刷新点画红圈。自动跑图看过的算，开着「帮我盯着」自己玩时看过的也算")
         self.swept_switch.toggled.connect(self._toggle_swept)
         self.clear_swept = Button("清空今天看过的", variant="danger", size="small")
         self.clear_swept.setToolTip("地图上涂的、算进「看过几个」的，两张图都清掉，从现在起重新算。特殊奇波的标记不动")
@@ -994,21 +1007,37 @@ class MapTab(CustomTab):
         self.chest_bar.opened.connect(self._open_chest_list)
         map_column.addWidget(self.chest_bar)
         map_column.addWidget(self.canvas, 1)
+        self.whole = Button(t("map.open"), size="small")
+        self.whole.setToolTip(t("map.open_tip"))
+        self.whole.clicked.connect(lambda: main_window(self)._kibo_shell.do(Press("", "see_page", "map")))
+        self.whole.hide()
+        corner = QVBoxLayout(self.canvas)
+        corner.setContentsMargins(10, 10, 10, 10)
+        corner.addWidget(self.whole, 0, Qt.AlignTop | Qt.AlignRight)
+        self.canvas.whole = self.whole
+        self._looked = None                                 # 「每天刷新」里点「看在哪」把地图挪开了：(为了看哪一样, 挪开以前的样子)
+        self._lit = None                                    # 为了看蛋替他打开的：原来（看过的地方, 蛋）各开没开。没替他开过是 None
+        self.below = QWidget()
+        low = QVBoxLayout(self.below)
+        low.setContentsMargins(0, 0, 0, 0)
+        low.setSpacing(5)
+        map_column.addWidget(self.below)
         self.swept_bar = SweptBar(self.swept)
         self.swept_bar.opened.connect(self._open_swept)
         self.egg_toggle = EggToggle(self.canvas.eggs)
+        self.egg_toggle.toggled.connect(lambda _on: setattr(self, "_lit", None))        # 同 _toggle_swept
         self.egg_go = EggGo(self.canvas.eggs, lambda which: open_door(self, which))
         for button in (self.egg_toggle, self.egg_go):
             self.swept_bar.layout().addWidget(button)
             button.refresh()
             self.swept.changed.connect(button.refresh)
         self.swept_bar.layout().addWidget(Pill(t("label.tap"), "warning"))        # 说的是它左边的「去捡蛋」
-        map_column.addWidget(self.swept_bar)
+        low.addWidget(self.swept_bar)
         self.line_bar = LineBar(self.line)
         self.line_bar.opened.connect(lambda: self._open_page(3))
-        map_column.addWidget(self.line_bar)
+        low.addWidget(self.line_bar)
         self.legend = _ElidedLine("", "caption")
-        map_column.addWidget(self.legend)
+        low.addWidget(self.legend)
         self.hint_toggle = Button("")
         self.hint_toggle.setCheckable(True)
         self.hint_toggle.setChecked(True)
@@ -1020,7 +1049,7 @@ class MapTab(CustomTab):
         self.hint_row = _toolbar_group(self.hint_toggle, self.hint_next)
         self.hint_row.hide()
         self._hint_id = None
-        map_column.addWidget(self.hint_row)
+        low.addWidget(self.hint_row)
         layout.addWidget(self.map_area, 1)
         self.layers = Card(look="inset")
         panel = QVBoxLayout(self.layers)
@@ -1189,16 +1218,37 @@ class MapTab(CustomTab):
                 notice.present(self, None)
         self.canvas.dispose()
 
+    def sit_beside(self, on):
+        """摆到别的页旁边（首页、每天刷新、反复打奇波），或者回到自己那一页、自己的小窗。旁边的只剩一张地图：看哪张图、看到哪、开着哪些图层都不动。
+        台面摆位置以前叫（bench.Panel.snug），所以换页时不会先闪一下工具条。"""
+        if on == self.beside:
+            return
+        self.beside = on
+        if on:
+            self.finish_preview(returning=True)             # 「返回」「结束预览」都收起来了，不能还停在预览里
+            self.draw_route.setChecked(False)               # 画好的留着
+        for part in (self.tools, self.below):
+            part.setVisible(not on)
+        self.layers.setVisible(self.layers_button.isChecked() and not on)
+        self.find_key.setEnabled(not on)
+        if on:
+            self.map_area.layout().insertWidget(0, self.special_notice)         # 特殊奇波的提醒照样要看得到
+        else:
+            self.tools.layout().addWidget(self.special_notice)
+        self.whole.setVisible(on)
+        self.whole.raise_()                                 # 立体地图是盖在上面的
+        self._fit_panel()
+
     def _fit_panel(self):
         narrow = self.viewport().width() < NARROW
         self.layers.setMaximumWidth(16777215 if narrow else 348)     # 上面那一排五个按钮刚好放得下
         self.layers.setMinimumWidth(0 if narrow else 348)
-        self.map_area.setVisible(not (narrow and self.layers_button.isChecked()))
+        self.map_area.setVisible(self.beside or not (narrow and self.layers_button.isChecked()))
         self._sync_strips()
 
     def _sync_strips(self):
         """地图上面那两条，说的都是平面地图上画着的。「宝箱」那一条窄窗口才要：宽的时候右边那一页上都有。"""
-        flat = not self.relief_button.isChecked()
+        flat = not self.relief_button.isChecked() and not self.beside
         for bar, name, on in ((self.day_bar, "flat", flat), (self.chest_bar, "here", flat and self.viewport().width() < NARROW)):
             if getattr(bar, name) != on:
                 setattr(bar, name, on)
@@ -1212,14 +1262,14 @@ class MapTab(CustomTab):
         self.search.selectAll()
 
     def _toggle_panel(self, enabled):
-        self.layers.setVisible(enabled)
+        self.layers.setVisible(enabled and not self.beside)
         self._fit_panel()
         self._sync_view()
         if enabled:
             self.canvas.ensure_region()
             self._sync_view()
             self._refresh_results()
-            if self.panel_pages.currentIndex() == 0:
+            if self.panel_pages.currentIndex() == 0 and not self.beside:
                 self.search.setFocus()
 
     def _show_map(self):
@@ -1227,6 +1277,7 @@ class MapTab(CustomTab):
             self.layers_button.setChecked(False)
 
     def _toggle_swept(self, enabled):
+        self._lit = None                                    # 他自己动过，就照他的
         self.swept.on = enabled
         self._sync_view()
         self.canvas.update()
@@ -1328,6 +1379,7 @@ class MapTab(CustomTab):
 
     def _turn_back(self):
         """他要回到自己那里：上面替他翻的图，先翻回他原来选的，不然「自动」丢了，地图不再跟着人换图。"""
+        self._looked = None
         if self._turned is None or self._preview is not None:
             return
         (region,), self._turned = self._turned, None
@@ -1339,11 +1391,60 @@ class MapTab(CustomTab):
 
     def show_day_chests(self, region):
         """「每天刷新」里点了「看在哪」：翻到这张图，画出来，一处不落都看得见。"""
-        self._turn_to(region)
+        self._look_for(CHEST, region)
         self.chests.choose(on=False)                        # 只画这一种，同 open_chests
         self.day_chests.draw(True)
-        self.layers_button.setChecked(False)
         QTimer.singleShot(0, self, lambda: self._frame([spot for spot, _sign, _why in self.day_chests.rows.values()]))
+
+    def show_eggs(self, region):
+        """「每天刷新」里捡蛋那一块的「看在哪」，同上。"""
+        self._look_for(EGG, region)
+        was = self.swept_switch.isChecked(), self.egg_toggle.isChecked()
+        lit = self._lit or (None if all(was) else was)
+        self.swept_switch.setChecked(True)                  # 关着它，蛋也不画
+        self.egg_toggle.setChecked(True)
+        self._lit = lit
+        QTimer.singleShot(0, self, lambda: self._frame(self.canvas.eggs.nests()))
+
+    def _look_for(self, kind, region):
+        canvas = self.canvas
+        self.finish_preview()                               # 要记的是预览以前的样子
+        was = (self._looked[1] if self._looked and self._put_up(self._looked[0]) else        # 接着看另一样、另一张：还是头一回挪开以前的。中间收起来过的重新记
+               (self.region_box.currentData(), self._turned, canvas.region, canvas.center, canvas.zoom, canvas.follow))
+        self._turn_to(region)
+        self._looked = kind, was
+        if not self.beside:                                 # 摆在旁边的本来就收着，回到「地图」页还要开着
+            self.layers_button.setChecked(False)
+
+    def hide_day(self, kind):
+        """「每天刷新」里点了「不画了」。地图是为了看它挪开的，照原来的样子还回去：哪张图、看到哪、多大、跟不跟着人。替他打开的图层也关回去。"""
+        canvas, looked = self.canvas, self._looked
+        if kind == CHEST:
+            self.day_chests.draw(False)
+        else:
+            swept, eggs = self._lit or (True, False)
+            self.swept_switch.setChecked(swept)
+            self.egg_toggle.setChecked(eggs)
+            self._lit = None
+        if looked and looked[0] == kind:
+            box, turned, region, center, zoom, follow = looked[1]
+            self._turned = (box,)
+            self._turn_back()
+            self._turned, canvas._cache_key, canvas._drag = turned, None, None
+            canvas.region, canvas.center, canvas.zoom, canvas.follow = region, center, zoom, follow
+            canvas.on_frame()                               # 原来就跟着人、现在认得出他在哪的，挪到他那里
+            self._sync_view()
+            self._refresh_results()
+
+    def _put_up(self, kind):
+        return self.day_chests.on if kind == CHEST else self.swept.on and self.canvas.eggs.on
+
+    def shown(self):
+        """现在是哪张图、为了看哪一样挪开的（没有是空的）、点「看在哪」画上去的有哪几样。「每天刷新」照它写「看在哪」「看另一张」「不画了」。
+        蛋平时就画着，他点过「看在哪」的才算。"""
+        looked = self._looked[0] if self._looked else ""
+        asked = [] if self.relief_button.isChecked() else [kind for kind in (CHEST, EGG) if self._put_up(kind) and (kind == CHEST or looked == EGG or self._lit)]
+        return self.canvas.region, looked if looked in asked else "", tuple(asked)
 
     def _frame(self, spots):
         """这几处一处不落都看得见。刚翻到这一页，图多大要等摆好了才知道，所以隔一拍才叫。窗口矮的时候，滚轮能缩到的最小还是放不下，这里可以更小。"""
@@ -1553,6 +1654,7 @@ class MapTab(CustomTab):
                 or route is None and getattr(self.canvas.selected_point, "category", None) in ("kiboHabitat", "eggNest"))
 
     def _set_public(self, enabled):
+        self._looked = None                                 # 离线看图没有「自动」那一项，记着的还不回去
         self.canvas.set_public(enabled)
         if not enabled:
             self._drawing_on_atlas = False
@@ -2044,7 +2146,7 @@ class MapTab(CustomTab):
             if not uses_child_session():
                 return False, "请先连接原生 PC 子会话"
             if service.worker is not None and service._child_session is not True:
-                return False, "大地图正在使用其它采集来源"
+                return False, "「地图」正在使用其它采集来源"
             self._ensure_running(native_only=True)
         with service._lock:
             worker = service.worker
@@ -2054,7 +2156,7 @@ class MapTab(CustomTab):
                 return False, "请先连接原生 PC 子会话"
             if (worker.stop.is_set() or worker.failed.is_set() or worker.special_kibo_failed
                     or not worker.special_kibo_enabled or not self.timer.isActive()):
-                return False, "识别不可用，请在大地图检查定位"
+                return False, "识别不可用，请在「地图」检查定位"
             if not service._check_day():
                 return False, "系统时间异常，请核对北京时间"
             alerts = service.special_alerts
@@ -2254,7 +2356,7 @@ class MapTab(CustomTab):
         self._refresh_results()
 
     def _region_changed(self, _):
-        self._turned = None  # 他自己选的
+        self._turned = self._looked = None  # 他自己选的
         self._region_notice = ("", 0.)
         if self._preview is not None:
             return
@@ -2335,7 +2437,7 @@ class MapTab(CustomTab):
     def _on_event(self, event, payload):
         if event == "auto_region":
             # 服务已放开与落点冲突的区域限制；同步选择框，避免再发送一次区域切换。
-            self._turned = None
+            self._turned = self._looked = None
             if isinstance(self._preview, tuple):
                 self._preview = (*self._preview[:6], 0, *self._preview[7:])
             else:
@@ -2356,7 +2458,7 @@ class MapTab(CustomTab):
         elif event == "frame":
             if (self._track is not None or self._daily is not None) and self.isVisible():
                 self._preview_location()
-            self.canvas.on_frame()
+            self.canvas.on_frame(self.beside)
         elif event == "maps":
             self.canvas._cache_key = None
             self.canvas.update()

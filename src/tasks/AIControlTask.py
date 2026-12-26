@@ -18,6 +18,7 @@ from src.kibo import account, ai_control as protocol, camera_rate, kicked
 from src.kibo.game_locale import LocaleOCR, observe_boxes
 from src.kibo.camera import FRAME_S, pieces, push_view
 from src.kibo.camera_pitch import view_of
+from src.kibo.run_recorder import keep_newest
 from src.kibo.camera_agent import ChildInputAway, ChildInputError, ChildInputLost, OwnInput, his_keys, tap_seconds, VERSION
 
 RISK = "我已了解键鼠模拟的封号风险"
@@ -550,6 +551,7 @@ class AIControlMixin(LocaleOCR):
         if not success:
             raise ValueError("截图编码失败")
         path.write_bytes(png.tobytes())
+        keep_newest(self.directory, r"shot_\d+\.png", 200, 500 << 20, young=600)          # 刚给出去的，AI 可能还没打开
         h, w = crop.shape[:2]
         return f"{path} {w}x{h}", {"path": str(path), "width": w, "height": h}
 

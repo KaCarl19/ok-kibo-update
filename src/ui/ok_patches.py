@@ -791,6 +791,30 @@ def use_our_agent():
     child_logon.follow(host.project_dir(), launcher)
 
 
+def ocr_threads(cores=None):
+    """识字用几个线程：4 个；逻辑核不到 8 个的取一半，给游戏留着。"""
+    cores = cores or os.cpu_count() or 8
+    return 4 if cores >= 8 else max(1, cores // 2)
+
+
+def ocr_on_few_threads():
+    """识字引擎编译的时候告诉它只用几个线程。不说的话它按大核的个数来，每个线程都要自己一块内存。
+    只管 onnxocr 编的那两个模型（认得出是它：只有它写这一项），别的用 openvino 的不碰。"""
+    from functools import wraps
+    import openvino
+    original = openvino.Core.compile_model
+    if getattr(original, "_kibo_patched", False):
+        return
+
+    @wraps(original)
+    def compile_model(self, model, device_name=None, config=None, **more):
+        if device_name == "CPU" and "CPU_RUNTIME_CACHE_CAPACITY" in (config or {}):
+            config = {"INFERENCE_NUM_THREADS": ocr_threads(), **config}
+        return original(self, model, device_name, config, **more)
+    compile_model._kibo_patched = True
+    openvino.Core.compile_model = compile_model
+
+
 def ocr_gives_memory_back():
     """识字引擎歇下来以后把内存还给系统（ocr_rest）。"""
     from functools import wraps
@@ -802,12 +826,132 @@ def ocr_gives_memory_back():
 
     @wraps(original)
     def create(self, name):
+        try:                                # 在这里才改：早了会替所有人把识字引擎先装进来
+            ocr_on_few_threads()
+        except Exception:                   # 少省一点内存，不能影响认字
+            logging.getLogger("ok.kibo.ocr").warning("识字的线程数没改成", exc_info=True)
         return ocr_rest.watch(original(self, name))
     create._kibo_patched = True
     TaskExecutor._create_ocr_lib = create
 
 
+def bitblt_lets_others_run():
+    """BitBlt 截图时把整屏搬出来那一句（pywin32 的 GetBitmapBits）一直攥着 Python 的锁，4K 一张要让整个软件停十几毫秒。
+    换成 ctypes 叫同一个系统函数，它会放锁，搬出来的逐字节一样。别的照框架原来的做，约定见 docs/spec/ui-shell.md「不让界面卡」。"""
+    import ctypes
+    import numpy as np
+    from ok.device.capture_methods import bitblt, bitblt_utils as utils
+    win32gui, win32ui = utils.win32gui, utils.win32ui
+    gdi = ctypes.WinDLL("gdi32")
+    gdi.GetBitmapBits.argtypes = ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p
+
+    def capture_by_bitblt(context, hwnd, width, height, x, y, render_full_content):
+        if min(hwnd, width, height) <= 0:
+            utils.logger.error(f"截图的窗口或大小不对：hwnd={hwnd}, w={width}, h={height}")
+            return None
+        try:
+            if (context.last_hwnd, context.last_width, context.last_height) != (hwnd, width, height):
+                if context.last_hwnd > 0:
+                    utils.clean_up_bitblt(context)
+                context.last_hwnd = hwnd                        # 先记下，中途出错才还得掉 window_dc
+                context.window_dc = win32gui.GetWindowDC(hwnd)
+                context.dc_object = win32ui.CreateDCFromHandle(context.window_dc)
+                context.compatible_dc = context.dc_object.CreateCompatibleDC()
+                context.bitmap = win32ui.CreateBitmap()
+                context.bitmap.CreateCompatibleBitmap(context.dc_object, width, height)
+                context.last_width, context.last_height = width, height
+            if render_full_content:
+                ctypes.windll.user32.PrintWindow(hwnd, context.dc_object.GetSafeHdc(), utils.PW_RENDERFULLCONTENT)
+            context.compatible_dc.SelectObject(context.bitmap)
+            context.compatible_dc.BitBlt((0, 0), (width, height), context.dc_object, (x, y), utils.win32con.SRCCOPY)
+            image = np.empty((height, width, utils.BGRA_CHANNEL_COUNT), np.uint8)       # 每张新开：上一张可能还有人在看
+            if gdi.GetBitmapBits(int(context.bitmap.GetHandle()), image.nbytes, image.ctypes.data) != image.nbytes:
+                raise OSError("画面没取全")
+            return image
+        except Exception as error:
+            utils.logger.warning(f"BitBlt 截图出错：{error}")
+            utils.clean_up_bitblt(context)
+            return None
+
+    bitblt.capture_by_bitblt = utils.capture_by_bitblt = capture_by_bitblt
+
+
+def touch_guards_sleep():
+    """框架给每个能用手指滑的页面装一个管整个软件的过滤器，滑完那一下不当成点击。它是 Python 写的，每个控件的每个事件都要过一遍，后台一忙，点一页就要等几百回锁。
+    只有手指在滑的时候才用得上：开始滑时装上，松了手、停稳了就卸下。"""
+    from PySide6.QtWidgets import QApplication, QScroller
+    from shiboken6 import isValid
+    from ok.ui.qt.util import touch_scroll
+    guard = touch_scroll._TouchScrollClickGuard
+    moved, sift = guard._on_state_changed, guard.eventFilter
+
+    def _on_state_changed(self, state):
+        moved(self, state)
+        if self.dragged:
+            QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        eaten = sift(self, obj, event)
+        if not self.dragged and isValid(self.scroller) and self.scroller.state() == QScroller.State.Inactive:
+            QApplication.instance().removeEventFilter(self)
+        return eaten
+
+    guard._on_state_changed, guard.eventFilter = _on_state_changed, eventFilter
+
+
+def mica_waits_for_the_drag():
+    """默认背景（亚克力）的底子是照着桌面壁纸画的，框架每挪一步就把它整个重画一遍。改成停手 0.15 秒再画一次。"""
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QWidget
+    from ok.ui.qt.kit.window import KitWindow
+
+    def _mica_redraw(self):
+        self.update(self._mica_region())
+
+    def moveEvent(self, event):
+        QWidget.moveEvent(self, event)
+        if self._draws_mica():
+            if getattr(self, "_mica_timer", None) is None:
+                self._mica_timer = QTimer(self, singleShot=True, interval=150)      # 窗口没了它跟着没
+                self._mica_timer.timeout.connect(self._mica_redraw)
+            self._mica_timer.start()
+
+    KitWindow._mica_redraw, KitWindow.moveEvent = _mica_redraw, moveEvent
+
+
+def window_never_waits_for_the_helper():
+    """后台桌面里的游戏开没开、多大，框架每次都现问那边的助手：没连上一问干等两秒，助手卡住了最多十五秒。界面线程每半秒看一次，
+    后台桌面刚连上的十几秒里窗口就一直动不了（2026-12-26 实机量到，一卡 1 到 4 秒）。界面线程只拿上回问到的，过期了叫别的线程去问；别的线程照旧现问。"""
+    from threading import Thread, current_thread, main_thread
+    from ok.device.capture_methods import child_session
+    Window = child_session.ChildSessionWindow
+    ask = Window.info
+    if getattr(ask, "_kibo_patched", False):
+        return
+
+    def info(self, refresh=False):
+        if current_thread() is not main_thread():
+            return ask(self, refresh)
+        if (refresh or time.monotonic() - self._info_time > child_session.INFO_TTL) and not self.__dict__.get("_kibo_asking"):
+            self._kibo_asking = True
+
+            def go():
+                try:
+                    ask(self, True)
+                finally:
+                    self._kibo_asking = False
+            try:
+                Thread(target=go, name="kibo-ask-helper", daemon=True).start()
+            except RuntimeError:                # 软件正在退
+                self._kibo_asking = False
+        return self._info
+
+    info._kibo_patched = True
+    Window.info = info
+
+
 def apply():
+    window_never_waits_for_the_helper()
     our_errors_reach_the_log()
     ocr_gives_memory_back()
     broken_settings_are_kept()
@@ -820,6 +964,7 @@ def apply():
     number_box_commits_while_typing()
     no_desktop_shortcut_by_default()
     old_boxes_stay_off_new_pictures()
+    bitblt_lets_others_run()
     from functools import wraps
     try:  # 网页版/无界面入口也会导入 src.config：没有 Qt 任务页就不打这个补丁
         from PySide6.QtWidgets import QApplication, QAbstractSpinBox
@@ -832,6 +977,8 @@ def apply():
     from src.ui import app_icons
     app_icons.install()
     small_boxes_follow_the_theme()
+    touch_guards_sleep()
+    mica_waits_for_the_drag()
     remember_if_the_hotkey_works(run_bar)
     install_theme_defaults(MainWindow, ui_config)
     install_start_page(MainWindow)

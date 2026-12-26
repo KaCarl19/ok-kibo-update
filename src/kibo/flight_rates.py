@@ -46,6 +46,7 @@ class FlightRates:
         self.sure = False             # 类别是这一趟亲眼认的，不是从文件里读来的上一趟
         self.pitch = 0.               # 镜头低头多少度
         self.seen = 0                 # 读数一共确认过多少次速度
+        self.starts = 0               # 从最低一档重新起步过几次
         self.store = Path(store) if store else None
         self._recent = deque(maxlen=10)
         last = self._read().get("last")
@@ -76,6 +77,7 @@ class FlightRates:
     def fresh_start(self):
         """传送、重新骑乘：坐骑从最低一档速度起步，之前的读数不能再用。"""
         self._recent.clear()
+        self.starts += 1
 
     def learn_level(self, reading):
         """飞行中的读数。最近 10 次里同一个值出现 3 次才采信。"""
@@ -143,6 +145,29 @@ class FlightRates:
     def seconds(self, direction, metres, forward, rest=False):
         """平飞中要升降 metres 米该按多久。rest：停稳了才按的。"""
         return motion.seconds_for(self.model, self.pitch, self.cap, direction, metres, forward, rest)
+
+
+STEADY_S = 15            # 平飞读数在同一档上这么多秒没变，才算加速到头。中间那几档，跑整张图的 4 趟里最多停 9 秒
+
+
+class Pace:
+    """这一趟骑的这只加速到头以后飞多快。一秒叫一次 feed。"""
+
+    def __init__(self):
+        self.best = 0.
+        self._stretch, self._seen, self._held = None, 0, 0
+
+    def feed(self, level, seen, starts):
+        """都照抄 FlightRates 的。又有了更快的稳定速度，返回它，不然是 None。停着的时候 seen 不涨，不算在里面。
+        重新骑上又从最低一档起步，几段短飞行不能加在一起，不然最低那一档就当成它的速度了。"""
+        fresh, self._seen = seen != self._seen, seen
+        if self._stretch != (level, starts):
+            self._stretch, self._held = (level, starts), 0
+        self._held += fresh
+        if not level or level <= self.best or self._held < STEADY_S:
+            return None
+        self.best = level
+        return level
 
 
 FLY_LEAST_CM = 500       # 停下来往上升时，会飞的坐骑读数最慢也有 550；比这还慢就是没往上飞

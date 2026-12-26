@@ -633,7 +633,7 @@ def kept() -> Keeper | None:
 def entered(sleep=time.sleep) -> None:
     """刚进大世界叫一声：可能是用另一个号登进去的，认准了再往下走。飞到一半掉线重开的不问，那一趟从头到尾算开始时的那个号。"""
     from src.kibo import swept
-    if _keeper is not None and swept.live() is None:
+    if _keeper is not None and swept.flying() is None:
         _keeper.meet(sleep, again=True)
 
 

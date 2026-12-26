@@ -1,8 +1,8 @@
 import os
 
 # 识字引擎每见到一种大小的图就现编一批代码，底下的算子库默认攒着 1024 份，读上几十种大小就占掉将近 1 GB。
-# 减到 512 份，常看的那些画面照样装得下，不用重编；认出来的字一个不变。约定见 docs/spec/memory.md。
-os.environ.setdefault("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "512")
+# 减到 256 份，常看的那些画面照样装得下，不用重编；认出来的字一个不变。约定见 docs/spec/memory.md。
+os.environ.setdefault("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "256")
 
 # 识字引擎 OpenVINO 自带一个统计，每次打开软件都往谷歌发一条，没问过用户。当它没装，引擎自己会换成空的，识字不受影响。
 import sys
@@ -38,7 +38,7 @@ def launcher_for(path):
     return str(found) if found else None
 
 
-version = "v1.2.3"
+version = "v1.2.4"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {

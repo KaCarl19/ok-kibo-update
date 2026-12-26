@@ -172,7 +172,7 @@ def _unread(desk, what):
 def _not_looking(desk):
     can = [name for name in desk.actions if name in guard.WHOLE]
     return _no("软件没有在看游戏，不知道现在是什么情况。" + (f"现在可以：{'、'.join(can)}，会自己打开游戏。" if can else "")
-               + "要看位置，请用户打开游戏，再点开一次「大地图」页。", "no_live")
+               + "要看位置，请用户打开游戏，再点开一次「地图」页。", "no_live")
 
 
 def _state(desk, detail):

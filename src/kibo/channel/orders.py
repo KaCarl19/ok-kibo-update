@@ -132,7 +132,7 @@ class Orders:
             return _no(f"没有「{region}」这张图。能捡的是：新芽山谷、弗利斯城邦、两图都跑。", "not_found")
         known = sum(self._nests(code) for code, one in goto.REGIONS.items() if name in (one, BOTH))
         if not known:                                           # 一个都不知道，去了也是白开一趟游戏
-            return _no(f"还不知道{'' if name == BOTH else name}哪里有蛋：先跑一趟图，路过时会认出来。", "no_data")
+            return _no(f"还不知道{'' if name == BOTH else name}哪里有蛋：先跑一趟图，路过时会认出来。「地图」上要是画着蛋，那几个是软件去不了的，要用户自己去捡。", "no_data")
         return self._set_off("fetch_eggs", name) or _begun(
             f"开始捡蛋了，{'两张图' if name == BOTH else name}知道有蛋的有 {known} 处，大约 {max(1, round(known * EGG_MIN))} 分钟。{SEE}")
 

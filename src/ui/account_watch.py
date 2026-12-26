@@ -87,12 +87,12 @@ class Watch(QObject):
         return service is not None and service.state().located
 
     def working(self) -> bool:
-        """正在跑图、正在做作业。AI 通道一直开着，不算在做事。"""
+        """正在跑图、正在做作业。AI 通道一直开着，不算在做事；开着「帮我盯着」自己玩也不算，那时正要认得出换了号。"""
         from src.kibo import swept
         from src.ui.ok_patches import _in_use
         channel = self.window.executor.get_task_by_class_name("AIControlTask")
         errand = getattr(channel, "errand", None)
-        return errand is not None and errand.report is None or swept.live() is not None or _in_use(self.window.executor, besides=channel)
+        return errand is not None and errand.report is None or swept.flying() is not None or _in_use(self.window.executor, besides=channel)
 
     def clash(self) -> None:
         """作业做到一半，才看清是另一个号：叫它停下，不然会记到上一个号名下。停了以后这边接着就换。"""

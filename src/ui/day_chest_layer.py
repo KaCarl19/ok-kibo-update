@@ -28,7 +28,7 @@ MARKS = {LEFT: ("", "", "#FFD167", 1., 1.), THERE: ("有", "#15803D", "#4ADE80",
          "opened": ("✓", "#15803D", "", .6, .85), "none": ("无", "#4B5563", "", .6, .85), "mimic": ("怪", "#B42318", "", .6, .85), OVER: ("齐", "#4B5563", "", .6, .85),
          SHUT: ("×", "#4B5563", "", .4, .75)}
 SAYS = {SEEN: "daily.spot_seen", OPENED: "daily.spot_opened", NONE: "daily.spot_none", MIMIC: "daily.spot_mimic", UNSURE: "daily.spot_unsure", FAILED: "daily.spot_failed"}
-WHYS = {"在首领的领地里": "daily.shut_boss", "在禁飞区里": "daily.shut_zone", "在山洞里": "daily.shut_cave", "头顶有东西盖着，从上面下不去": "daily.shut_roof",
+WHYS = {"在首领的领地里": "daily.shut_boss", "在禁飞区里": "daily.shut_zone", "在山洞里，从旁边也飞不进去": "daily.shut_cave", "头顶有东西盖着，从旁边也飞不进去": "daily.shut_roof",
         "旁边没有落脚的地方": "daily.shut_foot", "像是裹在石头里，要先看过画面": "daily.shut_stone"}          # 随包文件里写的 → 说给人听的
 
 
