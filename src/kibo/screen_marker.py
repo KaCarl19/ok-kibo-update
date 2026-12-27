@@ -11,6 +11,7 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from . import game_version
 from .look_down import RIM
 
 OVAL = 1.04
@@ -105,7 +106,9 @@ def _digits():
 
 def _metres(frame, seen):
     """十位、个位各在图标底下固定的一格里，一格一格比。底色亮的时候，照笔画切开来认会丢掉一位：15 读成 1，17 读成 10。
-    十米以内游戏不画这个标记，所以只有两位数。"""
+    十米以内游戏不画这个标记，所以只有两位数。日服的字不一样，不读。"""
+    if game_version.odd_digits():
+        return None
     number = 0
     for n in range(2) if DIGITS.exists() else ():
         x, y = seen.x + seen.text[0] + n * NEXT, seen.y + seen.text[1]

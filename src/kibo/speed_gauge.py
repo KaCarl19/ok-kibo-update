@@ -13,6 +13,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from src.kibo import game_version
+
 TEXT_BGR = (159, 209, 73)   # 游戏里这个数字是不透明的纯色（无损画面 18 张、5185 个像素里 95% 正好是它）
 _GLYPH_W, _GLYPH_H = 10, 14
 _INK_MIN = .42              # 离纯色这么近才算笔画（1 = 纯色，边缘抗锯齿约 0.2–0.9）
@@ -33,16 +35,32 @@ _GLYPHS = {
 }
 
 
-def _templates():
+# 日服的数字是圆体。照同一种字体画的，拿日服真画面里的 613 核过（2026-12-27）
+_ROUND = {
+    "0": (0.64, "00357752000487557830187200287149400005936920000395781000029678100002867810000286781000029669200003954940000593187200287104875578300035775200"),
+    "1": (0.36, "00000025550000136876223458897645677889762222247976000002697600000269760000026976000002697600000269760000026976000002697600000269760000014754"),
+    "2": (0.64, "00367764100487556861287200159459400002973620000287010000049600000038830000158730000368620001487410001586200000488300000069966666644777777774"),
+    "3": (0.62, "01367763100586557850286100278238300006931310000692000011385100016787100000235861000000049533000001876710000287495100159516865568610146776410"),
+    "4": (0.65, "00000376100000279820000157882000035278200026216820005400682003610068202620006820561112783167666689742444458963000001682000000068200000004610"),
+    "5": (0.64, "02677777610686666651076100000018500000001841221000286677752039853368711520000595000000028711000001875610000396595100169416865578510146776310"),
+    "6": (0.62, "00257764100277556872178300148439500001425930011000793367641079764478617961001695793000029769200002874930000396286100169403875568610025776410"),
+    "7": (0.64, "57777777744666666896000000177200000058300000038400000017610000005830000002860000000593000000177100000039600000005930000000792000000066100000"),
+    "8": (0.62, "01367763100586556850287100178239500005932860000682047422474001798897202784224872594000049678200001877920000287495100159416865568610146776410"),
+    "9": (0.64, "01467752001686557730495100277179200004937820000395792000049659500017961686446796014676339600011004942410000682484000386117865687200146764200"),
+}
+_ROUND_INK, _ROUND_MIN, _ROUND_GAP = .30, .70, .08         # 笔画细、颜色淡；认得又比国服严一级，见 read_speed 里的 odd
+
+
+def _templates(glyphs):
     names, rows, ratios = [], [], []
-    for name, (ratio, text) in _GLYPHS.items():
+    for name, (ratio, text) in glyphs.items():
         v = np.array([int(c) for c in text], np.float32)
         v -= v.mean()
         names.append(name); rows.append(v / np.linalg.norm(v)); ratios.append(ratio)
     return names, np.stack(rows), np.array(ratios, np.float32)
 
 
-_NAMES, _TEMPLATES, _RATIOS = _templates()
+_HOME, _JAPAN = (*_templates(_GLYPHS), _MATCH_MIN, _MATCH_GAP), (*_templates(_ROUND), _ROUND_MIN, _ROUND_GAP)
 
 # 以画面高度为单位、相对画面水平中心的取样框（1920×1080 实测：图标约在 x=1095、数字 1120–1170、y≈795）
 BOX_X = (.085, .29)
@@ -93,8 +111,9 @@ def speed_digits(frame):
     return len(digits)
 
 
-def _digit(ink):
+def _digit(ink, known=_HOME):
     """单个数字的笔画（0–1）→ (字符, 相似度)。认不准返回 None。"""
+    names, templates, ratios, sure, gap = known
     h, w = ink.shape
     v = cv2.resize(ink, (_GLYPH_W, _GLYPH_H), interpolation=cv2.INTER_AREA if h >= _GLYPH_H else cv2.INTER_LINEAR)
     v = v.astype(np.float32).ravel()
@@ -103,16 +122,16 @@ def _digit(ink):
     if norm < 1e-3:
         return None
     # 宽高比差得多的先扣分：把很窄的 1 拉宽后容易和别的字像
-    scores = _TEMPLATES @ (v / norm) - np.clip(np.abs(_RATIOS - w / h) - .12, 0, None) * 1.5
+    scores = templates @ (v / norm) - np.clip(np.abs(ratios - w / h) - .12, 0, None) * 1.5
     order = np.argsort(-scores)
     best, second = float(scores[order[0]]), float(scores[order[1]])
-    if best < _MATCH_MIN or best - second < _MATCH_GAP:
+    if best < sure or best - second < gap:
         return None
-    return _NAMES[order[0]], best
+    return names[order[0]], best
 
 
 def read_speed(frame):
-    """坐骑速度读数（厘米/秒）。没有读数、被挡住或有一位认不准都返回 None，不猜。"""
+    """坐骑速度读数（厘米/秒）。没有读数、被挡住、有一位认不准都返回 None，不猜。"""
     if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 600 or frame.shape[2] < 3:
         return None
     h, w = frame.shape[:2]
@@ -126,25 +145,32 @@ def read_speed(frame):
         crop = cv2.resize(crop, (92, 31), interpolation=cv2.INTER_AREA if k > 1 else cv2.INTER_CUBIC)
     far = np.abs(crop.astype(np.int16) - np.array(TEXT_BGR, np.int16)).max(axis=2)
     ink = np.clip(1 - far / 90., 0, 1).astype(np.float32)
-    n, _, stats, _ = cv2.connectedComponentsWithStats((ink >= _INK_MIN).astype(np.uint8), connectivity=8)
+    odd = game_version.odd_digits()         # 日服
+    faint, reach, rest = (_ROUND_INK, 11, ink.copy()) if odd else (_INK_MIN, 8, None)         # 每个数字占的一样宽，「1」两边空得多：照国服那样隔 8 就算完，1171 会只读出 1
+    n, _, stats, _ = cv2.connectedComponentsWithStats((ink >= faint).astype(np.uint8), connectivity=8)
     spots = sorted((int(x), int(y), int(bw), int(bh)) for x, y, bw, bh, area in stats[1:n] if bh >= 10 and area >= 10)
     text, right = "", None
     for x, y, bw, bh in spots:
-        if right is not None and x - right > 8:
+        if right is not None and x - right > reach:
             break  # 数字之间挨得很近；隔得远的是背景
         if bh > 18 or bw > 15 or abs(y + bh / 2 - 15) > 4:
             return None  # 和背景连成一片、偏行：不猜
         if right is None and not _FIRST_X[0] <= x <= _FIRST_X[1]:
             return None  # 第一位不在固定位置：前面的数字被挡住了
-        found = _digit(ink[y:y + bh, x:x + bw])
-        if found is None:
+        found = _digit(ink[y:y + bh, x:x + bw], _JAPAN if odd else _HOME)
+        if found is None or odd and found[0] == "1" and bw > 6:            # 淡得只剩一点左半边的「4」，会当成一个很宽的「1」，42 读成 12
             return None
         text += found[0]
         right = x + bw
+        if odd:
+            rest[max(0, y - 1):y + bh + 1, x - 1:right + 1] = 0
     if not text or len(text) > 4:
         return None
+    # 日服：字断了一截、丢了一位，都会留下几个有颜色的像素。只认出「1」的也不算：字太淡时 1189 只剩头一竖看得见
+    if odd and (set(text) == {"1"} or float((rest[5:26, max(0, spots[0][0] - 4):right + reach + 4] >= .15).sum()) > 1):
+        return None
     # 后面紧跟着还有像笔画的东西：有一位没认出来，整个数字不可信（宁可不读，不能把 933 读成 93）
-    if float((ink[6:24, right:right + 10] >= _INK_MIN * .6).sum()) > 6:
+    if float((ink[6:24, right:right + reach + 2] >= faint * .6).sum()) > 6:
         return None
     return int(text)
 

@@ -9960,6 +9960,9 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         result = super().fix_texts(detected_boxes)
         if "_feedback_sessions" in vars(self) and getattr(self, "_game_lang", None) in game_locale.SERVERS:
             self._feedback_session(self._game_lang)
+            if vars(self).get("_met_home"):         # 半路当成过国服，又认回来了：记着的也要换回来，数字照它读
+                self._met_home = False
+                _met(self._game_lang)
         return result
 
     def _feedback_session(self, lang):

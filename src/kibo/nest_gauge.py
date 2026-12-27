@@ -17,7 +17,7 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from src.kibo import game_data
+from src.kibo import game_data, game_version
 
 # ---- 认图标、读数字。尺寸都按 1080p 的像素写，别的分辨率按高度换算 ----
 OVAL = .325              # 图标只出现在以画面中心为中心的椭圆里，半轴是宽、高的这么多倍；贴边的就停在椭圆上
@@ -184,7 +184,9 @@ def _alike(a, b):
 
 def _metres(frame, x, y, k):
     """图标下面写着多少米。数字相对图标的位置是固定的，直接拿 0 到 199 的整串去比（蛋就在脚下时写的是 0，原来没有它，会认成 8）；不够像、分不出高下都返回 None。
-    取三个通道里最暗的：字是纯白的，彩色背景在这上面都会变暗。"""
+    取三个通道里最暗的：字是纯白的，彩色背景在这上面都会变暗。日服的字不一样，不读。"""
+    if game_version.odd_digits():
+        return None
     n, w, h, banks = _words(k)
     left, top = round((x + _TEXT[0] * k) * n), round((y + _TEXT[1] * k) * n)
     score, first = np.full(TOP_M + 1, -1., np.float32), None

@@ -62,6 +62,13 @@ def server():
     return chosen() or _servers()[0]
 
 
+def odd_digits():
+    """现在玩的服，游戏里的数字是不是另一种字体。日服是圆体，拿国服的样子去认，速度 923 会读成 28：人明明在往上飞，被当成按了没动，
+    到处传送，最后说坐骑不会飞（玩家 2026-12-27）。速度有日服自己的样板（speed_gauge）；蛋和特殊奇波离多远没有真画面可核，当看不清，不猜。
+    繁中服的字和国服差不多，照旧。"""
+    return server() == "ja"
+
+
 def chosen():
     """他在设置里选的是哪个服，自动认的是空串。每认一回字都要问，所以只看文件变没变，没变就用上次读的（主人 2026-12-25：允许玩家自己换）。"""
     global _chosen
@@ -112,7 +119,14 @@ def met(lang, game_exe=""):
         SERVER.parent.mkdir(parents=True, exist_ok=True)
         temp = SERVER.with_name(SERVER.name + ".tmp")
         temp.write_text(json.dumps({"lang": lang, "foreign": sorted(now)}, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, SERVER)
+        for left in (3, 2, 1, 0):           # 读数字的每一眼都要问是哪个服，正好在读的那一下换不了文件
+            try:
+                os.replace(temp, SERVER)
+                break
+            except PermissionError:
+                if not left:
+                    raise
+                time.sleep(.02)
         if path in now - known:             # 记下来的那一条多半就是它的；国服另外装着的话，下一眼会补记
             STORE.unlink(missing_ok=True)
     except Exception:
