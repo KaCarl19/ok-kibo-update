@@ -35,7 +35,7 @@ from src.kibo.channel.pages import recognise
 from src.kibo.channel.scenes import TIER_NAMES, WORLD
 from src.kibo.game_launcher import LaunchPaused, try_again
 from src.kibo import server_trial
-from src.kibo.hunt_loop import BROKEN, CHASED, DEN, HANDS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
+from src.kibo.hunt_loop import BROKEN, CHASED, DEN, HANDS, LEVEL_SAYS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
 from src.kibo.records import BEIJING
 from src.kibo.route import MotionDirection, Waypoint, angle_diff, bearing
 from src.kibo.run_summary import BackfillEnd
@@ -54,7 +54,7 @@ CLOSE = .9                               # 练度差不到一成的，当差不�
 HUNTING = "first_r2", "打群落"            # 第一次用要点头，记在 consent 里的编号
 DRESSING = "first_r2", "换编队"           # 开跑前替他换编队、跑完换回去，另外点一次头
 FIRST = ("软件会自己飞到你选的奇波那里，把普通的打掉，等它们重生再打，一直等到出现特殊奇波（异色、闪光、星彩）。\n\n"
-         "为了打得快，它会先把大世界等级调低；出了特殊奇波，先调到能选的最高档再抓（单子上可以关掉）；结束时调回原来的。打怪不能撤回。\n\n"
+         "它会先把大世界等级调到单子上选的那一级（不改就是最低的，打得最快）；出了特殊奇波，先调到能选的最高档再抓（单子上可以关掉）；结束时调回原来的。打怪不能撤回。\n\n"
          "看到特殊奇波马上停手，绝不去打它，停在旁边叫你来。你另外看过用卡的清单、点了同意，它才会自己用星结卡抓。\n\n"
          "长时间挂着有封号风险。随时能点「停止」：它先离开战斗，把等级调回去再停，十几秒到一两分钟。等不及就再点一下「马上放手」；"
          "那样的话，等级要你自己在大地图左上角调回来。")
@@ -176,7 +176,7 @@ class Order:
     lines: tuple                    # 一系一系的 hunt_plan.Line：用户选的名字、要打的编号
     sites: tuple = ()               # 只去这几群，写「群落12」；空的由软件挑最划算的
     most: int = hunt_plan.MOST      # 最多几处轮着去。不写就放到顶，去几处由「一圈十分钟以内」那条管（hunt_plan.LAP_S）
-    low: int | None = None          # 刷的时候用第几档；None 是能选的最低档
+    low: int | None = None          # 刷的时候用第几档，写了就照它，不往上调（没解锁的用能选的最高档，流程管）；None 是能选的最低档，为了进化形态、为了划算可以高一档
     high: int | None = None         # 出了特殊奇波以后调到第几档；None 是能选的最高档
     hours: float = 2.
     special: str = "remind"         # remind 只提醒；capture 自己抓，要有 ticket
@@ -200,13 +200,13 @@ class Order:
         if not self.tiers:
             return (f"打{names}，在{REGIONS[self.region]}{'的' + '、'.join(self.sites) if self.sites else ''}，不动大世界等级，出了特殊奇波{then}，"
                     f"最多 {self.hours:g} 小时，处理完一只以后{'停下' if self.after == 'stop' else '接着打'}")
-        low, high = (f"「{TIER_NAMES[n - 1]}」" if n else other for n, other in ((self.low, "能选的最低档"), (self.high, "能选的最高档")))
+        low, high = (f"「{TIER_NAMES[n - 1]}」" if n else other for n, other in ((self.low and hunt_plan.step(self.region, self.low), "能选的最低档"), (self.high, "能选的最高档")))
         return (f"打{names}，在{REGIONS[self.region]}{'的' + '、'.join(self.sites) if self.sites else ''}，打的时候世界等级用{low}，出了特殊奇波{f'先调到{high}再' if self.raise_first else '不调高，'}{then}，"
                 f"最多 {self.hours:g} 小时，处理完一只以后{'停下' if self.after == 'stop' else '接着打'}")
 
 
 def places(kinds, family=False, *, region=None, low=None, sites=(), tiers=True, past=None):
-    """填单子的时候当场问：选的这几种，每张图上各有几处能去。kinds、family 和下面几样的写法都和 write_order 一样，low、sites 只管 region 那张图。
+    """填单子的时候当场问：选的这几种，每张图上各有几处能去。kinds、family 和下面几样的写法都和 write_order 一样，sites 只管 region 那张图；low 两张图都管：换一张图，他选的第几级跟着走。
     past：哪几张图的主线（hunt_plan.LOCKED）做完了 {图的代号: 真假}，没写的那张照选的是哪几种自己看；给一个真假的只管 region 那张图。
     region 那张图照一张单子合着看；别的图要另开一单，一系一系单独看。
     返回 {Line: {图的代号: (几处, {去不了的缘故: 几处})}}，一系的用 hunt_plan.told() 说成一句话。没有资料的图不在里面。
@@ -218,16 +218,16 @@ def _places(lines, region, low, sites, tiers, past={}):
     rates, top, out = hunt_plan.load_rates(), cap(), {line: {} for line in lines}
     for name in REGIONS if rates else ():
         if book := hunt_plan.load(name):
-            own = dict(tier=_lowest(low, tiers), sites=sites) if name == region else {}
-            for some in [lines] if own else [(line,) for line in lines]:
-                for line, found in hunt_plan.places(some, _merged(book.spots, some), rates, max_level=top, gates=book.gates, climb=tiers, past=past.get(name), **own).items():
+            own = dict(tier=_lowest(low, tiers, name), sites=sites if name == region else ())
+            for some in [lines] if name == region else [(line,) for line in lines]:
+                for line, found in hunt_plan.places(some, _merged(book.spots, some), rates, max_level=top, gates=book.gates, climb=tiers and low is None, past=past.get(name), **own).items():
                     out[line][name] = found
     return out
 
 
-def _lowest(low, tiers):
-    """刷的时候最低到第几档。不动档位的号就在最低那一档，单子上写了别的也不算。"""
-    return low if low and tiers else 1
+def _lowest(low, tiers, region):
+    """刷的时候最低到第几档。不动档位的号就在最低那一档，单子上写了别的也不算。写了第几档的，就在那一档，不为谁往高调。"""
+    return hunt_plan.step(region, low) if low and tiers else 1
 
 
 def _merged(spots, lines):
@@ -441,9 +441,9 @@ def plan_for(task, order, nav, state):
     real = times.known()
     spots = [replace(s, timed=tuple((a, seconds) for (a, b), seconds in real.items() if b == s.key)) for s in spots] if real else spots
     here = state()
-    want = hunt_plan.Want(order.kinds, tier=_lowest(order.low, order.tiers), max_level=cap(), lines=order.lines, sites=order.sites, past=past)
+    want = hunt_plan.Want(order.kinds, tier=_lowest(order.low, order.tiers, region), max_level=cap(), lines=order.lines, sites=order.sites, past=past)
     start = data.world(here.x, here.y) if here.located and here.region == region else None
-    plan = hunt_plan.build(spots, want, rates, region=region, start=start, keep_out=bosses, avoid=shut, most=order.most, gates=book.gates, climb=order.tiers,
+    plan = hunt_plan.build(spots, want, rates, region=region, start=start, keep_out=bosses, avoid=shut, most=order.most, gates=book.gates, climb=order.tiers and order.low is None,
                            easy=level, swept=_swept_today(), pure=not order.sites, elsewhere=_places(order.lines, region, order.low, order.sites, order.tiers, {region: past}))
     return replace(plan.whole(), others=others), Land(data, shut, crowd, others, usual, ports, ground, times)
 
@@ -567,9 +567,11 @@ def run(task, order, nav, state, fly):
                 record.say(why := f"没能去到{REGIONS[order.region]}：{why}")
                 task.log_info(why, notify=True)
                 return why
-            rounds = loop.run["rounds"]
+            rounds, aimed = loop.run["rounds"], None
             while (wait := loop.step()) is not None:
                 task._stall.beat()
+                if aimed != (aimed := port.aimed()):
+                    record.row(level=aimed)
                 if why := server_trial.why(task, "hunt"):       # 开头没认出来、半路才认出是外服：读等级、开打都过不去，别再飞了
                     raise BackfillEnd(why)
                 if loop.run["rounds"] > rounds:
@@ -1010,7 +1012,7 @@ class HuntPort:
 
     def notify(self, text):
         self.record.say(text)
-        loud = self.loop.run["special"] or self.loop.held or self.loop.phase == "done"     # 跳过一处、调好了档，只写进日志
+        loud = self.loop.run["special"] or self.loop.held or self.loop.phase == "done" or text.startswith(LEVEL_SAYS)     # 跳过一处、调好了档，只写进日志
         self._log(f"打群落：{text}", bool(loud))
 
     @beside_the_point
@@ -1022,6 +1024,8 @@ class HuntPort:
         """打的时候要让用户知道的一句。down 单子上写的那一位倒下了，weak 血太少，absent 叫了没上来，doubt 没敢换：每一处都记，提示一种只弹头一次；slow 打得太慢：一趟只说一次；who 自动挑了谁、为什么，roster 还没看过角色。"""
         if (again := key in self.hinted) and key == "slow":
             return
+        if key == "slow" and self.loop.above:
+            text += "或者把世界等级选低一点。"
         self.hinted.add(key)
         self.record.say(text)
         self._log(f"打群落：{text}", not again)
@@ -1114,7 +1118,19 @@ class HuntPort:
         return Result(False, note=STOLEN)
 
     def _read_tier(self):
-        return self._drive(tier.ReadTier)
+        if (got := self._drive(tier.ReadTier)).ok:
+            self._keep_tier(got.value)
+        return got
+
+    @beside_the_point
+    def _keep_tier(self, seen):
+        """这张图现在第几档、能选哪几档，记一笔：填单子的那一页照它说「最高能选到哪」。没看清能选哪几档的，以前看清的留着。"""
+        level, can = seen
+        work.note_tier(REGIONS[self.plan.region], level, can)
+
+    def aimed(self):
+        """选了第几级、真在第几级打、能选哪几档，写进记录：以后量得出每一级一只要打多久。还没定的是 None；不动等级的、没看到等级的也是：流程拿第 1 档充数，真在第几级不知道。"""
+        return dict(chosen=self.order.low, used=self.loop.low, unlocked=[*self.loop._options]) if self.loop.low and self.loop.rules.tiers else None
 
     def _set_tier(self, **to):
         return self._drive(partial(tier.SetTier, to["tier"]))

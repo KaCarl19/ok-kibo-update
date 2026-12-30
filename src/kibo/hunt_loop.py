@@ -16,7 +16,7 @@ from math import ceil, dist, floor, inf
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from .hunt_plan import LOCKED, Meter, clock, leg, span
+from .hunt_plan import LOCKED, Meter, clock, leg, span, step
 from .records import BEIJING, game_day
 
 TIERS = ("初之星溯", "启之星泉", "跃之星涌", "莹之星洄", "灵之星流", "幽之星洋", "恒之星渊")   # 从低到高，第 1 到 7 档
@@ -30,6 +30,8 @@ FLEES = 2                               # 跑不开就传送走；连传送也�
 CHASED, HANDS = "chased", "hands"       # 没跑开的两种缘故（Result.value）：真有谁追着打，两样凭据都有；手用不了，note 写着为什么。别的都是说不准
 UNSURE_RUN = "没看清旁边是不是还有奇波在追"
 REFUSED = "先脱战"                       # 换不了等级、多半是在挨打：tier.CHASED 里有这几个字；游戏那句「战斗中」一闪就过、没看到的，说点不动的那一句里也有
+NOT_YET = "这一档还没解锁"               # 游戏说换不了的缘故里有这几个字
+LEVEL_SAYS = "世界等级："                # 他选的那一级打不了、换了一级打，这样开头：端口照弹（HuntPort.notify），界面也另弹一条（ui_state.HUNT_ALONE）
 MAYBE_S = 2.                            # 要传送走了，这一眼却没看清有没有特殊奇波：最多再看这么久。放哨的看满一秒才说准
 SPOT_S = 25., 12., 12.      # 一处最多耗这么久：开头这么多秒，每只再加这么多；最近这么久还倒下过一只的接着打
 MAKE_UP_FIGHT_S = 15.        # 回去补一处，打的那一会儿估这么久
@@ -153,7 +155,7 @@ class Rules:
     on_special: str = "remind"         # remind 只提醒，capture 自动捕捉
     after: str = "stop"                # 处理完一只以后：stop 停，continue 接着刷
     tiers: bool = True                 # 要不要动大世界档位。新号还没有这个功能的写假：不读也不调
-    low: int | None = None             # 刷的时候用第几档；None 用计划里定的，默认是能选的最低档
+    low: int | None = None             # 刷的时候用第几档，写了就照它；没解锁的用能选的最高档。None 用计划里定的，默认是能选的最低档
     high: int | None = None            # 抓的时候用第几档；None 用能选的最高档
     raise_first: bool = True           # 先调高再抓：等级、潜能上限都高。自己抓的，画面上写的把握太小就调回打的那一档再抓一次
     hp_floor: float = .35
@@ -316,12 +318,14 @@ class HuntLoop:
         self._passed, self._answer, self._checked = set(self.run["passed"]), None, False
         self._quit, self._hold, self._gone, self._held_at = 0, False, "", 0
         self._why, self._options = "你按了停止", ()           # 为什么要停；上一次看清的、能选的几档
+        self._inferred = False                               # 上面那几档不是看来的：点了他选的那一档说没解锁，只知道现在这一档能用
+        self._unreached = False                              # 他选的最低那一级没能换过去，能选的里头也没看到它：在打得了的那一级打，别停下
         self._dens = set()                                   # 飞不进去的山洞：里面那几处这一趟都不去
         self._balk, self._stuck, self._told = "", "", set()  # 上一次没读成、没调成档位的缘故；抓到一半被打断时画面停在哪；哪几处说过今天不去
         self._doing, self._fixing, self._fixes = None, None, Counter()
         self._cleaning, self._keep, self._retreated, self._tried, self._undressed, self._last_thing = "", False, False, False, False, False
         self._read_afresh()
-        self._as_is = ""                                     # 没看到世界等级、照现在的等级打的，这样说
+        self._as_is = ""                                     # 没看到世界等级、照现在的等级打的，他选的那一级没解锁的，这样说
         self._half = 0                                       # 只读到现在是第几档、没看到能选哪几档，连着几次了
         self._skips, self._blocked, self._arrows, self._no_marks, self._begun = 0, 0, None, False, False
         self._hurt, self._weak, self._got = False, 0, 0      # 这一处打着过没有；连着几处打着了、没打倒；这一处打倒了几只
@@ -519,6 +523,12 @@ class HuntLoop:
         """眼前这一只在高的那一档抓不成，还能不能调回打的那一档再抓：一只只调回来一次。能的时候，端口把门槛抬高、留一张卡（HuntPort._card_rules）。"""
         s = self.run["special"]
         return bool(s and self.rules.raise_first and not s.get("eased") and self.ledger["raise"] != "vanished" and self.tier and self.low and self.tier > self.low)
+
+    @property
+    def above(self):
+        """打的这一档是他自己选的，还有更低的能选：打不过、打得慢的时候，说一声可以选低一点。"""
+        least = step(self.plan.region, 1)
+        return bool(self.rules.low and self.low and self.low > least and step(self.plan.region, self.rules.low) > least)          # 选的就是最低那一级、没能换过去的，叫他选低也没用
 
     @property
     def waiting(self):
@@ -811,7 +821,7 @@ class HuntLoop:
             return self._go("clean")
         self._closed()
         if scene == "down" and self.run["downs"] >= self.limits.downs:
-            return self._clean(f"连续倒下 {self.run['downs']} 次，这一片打不过")
+            return self._clean(f"连续倒下 {self.run['downs']} 次，这一片打不过" + "，可以把世界等级选低一点" * self.above)
         special = self.run["special"]
         if special:
             special["back"] = False
@@ -954,8 +964,12 @@ class HuntLoop:
             return self.limits.beat
         self._read_afresh()
         self._know(tier, tuple(options or ()))
-        if blind:
-            self._say(f"能选哪几档一直没看到，先在「{TIERS[self.low - 1]}」打")
+        if blind and not self._unreached:
+            self._say("能选哪几档一直没看到，先" + (f"在「{TIERS[self.low - 1]}」打" if self.low == tier else f"试着调到「{TIERS[self.low - 1]}」"))
+        if not (why := self._beyond()):
+            self._lowered()
+        elif not self.run["special"]:                        # 旁边正有一只特殊奇波的，先管它：处理完、换等级以前还会再看（_p_marks）
+            return self._clean(why)
         self._save()
         return self._go(self._next())
 
@@ -963,9 +977,9 @@ class HuntLoop:
         """没读成。左上角没有等级、又用不着知道的，照现在的等级打；别的停下，说该做什么。"""
         restore = self._restore()
         self._read_afresh()
-        if result.note != "unseen" or restore:               # 上回调低过的，明明有那个按钮
+        if result.note != "unseen" or restore:               # 上回调过、没调回去的，明明有那个按钮
             return self._clean("读不出现在是哪一档" + self._because(result))
-        if self.plan.min_tier > 1 or self.rules.low:         # 有的要高一档才出现，或者单子上点名了用哪一档
+        if max(self.plan.min_tier, self.rules.low or 1) > step(self.plan.region, 1):         # 有的要高一档才出现，或者他选了高的。选的就是最低那一级的照打：没动过那一项的人写着的也是它
             return self._clean("大地图左上角没看到世界等级，不知道打的时候是哪一档。要是没有那个按钮，就在「反复打奇波」那一页打开「这个号还不能调世界等级」，再重新开始")
         self.rules, self._as_is = replace(self.rules, tiers=False), "大地图左上角没看到世界等级，就照现在的等级打"
         self._say(self._as_is)
@@ -973,7 +987,8 @@ class HuntLoop:
 
     def _know(self, tier, options=()):
         """记下读到的档位。不是我们调的、也不是原来的，就是用户自己改过，以后按用户的来。这一眼看不出能选哪几档的，照上次看清的算。"""
-        options = self._options = options or self._options
+        self._options, self._inferred = options or self._options, self._inferred and not options
+        self._unreached = self._unreached and self._chosen not in options
         restore, special = self._restore(), self.run["special"]
         if special and special["by_user"]:
             changed = tier != self.tier                      # 说切好了其实没变：再问一次，不自作主张去切；两次都没变就不调了
@@ -988,10 +1003,45 @@ class HuntLoop:
         self.tier = tier
         if tier == self.original:
             self.ledger["restore"].pop(self.plan.region, None)
-        least, r = self.plan.min_tier, self.rules
-        auto = min((t for t in options if t >= self.plan.want.tier), default=max(least, self.original))
-        self.low = r.low if r.low and r.low >= least and (not options or r.low in options) else auto
+        self._aim()
+
+    def _aim(self):
+        """刷用哪一档、抓用哪一档。单子上写了刷哪一档的就照它，不替他往高调；没解锁的用能选的最高那一档，不是现在这一档。
+        一档一档解锁的：看到更高的能选，他选的那一档就也能选，那个小球没看清也照样去调。真没调过去的（_unreached），用看到的里头最低的；一档都没看到，就在现在这一档。"""
+        options, r = self._options, self.rules
+        if r.low and self._unreached:
+            self.low = min((t for t in options if t > self._chosen), default=self.tier)
+        elif r.low:
+            self.low = self._chosen if not options or max(options) >= self._chosen else max(options)
+        else:
+            self.low = min((t for t in options if t >= self.plan.want.tier), default=max(self.plan.min_tier, self.original))
         self.high = max(self.low, r.high if r.high and (not options or r.high in options) else max((*options, self.original)))
+
+    @property
+    def _chosen(self):
+        """他选的那一级，在这张图上是第几档。"""
+        return max(step(self.plan.region, self.rules.low), self.plan.min_tier)
+
+    def _beyond(self):
+        """他选的那一级没解锁，能用的又碰不上单子上的几种：这样说，停下来让他改。不是这么回事的是空串。"""
+        if not self.rules.low or self.low >= self.plan.min_tier:
+            return ""
+        head = f"你选的是「{TIERS[self._chosen - 1]}」，这个号{'还没解锁' if self._inferred else f'最高只能选到「{TIERS[self.low - 1]}」'}，单子上"
+        if (first := self.plan.first_tier) > self.low:       # 选低了一种都不出现：别叫他去选，选了那一页又会叫他选回来
+            return f"{head}的奇波要到「{TIERS[first - 1]}」才出现。先在游戏里解锁「{TIERS[first - 1]}」，或者换几种再开始"
+        return f"{head}有的奇波要到「{TIERS[self.plan.min_tier - 1]}」才出现。把世界等级选成 {self.low} 级再开始"
+
+    def _lowered(self):
+        """他选的那一级没解锁、没能换过去，这一趟在别的一级打：说一次，开始打那句、停下来那句里也带着。掉线重进再看一遍等级，还是一样的就不再说。"""
+        if not self.rules.low:
+            return
+        chosen, now = (TIERS[n - 1] for n in (self._chosen, self.low))
+        said = "" if self.low == self._chosen else f"你选的是「{chosen}」，" + (f"能选哪几档没看清，没能换过去，这一趟就在「{now}」打" if self.low > self._chosen else
+                                                                            f"这个号还没解锁，能选哪几档没看清，这一趟就在现在的「{now}」打" if self._inferred else
+                                                                            f"这个号最高只能选到「{now}」，这一趟就在「{now}」打")
+        if said and said != self._as_is:
+            self._say(LEVEL_SAYS + said)
+        self._as_is = said
 
     def _next(self):
         """档位读到以后，接着做什么。"""
@@ -1007,6 +1057,8 @@ class HuntLoop:
 
     def _p_marks(self, look, now):
         """调档以前先在大地图上看一眼有没有别的特殊奇波：调档会不会弄没它们，没人试过。"""
+        if why := self._beyond():
+            return self._clean(why)
         result = self._do("locate")
         if result is None:
             return self.limits.beat_go
@@ -1045,7 +1097,7 @@ class HuntLoop:
     @staticmethod
     def _because(result):
         """没做成的缘故，接在话后面。"""
-        note = {"locked": "这一档还没解锁", "cooling": "一直在冷却", "unseen": "大地图左上角没看到世界等级", "超时": ""}.get(result.note, result.note)
+        note = {"locked": NOT_YET, "cooling": "一直在冷却", "unseen": "大地图左上角没看到世界等级", "超时": ""}.get(result.note, result.note)
         return f"：{note.rstrip('。')}" if note and not result.ok else ""
 
     def _p_lower(self, look, now):
@@ -1058,6 +1110,17 @@ class HuntLoop:
             self._leave("tier", "")
             self._pinned = True
             return self.limits.beat
+        if not done and NOT_YET in self._balk and self.rules.low and not self._options and self.tier and self.tier < self.low:          # 能选哪几档一直没看到，点了才知道没解锁。一档一档往上解锁的，现在这一档比它低，就在这里打
+            self._options, self._inferred = tuple(range(1, self.tier + 1)), True
+            self._aim()
+            if why := self._beyond():
+                return self._clean(why)
+            self._lowered()
+            self._save()
+            return self._go("travel")
+        if not done and self.rules.low and not self._unreached and self.low == self._chosen == step(self.plan.region, 1) and self.low not in self._options:          # 没动过那一项的人写着的也是最低那一级：等级那一页一直看不清，以前照现在的打，不能因为单子上多了个 1 就停下
+            self._unreached = True
+            return self._go("read")                          # 点没点下去说不准，再看一眼现在是第几档
         if not done:
             return self._clean(f"世界等级没能调到「{TIERS[self.low - 1]}」{self._balk}")
         self._say(f"世界等级已经调到「{TIERS[self.low - 1]}」")
@@ -1258,7 +1321,7 @@ class HuntLoop:
                 self._skips, self._weak = self._skips + (not self._hurt), self._weak + self._hurt       # 打着过、没打倒的，和没找到、去不了不是一回事：另外数，多试几处再停
             if self._skips >= self.limits.skips or self._weak >= 2 * self.limits.skips:
                 self._save()
-                return self._clean(f"连续 {self._weak} 处都打着了、没打倒（{reason}）" if self._hurt else f"连续 {self._skips} 处都没打成（{reason}）")
+                return self._clean(f"连续 {self._weak} 处都打着了、没打倒（{reason}）" + "，可以把世界等级选低一点" * self.above if self._hurt else f"连续 {self._skips} 处都没打成（{reason}）")
             self._say(f"「{self.spot.name}」先跳过：{reason}")
         else:
             if self._shut(self.spot) and self.spot.key not in self._told:
@@ -1401,7 +1464,7 @@ class HuntLoop:
         return self._leave("pause", look.why or self._low_blood())
 
     def _low_blood(self):
-        return f"血量低于 {self.rules.hp_floor:.0%}，先停下。补好血再点继续"
+        return f"血量低于 {self.rules.hp_floor:.0%}，先停下。补好血再点继续" + "；老是这样的，下回把世界等级选低一点" * self.above
 
     def _beaten(self, reason, high=False):
         """要打的就在眼前，没打成：隔够了再来，它们还站着也不急着进去。high：飞得太高，够不着。
@@ -1873,7 +1936,7 @@ class HuntLoop:
                 "。先前碰过的那只说不准还在不在，那一处今天都不去了" if not s["clean"] else "。旁边可能还有别的特殊奇波，那一处今天都不去了")
         self._say({"caught": f"抓到了一只{s['kind']}奇波", "lost": "没抓到，记下了", "left": "好，先不管它",
                    "gone": f"那只{s['kind']}奇波不在了" if nothing else f"没抓住，那只{s['kind']}奇波跑了，用掉 {s['used']} 张卡"}[how] + shut)
-        # 别处还有没有没抓的，调低以前重新看一遍
+        # 别处还有没有没抓的，换等级以前重新看一遍
         self.run.update(special=None, known=None, again="nothing" if nothing else "done", beside=[place, s["own"]] if why is not None and s["others"] else None)
         self._arrows = None
         self._save()

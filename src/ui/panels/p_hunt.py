@@ -7,12 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 import logging
 from math import dist, exp, isfinite
 import time
 
-from PySide6.QtCore import QRect, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QBoxLayout, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QScrollArea, QVBoxLayout, QWidget
 from ok.ui.qt.kit.tabs import TabStrip
@@ -25,12 +25,13 @@ from src.ui.panels.p_auto import Pick as Radio
 from src.ui.panels.p_box import Behind, changed_at, row_of
 from src.ui.panels.p_found import List, ROWS, _Paint
 from src.ui.panels.p_home import BigButton, DeskLeft, StartPanel
-from src.ui.panels.p_set import Ask, Line, Setting, find, flip, going, put, small
+from src.ui.panels.p_set import Ask, Line, Setting, choose, find, flip, going, put, small
 from src.ui.texts import t
 from src.ui.ui_state import Button as Press, FULL_ORDER, lang_of
 
 logger = logging.getLogger(__name__)
 HOURS, SIDE = (1, 2, 4, 8, 12), 44     # 能选打几小时；小图多大
+TOP = 7                                # 世界等级一共几级（hunt_loop.TIERS）
 WHO = (0, 1, 2, 3, -1)                 # 几号位上场打，0 是自动挑练度最高的，-1 是谁在场谁打（hunt_hands.AUTO、HERE）
 WIDE = 760                             # 这一块有这么宽，单子和「大概会怎样」左右排
 SHOW = 6                               # 选奇波的列表露几行
@@ -60,7 +61,8 @@ class Draft:
     wants: tuple = ()
     hours: int = 2
     after: str = "continue"            # 处理完一只以后：stop 停下，continue 接着打。主人 2026-12-24 定的默认
-    tiers: bool = True                 # 先把世界等级调到最低再打。新号大地图左上角还没有那个按钮，就是 False，流程当它在最低那一档
+    low: int = 1                       # 打的时候大世界用第几级，1 到 TOP（主人 2026-12-29：可以选，默认 1 级）。换图、关了「能调世界等级」都记着，真在第几级看 at()
+    tiers: bool = True                 # 能不能调世界等级。新号大地图左上角还没有那个按钮，就是 False，流程当它在最低那一档
     who: int = 0                       # 几号位上场打，WHO 里的
     raise_first: bool = True           # 出了特殊奇波，抓之前先把世界等级调到最高档；假的就不调
     dress: bool = True                 # 开跑前替他换编队，跑完换回去。头一回开始时问过才换
@@ -71,6 +73,11 @@ class Draft:
     def past(self) -> bool:
         return self.region in self.done
 
+    def at(self, region: str | None = None) -> int:
+        """打的时候在这张图上真是第几级：弗利斯城邦没有 1 级，选 1 的在那里是 2 级。这个号还不能调的，当在最低那一级。"""
+        from src.kibo.hunt_plan import step
+        return step(region or self.region, self.low if self.tiers else 1)
+
     @classmethod
     def of(cls, saved) -> "Draft":
         """存过的样子变回单子。哪一项不对就当没填，别的照旧。"""
@@ -79,14 +86,14 @@ class Draft:
         rows = saved.get("wants")
         wants = [Want(one[0], one[1]) for one in (rows if isinstance(rows, (list, tuple)) else ()) if isinstance(one, (list, tuple)) and len(one) == 2
                  and isinstance(one[0], str) and _fair(one[0]) and isinstance(one[1], bool)]
-        fits = {"region": lambda v: v in FULL_ORDER, "hours": lambda v: type(v) is int and v in HOURS,
+        fits = {"region": lambda v: v in FULL_ORDER, "hours": lambda v: type(v) is int and v in HOURS, "low": lambda v: type(v) is int and 1 <= v <= TOP,
                 "after": lambda v: v in ("stop", "continue"), "tiers": lambda v: isinstance(v, bool), "raise_first": lambda v: isinstance(v, bool), "dress": lambda v: isinstance(v, bool), "who": lambda v: type(v) is int and v in WHO}
         done, guessed = (tuple(one for one in FULL_ORDER if one in rows) if isinstance(rows := saved.get(key), (list, tuple)) else () for key in ("done", "guessed"))
         return cls(wants=tuple({one.code: one for one in wants}.values()), done=done, guessed=tuple(one for one in guessed if one in done),
                    **{key: saved[key] if key in saved and ok(saved[key]) else getattr(plain, key) for key, ok in fits.items()})
 
     def row(self) -> dict:
-        return {"region": self.region, "wants": [[one.code, one.family] for one in self.wants], "hours": self.hours, "then": self.after, "tiers": self.tiers, "who": self.who,
+        return {"region": self.region, "wants": [[one.code, one.family] for one in self.wants], "hours": self.hours, "then": self.after, "low": self.low, "tiers": self.tiers, "who": self.who,
                 "raise_first": self.raise_first, "dress": self.dress, "done": [*self.done], "guessed": [*self.guessed]}
 
 
@@ -108,10 +115,10 @@ class Land:
     books: dict = field(default_factory=dict)          # 图 → hunt_plan.Book
     rates: object = None
     cap: int | None = None             # 照你的队伍，最高打多少级的；不知道几级是 None
-    level: int | None = None           # 你的队伍几级。知道的话，为了多出几只，流程会挑高一点、可是不比队伍高的那一档
+    level: int | None = None           # 你的队伍几级
     stamp: tuple = ()
     ports: dict = field(default_factory=dict)          # 图 → 真能传过去的点，世界米：路上多久，要看能不能先传送
-    kinds: dict = field(default_factory=dict)          # (图, 这个号能不能调世界等级) → {单打能去的每一种: 几处}，翻列表用。主线没勾做完的
+    kinds: dict = field(default_factory=dict)          # (图, 世界等级第几级) → {单打能去的每一种: 几处}，翻列表用。主线没勾做完的
     full: dict = field(default_factory=dict)           # 同 kinds，这张图的主线做完了的
     behind: dict = field(default_factory=dict)         # 图 → hunt_plan.behind：做完主线才有的那几处住着谁，别处住着谁
     sites: dict = field(default_factory=dict)          # 图 → 看过地形的 hunt_hands.Site，那张图的几处就是准的；没看成的是 None。还没看的不在里面
@@ -140,26 +147,75 @@ class Land:
         spots = self.books[region].spots
         return merge(filter(fits, spots)), [(spot.x, spot.z, DEFAULT_M) for spot in spots if spot.kind == "首领"], None
 
-    def every(self, region: str, tiers: bool, past: bool) -> dict:
-        """这张图上单打能去的每一种: 几处。"""
-        return (self.full if past else self.kinds).get((region, tiers), {})
+    def every(self, region: str, level: int, past: bool) -> dict:
+        """这张图上，这一级单打能去的每一种: 几处。"""
+        return (self.full if past else self.kinds).get((region, level), {})
 
-    def hidden(self, region: str, tiers: bool) -> dict:
+    def hidden(self, region: str, level: int) -> dict:
         """没勾做完就去不了、勾了才去得了的: 几处。别处也有它、可是落不下去的也在里面（火烈鹰）。"""
-        return {code: n for code, n in self.every(region, tiers, True).items() if code not in self.every(region, tiers, False)}
+        return {code: n for code, n in self.every(region, level, True).items() if code not in self.every(region, level, False)}
 
-    def alone(self, region: str, code: str, tiers: bool, past: bool | None = None) -> tuple:
-        """单打这一种，这张图上怎样：(几处能去, {去不了的缘故: 几处})。和 hunt_hands.places 一个数法，只是不用每问一种都重读一遍资料；看过地形的，落不下去的、首领旁边的也去掉。"""
+    def veiled(self, region: str, code: str) -> bool:
+        """有没有哪一级，它要勾了做完才去得了。替他勾的那一下还留不留，看这个：这会儿选的这一级碰不上它，不等于不要那个勾。"""
+        return any(code in self.hidden(region, level) for level in _levels(region))
+
+    def listed(self, region: str, level: int, done: bool, tiers: bool) -> dict:
+        """列表里这张图上的每一种: (几处, 改成第几级才去得了, 要不要先做完主线)。这一级就去得了的，第二样是 0。别的级去得了的也摆出来，写明白：不然选高了，列表就快空了。"""
+        others, out = [*range(level + 1, TOP + 1), *range(level - 1, 0, -1)] if tiers else [], {}
+        for one in (level, *others):
+            for past in (True,) if done else (False, True):
+                for code, n in self.every(region, one, past).items():
+                    out.setdefault(code, (n, one if one != level else 0, not done and (past or bool(self.quest(region, (code,))))))
+        return out
+
+    def alone(self, region: str, code: str, level: int, past: bool | None = None) -> tuple:
+        """这一级单打这一种，这张图上怎样：(几处能去, {去不了的缘故: 几处})。和 hunt_hands.places 一个数法，只是不用每问一种都重读一遍资料；看过地形的，落不下去的、首领旁边的也去掉。"""
+        line = Want(code, False).line
+        return self._judged(region, line, self.homes(region, line.at), level, past)
+
+    def _judged(self, region: str, line, found: tuple, level: int, past: bool | None) -> tuple:
         from src.kibo.hunt_plan import places
-        line, (homes, bosses, shut) = Want(code, False).line, self.homes(region, Want(code, False).line.at)
-        more = {"past": past, **(dict(keep_out=bosses, avoid=shut) if self.sure(region) else {})}
-        return places([line], homes, self.rates, max_level=self.cap, gates=self.books[region].gates, climb=tiers, **more)[line]
+        (homes, bosses, shut), more = found, {"past": past}
+        more |= dict(keep_out=bosses, avoid=shut) if self.sure(region) else {}
+        return places([line], homes, self.rates, tier=level, max_level=self.cap, gates=self.books[region].gates, climb=False, **more)[line]
 
     def count(self, region: str) -> tuple:
-        """这张图上每一种单打有几处，写成 kinds 里的样子和 full 里的样子。主线后面没有它的，两边一样，不用数两遍。"""
-        every, locked = dict.fromkeys(code for spot in self.books[region].spots for code, _n in spot.members if _fair(code)), self.behind[region][0]
-        kinds = {(region, tiers): {code: n for code in every if (n := self.alone(region, code, tiers)[0])} for tiers in (True, False)}
-        return kinds, {(region, tiers): {code: n for code in every if (n := self.alone(region, code, tiers, True)[0] if code in locked else rows.get(code))} for (_region, tiers), rows in kinds.items()}
+        """这张图上每一级、每一种单打有几处，写成 kinds 里的样子和 full 里的样子。七级一次数好：地方是同一批，换一级不用重数。主线后面没有它的，两边一样，不用数两遍。"""
+        kinds, full = ({(region, level): {} for level in _levels(region)} for _ in range(2))
+        for code in dict.fromkeys(code for spot in self.books[region].spots for code, _n in spot.members if _fair(code)):
+            line, locked = Want(code, False).line, code in self.behind[region][0]
+            found = self.homes(region, line.at)
+            for level in _levels(region):
+                n = self._judged(region, line, found, level, None)[0]
+                for book, some in ((kinds, n), (full, self._judged(region, line, found, level, True)[0] if locked else n)):
+                    if some:
+                        book[region, level][code] = some
+        return kinds, full
+
+
+def _levels(region: str) -> range:
+    """这张图上有哪几级。"""
+    from src.kibo.hunt_plan import step
+    return range(step(region, 1), TOP + 1)
+
+
+def _level_name(n: int) -> str:
+    """「1 级 初之星溯」。"""
+    from src.kibo.channel.scenes import TIER_NAMES
+    return t("hunt.low_n", n=n, name=TIER_NAMES[n - 1])
+
+
+def unlocked() -> dict:
+    """上次看到这个号在每张图上最高能选第几级：图 → 第几级。没看过、那时候没看清的不在里面。只拿来提醒一句，不拿来拦：他可能刚解锁了新的。"""
+    from src.kibo.channel import work
+    return dict(_unlocked(str(work.TIER_FILE), changed_at(work.TIER_FILE)))
+
+
+@lru_cache(maxsize=1)
+def _unlocked(_path: str, _at) -> tuple:
+    from src.kibo.channel import work
+    saved = work.saved_tiers()
+    return tuple((region, max(can)) for region in FULL_ORDER if (can := [n for n in saved.get(MAPS[region], {}).get("can") or () if type(n) is int]))
 
 
 def stamp() -> tuple:
@@ -265,6 +321,15 @@ class Share:
 
 
 @dataclass(frozen=True)
+class Rung:
+    """同一张单子，换成某一级会怎样。只照单子上的几种各住在哪数，不排路线。"""
+    codes: frozenset = frozenset()     # 打得到的是哪几种
+    places: int = 0                    # 几处能去
+    strong: int = 0                    # 几处只因为太强不去
+    foes: tuple = ()                   # 能去的那几处，奇波从几级到几级
+
+
+@dataclass(frozen=True)
 class Guess:
     """照这张单子打，去得了哪几处、大概会怎样。kills 是 0 就是没有能去的，mean 是空的就是照概率出不了。"""
     draft: Draft = Draft()
@@ -278,9 +343,15 @@ class Guess:
     richer: int = 0                    # 凌晨 4 点那一批的机会是平时的几倍
     shares: tuple = ()
     others: tuple = ()                 # 去的那几处还混着的、单子上没有的几种。流程不碰它们，那几处可能就打不光
-    late: tuple = ()                   # 要高一档才出现的那几种，和是哪一档：为它们整张单子都在那一档打
-    tier: str = ""
-    missed: tuple = ()                 # 也是要高一档才出现，可这次不在那一档打，碰不上
+    needs: dict = field(default_factory=dict)          # 单子上有、这一级还不出现的：编号 → 要第几级
+    vain: dict = field(default_factory=dict)           # 上面那几种里，换到哪一级都打不到的：编号 → 为什么（只在夜里、太强）
+    better: int = 0                    # 改成第几级更合适：还不出现的就出现了，或者太强的就打得过了，原来打得到的一种不少。没有这样的是 0
+    gains: tuple = ()                  # 往上改的，改了以后多打得到哪几种
+    here: Rung = Rung()                # 现在选的这一级
+    there: Rung = Rung()               # 改成 better 那一级
+    calm: bool = False                 # 往下改的，改了以后单子上的真都打得过：没有太强的，也不比队伍高
+    least: int = 1                     # 去的那几处，要到第几级才都出现。解锁不到这么高的，流程会停下来
+    foes: tuple = ()                   # 要去打的那几处，奇波从几级到几级；一处都打不过的，是那几处太强的。查不到是空的
     own: frozenset = frozenset()       # 选的这张图上真打得到的是哪几种。他挑的那种不在里面，就是只打得到它的进化形态
     lap: str = ""                      # 一圈几处、几只、忙多久、在不在十分钟以内，带不进去的是哪几处
     sure: bool = False                 # 看过地形了，几处就是开跑时的几处，不用说「大约」
@@ -290,24 +361,91 @@ class Guess:
         return next((maps for line, maps in self.found.items() if want.code in line.codes), None)
 
     def fits(self, draft: Draft) -> bool:
-        """去不去得了、为什么，是不是这张单子的。只跟哪张图、哪几种、动不动世界等级有关，打几小时不管。"""
-        return (self.draft.region, self.draft.wants, self.draft.tiers, self.draft.done) == (draft.region, draft.wants, draft.tiers, draft.done)
+        """去不去得了、为什么，是不是这张单子的。只跟哪张图、哪几种、世界等级第几级有关，打几小时不管。"""
+        return (self.draft.region, self.draft.wants, self.draft.low, self.draft.tiers, self.draft.done) == (draft.region, draft.wants, draft.low, draft.tiers, draft.done)
+
+
+def _foes(spots, level: int) -> tuple:
+    """这几处的奇波在这一级从几级到几级。查不到是空的。"""
+    got = [n for spot in spots if (n := spot.level(level))]
+    return (min(got), max(got)) if got else ()
+
+
+def _rungs(land: Land, draft: Draft, codes: tuple, homes: list, bosses, shut) -> dict:
+    """每一级上，单子上打得到的是哪几种、几处、几级：第几级 → Rung。去的是同一批地方，只是出不出现、打不打得过不一样。这个号不能调的只有一级。"""
+    from src.kibo.hunt_plan import Want, choose
+    gates, out = land.books[draft.region].gates, {}
+    for level in _levels(draft.region) if draft.tiers else (draft.at(),):
+        late = tuple(code for code in codes if gates.get(code, 1) > level)
+        want = Want(codes, tier=level, max_level=land.cap, late=late, past=draft.past)
+        kept, _why = choose(homes, want, land.rates, keep_out=bosses, avoid=shut)
+        every = kept if land.cap is None else choose(homes, replace(want, max_level=None), land.rates, keep_out=bosses, avoid=shut)[0]
+        out[level] = Rung(frozenset(code for spot in kept for code, _n in spot.members if code in codes and code not in late), len(kept), len(every) - len(kept), _foes(kept, level))
+    return out
+
+
+def _best_level(rungs: dict, level: int, needs: dict, team: int | None) -> tuple:
+    """改成第几级更合适：(第几级, 是不是真都打得过了)。没有是 0。原来打得到的都要一种不少。
+    有还不出现的：往上最近的、碰得上它的那一级。有太强的：往下最高的、没有一处太强、也不比队伍高的那一级；没有那样的，就是最低的那一级，只能说打得到的多一些。"""
+    now = rungs[level].codes
+    if up := next((one for one in sorted(rungs) if one > level and rungs[one].codes >= now and rungs[one].codes & needs.keys()), 0):
+        return up, False
+    lower = sorted((one for one in rungs if one < level), reverse=True)
+    strong = frozenset().union(*(rungs[one].codes for one in lower)) - now
+    fit = [one for one in lower if rungs[one].codes >= strong | now] if strong else []
+    calm = lambda rung: not rung.strong and team is not None and rung.foes and rung.foes[1] <= team
+    return next(((one, True) for one in fit if calm(rungs[one])), (fit[-1] if fit else 0, False))
+
+
+def _in_vain(land: Land, draft: Draft, homes: tuple, needs: dict, rungs: dict) -> dict:
+    """这一级还不出现、换到哪一级都打不到的那几种，各为什么：编号 → 一句话。别叫他白换一趟。"""
+    from src.kibo.hunt_plan import LATER, SKIPPED, Want, choose
+    spots, bosses, shut = homes
+    look, out = partial(choose, rates=land.rates, keep_out=bosses, avoid=shut), {}
+    for code, gate in needs.items():
+        if any(code in rung.codes for rung in rungs.values()):
+            continue
+        now = Want((code,), tier=draft.at(), max_level=land.cap, late=(code,), past=draft.past)
+        waits = [spot for spot in spots if LATER in look([spot], now)[1]]                      # 只是还没出现的那几处。别的几处为什么不去，那一行里另有一句
+        then = replace(now, tier=gate, late=())
+        why = [f"{n} 处{SKIPPED.get(reason, reason)}" for reason, n in sorted(look(waits, then)[1].items(), key=lambda row: -row[1]) if reason != "等级太高"]
+        if top := _foes(look(waits, replace(then, max_level=None))[0], gate):
+            why.insert(0, t("hunt.vain_strong", at=_span(top)))
+        out[code] = "；".join(why)
+    return {code: why for code, why in out.items() if why}
+
+
+def _span(foes: tuple) -> str:
+    """「12 到 17 级」，只有一样的写「12 级」。"""
+    return t("hunt.level_span" if foes[0] < foes[1] else "hunt.level_one", a=foes[0], b=foes[1])
 
 
 def guess(land: Land, draft: Draft, swept: bool = False) -> Guess:
     """出发前的粗算。几处能去问 hunt_hands.places，去哪几处、转一圈多久由 hunt_plan.build 排，和真开跑时一样。看过地形的（Land.sites），去得了哪几处也和开跑时一样；没看过的只照资料。翻山要多久没算，打起来以后流程会按真实的快慢重算。"""
     from src.kibo import hunt_plan
-    from src.kibo.hunt_loop import TIERS
     from src.tasks import hunt_hands
-    region = draft.region
+    region, level = draft.region, draft.at()
     if not draft.wants or region not in land.books:
         return Guess(draft, swept)
-    book, nowhere = land.books[region], t("hunt.need_here", map=MAPS[region])
-    found = hunt_hands.places([(want.code, want.family) for want in draft.wants], region=region, tiers=draft.tiers, past={one: one in draft.done for one in FULL_ORDER})
+    book, listed = land.books[region], hunt_plan.pick([(want.code, want.family) for want in draft.wants])
+    found = hunt_hands.places([(want.code, want.family) for want in draft.wants], region=region, low=draft.low, tiers=draft.tiers, past={one: one in draft.done for one in FULL_ORDER})
+    whole, all_homes = tuple(code for line in listed for code in line.codes), land.homes(region, lambda spot: any(line.at(spot) for line in listed))
+    needs = {code: gate for code in whole if (gate := book.gates.get(code, 1)) > level}
+    rungs = _rungs(land, draft, whole, *all_homes)
+    better, calm = _best_level(rungs, level, needs, land.level)
+    calm = calm and not any(better < book.gates.get(code, 1) <= level for code in whole)          # 低到有的都不出现了，不能说都打得过
+    nowhere = t("hunt.need_higher", n=better) if better > level else t("hunt.need_weaker") if any(rung.codes for one, rung in rungs.items() if one < level) else t("hunt.need_here", map=MAPS[region])
+
+    def strong() -> tuple:
+        """一处都打不过：那几处从几级到几级。不按等级挑，剩下的就是只因为太强去不了的。"""
+        return _foes(hunt_plan.choose(all_homes[0], hunt_plan.Want(whole, tier=level, late=tuple(needs), past=draft.past), land.rates, keep_out=all_homes[1], avoid=all_homes[2])[0], level)
+    called = lambda codes: tuple(dict.fromkeys(filter(None, map(_name, codes))))       # 有的名字用着两个编号
+    levels = dict(needs=needs, vain=_in_vain(land, draft, all_homes, needs, rungs) if draft.tiers else {}, better=better, calm=calm, here=rungs[level], there=rungs.get(better, Rung()),
+                  gains=called(code for code in needs if better > level and code in rungs[better].codes))
     lines = tuple(line for line, maps in found.items() if maps[region][0])
     if not lines:
-        return Guess(draft, swept, found, nowhere)
-    want = hunt_plan.Want(tuple(code for line in lines for code in line.codes), max_level=land.cap, lines=lines,
+        return Guess(draft, swept, found, nowhere, foes=strong(), **levels)
+    want = hunt_plan.Want(tuple(code for line in lines for code in line.codes), tier=level, max_level=land.cap, lines=lines,
                          past=draft.past)
     homes, bosses, shut = land.homes(region, lambda spot: any(line.at(spot) for line in lines))
     near, sure = [replace(spot, station=min((dist(spot.where, at) for at in land.ports.get(region, ())), default=None)) for spot in homes], land.sure(region)
@@ -319,39 +457,35 @@ def guess(land: Land, draft: Draft, swept: bool = False) -> Guess:
         return {code for spot in kept for code, _n in spot.members if code in line.codes and code not in now.late}
     try:
         plan = hunt_plan.build(near, want, land.rates, region=region, keep_out=bosses, avoid=shut, most=_round(), swept=swept, gates=book.gates,
-                               climb=draft.tiers, easy=land.level, pure=True, elsewhere=found)
+                               climb=False, pure=True, elsewhere=found)
     except ValueError as error:                # 种类太多，或者几处全在首领旁边
         if len(lines) > hunt_plan.MOST:
-            return Guess(draft, swept, found, str(error), sure=sure)
+            return Guess(draft, swept, found, str(error), sure=sure, **levels)
         for line in lines:
-            seen(line, replace(want, late=tuple(code for code in line.codes if book.gates.get(code, 1) > 1)))
-        return Guess(draft, swept, found, nowhere, sure=sure)
+            seen(line, replace(want, late=tuple(needs)))
+        return Guess(draft, swept, found, nowhere, sure=sure, foes=strong(), **levels)
     found.update(plan.absent)
     away = dict(plan.absent)
     own = frozenset(code for line in lines if line not in away for code in seen(line, plan.want))
     ahead, every, mine = plan.forecast, range(len(plan.spots)), {code for line in found for code in line.codes}
-    gone = {code for line, _maps in plan.absent for code in line.codes}
     long = lambda seconds: hunt_plan.span(seconds) if isfinite(seconds) else ""
-    called = lambda codes: tuple(dict.fromkeys(filter(None, map(_name, codes))))       # 有的名字用着两个编号
 
     def share(line) -> Share:
         part = plan.part(line)
         return Share(line.text, sum(line.at(spot) > 0 for spot in plan.spots), round(part.kills_per_hour), long(part.mean_s))
     now, fresh = (sum(plan.due(i, first) for i in every) for first in (False, True))
     more = 0. if swept else max(0., fresh - now)               # 头一圈见到的是凌晨 4 点那一批，机会大得多。平均和九成把握里已经算了
-    late = called(code for code in plan.want.codes if plan.min_tier > 1 and book.gates.get(code) == plan.min_tier)
     return Guess(draft, swept, found, "", round(ahead.kills_per_hour), long(ahead.mean_s), long(ahead.p90_s), round(100 * (1 - exp(-ahead.per_hour * draft.hours - more))),
                  round(fresh / now) if now else 0, tuple(map(share, plan.lines)),
-                 called(code for spot in plan.spots for code, _n in spot.members if code not in mine), late, TIERS[plan.min_tier - 1] if late else "",
-                 called(code for code in plan.want.late if code not in gone), own, plan.lap_text(), sure)
+                 called(code for spot in plan.spots for code, _n in spot.members if code not in mine), foes=_foes(plan.spots, level), own=own, lap=plan.lap_text(), sure=sure, least=plan.min_tier, **levels)
 
 
 def order_of(draft: Draft, told: Guess) -> dict:
     """单子 → actions.hunt 要的那几样。这张图上去不了的那几种不带，那一行里写过了。anyway：没扫过图、有没抓的、过了 4 点，都在这一页问过、写明白了，
-    进了游戏不用再问一遍，那时候人可能走开了，没人答它就一直干等。"""
+    进了游戏不用再问一遍，那时候人可能走开了，没人答它就一直干等。low：每次都写，流程就在那一级打，不替他往高调；这个号还不能调的不写。"""
     here = [want for want in draft.wants if (told.of(want) or {}).get(draft.region, (0,))[0]]
     return dict(kinds=[(want.code, want.family) for want in here], region=draft.region, hours=float(draft.hours),
-                after=draft.after, tiers=draft.tiers, who=draft.who, raise_first=draft.raise_first, dress=draft.dress, past=draft.past, most=_round(), anyway=True)
+                after=draft.after, low=draft.low if draft.tiers else None, tiers=draft.tiers, who=draft.who, raise_first=draft.raise_first, dress=draft.dress, past=draft.past, most=_round(), anyway=True)
 
 
 def past_four(now, hours: int) -> bool:
@@ -389,6 +523,8 @@ class Kind:
     have: bool = False                 # 单子上已经有它了
     sure: bool = False                 # 看过地形了，几处是准的
     locked: str = ""                   # 要做完哪张图的主线才有，写图的代号；不用的是空串
+    other: int = 0                     # 这一级去不了，改成第几级就去得了；这一级就去得了的是 0
+    level: int = 1                     # 这会儿选的是第几级
 
 
 class KindCells(_Paint):
@@ -409,15 +545,20 @@ class KindCells(_Paint):
             size = picture.deviceIndependentSize()
             painter.drawPixmap(round(rect.left() + 8 + (self.PIC - size.width()) / 2), round(rect.center().y() + 1 - size.height() / 2), picture)
         body = QRect(rect.left() + self.PIC + 18, rect.top(), rect.width() - self.PIC - 32, rect.height())
-        wide = self.line(painter, body, said_places(one), "note", "text3" if one.have or one.there else "text2",
+        wide = self.line(painter, body, said_places(one), "note", "text3" if one.have or one.there or one.other else "text2",
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         self.line(painter, body.adjusted(0, 0, -wide - 10, 0), one.name, "body", "text3" if one.have else "text")
         painter.restore()
 
 
 def said_places(one: Kind) -> str:
-    return t("hunt.have") if one.have else t("hunt.only_locked" if one.locked else "hunt.only", map=one.there) if one.there else \
-        t("hunt.places_locked" if one.locked else "hunt.place_n", places=t("hunt.places_sure" if one.sure else "hunt.places", n=one.here))
+    if one.have:
+        return t("hunt.have")
+    if one.there:
+        there = t("hunt.only_locked" if one.locked else "hunt.only", map=one.there)
+        return t("hunt.list_there", where=there, n=one.other) if one.other else there
+    places = t("hunt.places_sure" if one.sure else "hunt.places", n=one.here) if not one.other else t("hunt.list_up" if one.other > one.level else "hunt.list_down", n=one.other)
+    return t("hunt.places_locked" if one.locked else "hunt.place_n", places=places)
 
 
 # ---- 单子上的一行 ----
@@ -452,32 +593,56 @@ class WantRow(QFrame):
         row.addLayout(words, 1)
         row.addWidget(self.drop, 0, Qt.AlignmentFlag.AlignTop)
 
-    def show_places(self, found: dict | None, region: str, own: frozenset, late: bool = False, sure: bool = False) -> None:
+    def show_places(self, found: dict | None, region: str, own: frozenset, needs: dict | None = None, level: int = 0, sure: bool = False, vain: dict | None = None) -> None:
         """found：每张图上几处能去、去不了的为什么（Guess.of），还没算出来是 None，先照旧。own：这张图上真打得到的是哪几种。
-        late：他挑的这种要高一档才出现，这次碰不上；单独打它，流程会调上去。sure：看过地形了，不说「大约」。"""
+        needs：这一级还不出现的，各要第几级（Guess.needs）；vain：其中换了等级也打不到的，为什么（Guess.vain）。level：现在选的是第几级；这个号还不能调的是 0，不叫他去选。sure：看过地形了，不说「大约」。"""
         if (looks := (self.want, self.devicePixelRatioF())) != self._dressed:
             self._dressed = looks
             put(self.family, self.want.family)
             self.picture.setPixmap(face(self.want.code, SIDE, looks[1]))
-        own = own.intersection(self.want.line.codes)
-        now = found, region, self.want, own, late, sure
+        own, (needs, vain) = own.intersection(self.want.line.codes), ({code: one for code, one in (some or {}).items() if code in self.want.line.codes} for some in (needs, vain))
+        now = found, region, self.want, own, needs, level, sure, vain
         if found is None or now == self._shown:
             return
         self._shown = now
         kin = "、".join(_name(code) for code in self.want.line.codes if code != self.want.code and code in own)          # 跟着它打得到的那几种
         place, (n, why) = MAPS[region], found.get(region, (0, {}))
         lone = bool(kin) and self.want.code not in own                                  # 打得到的只有它的进化形态
-        if n:
-            about, some = "" if sure else t("hunt.about"), t("hunt.there" if sure else "hunt.about")
-            self.note.say(t("hunt.row_late" if late else "hunt.row_kin", map=place, name=_name(self.want.code), names=kin, about=some, n=n) if lone else
-                          t("hunt.row_family", names=kin, map=place, about=about, n=n) if kin else t("hunt.row", map=place, about=about, n=n))
-            from src.kibo.hunt_plan import rest
-            if others := rest(why):                                # 只有几处的，他会问别的为什么不去
-                self.note.say(self.note.text() + t("hunt.row_rest", why=others))
+        from src.kibo.hunt_plan import rest, told
+        need, about, some = needs.get(self.want.code, 0), "" if sure else t("hunt.about"), t("hunt.there" if sure else "hunt.about")
+        when = lambda code: (needs.get(code), vain.get(code, ""))                       # 要到第几级；换过去也打不到的，为什么
+        mine = when(self.want.code)
+        same = "、".join(dict.fromkeys(_name(code) for code in (self.want.code, *needs) if when(code) == mine))             # 和他挑的这一种一样要到那一级的
+        if need and level:                                         # 他挑的这一种要高一级才出现，说清要第几级
+            said = t("hunt.row_vain", names=same, n=need, why=mine[1]) if mine[1] else ""
+            said += (t("hunt.row_only", names=kin, map=place, about=some, k=n) if n else t("hunt.row_drop")) if said else \
+                t("hunt.row_part", name=same, n=need, names=kin, map=place, about=some, k=n) if n else t("hunt.row_need", name=same, n=need, now=level)
+            needs = {code: one for code, one in needs.items() if when(code) != mine}
+        elif n:
+            said = t("hunt.row_kin", map=place, name=_name(self.want.code), names=kin, about=some, n=n) if lone else \
+                t("hunt.row_family", names=kin, map=place, about=about, n=n) if kin else t("hunt.row", map=place, about=about, n=n)
         else:
-            from src.kibo.hunt_plan import told
-            self.note.say(t("hunt.row_out", told=told(found)))
+            said = "" if need else t("hunt.row_out", told=told(found))
+        if n or need:
+            for one in dict.fromkeys(map(when, needs)) if level else (None,) * bool(needs):    # 带着的进化形态，这一级碰不上的
+                names = "、".join(dict.fromkeys(_name(code) for code in needs if one in (None, when(code))))
+                said += t("hunt.row_never", names=names) if one is None else t("hunt.row_vain", names=names, n=one[0], why=one[1]) if one[1] else t("hunt.row_missed", names=names, n=one[0])
+            if others := rest(why):                                # 只有几处的，他会问别的为什么不去
+                said += t("hunt.row_rest", why=others)
+        if need and not n and (there := {one: row for one, row in found.items() if one != region and row[0]}):          # 另一张图上打得到的，也告诉他
+            said += t("hunt.row_rest", why=told(there))
+        self.note.say(said)
         self.note.dress(ink="warn" if lone or not n else "text2")
+
+
+class _Steady(QObject):
+    """滚轮从下拉框上面滚过，滚的是页面，不换选着的那一项：选完它还拿着键盘，不管的话往下翻一翻，存着的世界等级就悄悄变了。方向键照旧。"""
+
+    def eventFilter(self, _combo, event) -> bool:
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        event.ignore()                                         # 没人要的滚轮会交给外面那一层
+        return True
 
 
 class HuntPanel(Setting):
@@ -490,6 +655,7 @@ class HuntPanel(Setting):
         self.finding, self.refused, self._sifted, self._barred = False, "", None, ("", False)
         self._about = None                                     # 正问着「先去跑图吗」，问的时候哪几张还没扫过
         self.files, self.files_at = ((), {}), float("-inf")    # 本机资料的样子：(哪几版, 哪几张图的地形用不了)，和几时看的
+        self.tops = {}                                         # 上次看到这个号最高能选第几级（unlocked）
         self.now = StartPanel()                                # 跑起来以后整个换成它
         self.now.shrinks = False                               # 它在这一块里，不是一个小窗：缩成小条的话，问的话、能选的都看不见了
         self.now.asks_where = False                            # 换在哪里跑在首页，这里正打着，不给换
@@ -548,6 +714,15 @@ class HuntPanel(Setting):
             self.region.add_tab(region, MAPS[region]).setAccessibleName(MAPS[region])
         self.region.current_changed.connect(lambda region: self._set(region=region))
         column.addWidget(Line(t("hunt.where"), self.region, under=True))
+        self.low = choose([_level_name(n) for n in range(1, TOP + 1)], lambda i: self._set(low=i + 1))        # 打的时候用第几级。排在奇波前面：有哪几种、有几处，跟着它变
+        self.low.installEventFilter(_Steady(self.low))
+        self.low_row, self.low_say, self.low_go, self.low_cost = Line(t("hunt.low"), self.low, t("hunt.low_note")), Text(face="small", ink="text2"), Link(), Text(face="small", ink="text2")
+        self.low_go.clicked.connect(self._take_better)
+        self._offered = 0                                      # 那个链接上写着改成第几级。没摆出来是 0
+        for widget in (self.low_row, self.low_say, self.low_go, self.low_cost):
+            column.addWidget(widget)
+        self.tiers = flip(lambda on: self._set(tiers=not on))
+        column.addWidget(Line(t("hunt.tiers"), self.tiers, t("hunt.tiers_note")))
         column.addWidget(Text(t("hunt.what"), "panel"))
         self.empty = Text(t("hunt.first"), "small", "text2")
         column.addWidget(self.empty)
@@ -623,18 +798,16 @@ class HuntPanel(Setting):
             self.after.add_tab(key, t(f"hunt.after_{key}")).setAccessibleName(t(f"hunt.after_{key}"))
         self.after.current_changed.connect(lambda key: self._set(then=key))
         column.addWidget(Line(t("hunt.after"), self.after, under=True))
-        self.tiers = flip(lambda on: self._set(tiers=not on))
-        column.addWidget(Line(t("hunt.tiers"), self.tiers, t("hunt.tiers_note")))
         self.card, inside = QFrame(), QVBoxLayout()
         self.card.setObjectName("card")
         self.card.setLayout(inside)
         inside.setContentsMargins(12, 10, 12, 12)
         inside.setSpacing(4)
         self.all, self.within = Text(), Text(face="small")
-        self.each, self.late, self.others, self.level, self.night = (Text(face="small", ink="text2") for _ in range(5))
+        self.each, self.higher, self.others, self.level, self.night = (Text(face="small", ink="text2") for _ in range(5))
         self.sweep, self.sweep_go = Text(face="small", ink="warn"), Link(t("hunt.sweep_go"))
         self.sweep_go.clicked.connect(self._sweep)
-        for widget in (Text(t("hunt.guess"), "panel"), self.all, self.within, self.each, self.late, self.others, self.level, self.night, self.sweep, self.sweep_go,
+        for widget in (Text(t("hunt.guess"), "panel"), self.all, self.within, self.each, self.higher, self.others, self.level, self.night, self.sweep, self.sweep_go,
                        Text(t("hunt.guess_note"), "note", "text3")):
             inside.addWidget(widget)
         column.addWidget(self.card)
@@ -681,9 +854,15 @@ class HuntPanel(Setting):
     def _wants(self, wants) -> None:
         wants = [*wants]
         land = self.land                                              # 替他勾的，那几种都不要了就跟着勾掉。地形还没看好的说不准，先留着
-        stay = lambda region: land is None or any(land.quest(region, (one.code,)) or one.code in land.hidden(region, self.draft.tiers) or not land.sure(region) and land.lock(region, (one.code,)) for one in wants)
+        stay = lambda region: land is None or any(land.quest(region, (one.code,)) or land.veiled(region, one.code) or not land.sure(region) and land.lock(region, (one.code,)) for one in wants)
         done = [one for one in self.draft.done if one not in self.draft.guessed or stay(one)]
         self._set(wants=[[one.code, one.family] for one in wants], done=done, guessed=[one for one in self.draft.guessed if one in done])
+
+    def _take_better(self) -> None:
+        """「改成几级，……」：只有他点了才换，软件不替他换。换成链接上写着的那一级：正重算着的时候，算好的已经清空了。这一行跟着就收起来了，键盘先放到下拉框上。"""
+        if self._offered:
+            self.low.setFocus()
+            self._set(low=self._offered)
 
     def _family(self, want: Want, on: bool) -> None:
         """勾上以后它带着的那几种，单独加过的收掉，和列表里写「加过了」是一个意思。"""
@@ -702,24 +881,20 @@ class HuntPanel(Setting):
         (self.word if on else self.add).setFocus()
 
     def _sift(self) -> None:
-        """这张图上有的在前，处数多的在前；只在另一张图上有的排后面，加了那一行会写明白。外壳每一拍都会叫，什么都没变就不动：重排一次，键盘选到哪就丢了。"""
+        """这张图上有的在前，处数多的在前；换一级才有的排在它们后面，只在另一张图上有的再后面，加了那一行会写明白。外壳每一拍都会叫，什么都没变就不动：重排一次，键盘选到哪就丢了。"""
         if self.land is None:
             return
-        region, tiers, word, done = self.draft.region, self.draft.tiers, self.word.text().strip(), self.draft.done
-        if (now := (self.land.stamp, region, tiers, word, done, self.draft.wants, *map(self.land.sure, FULL_ORDER))) == self._sifted:
+        region, word, done = self.draft.region, self.word.text().strip(), self.draft.done
+        if (now := (self.land.stamp, region, self.draft.low, self.draft.tiers, word, done, self.draft.wants, *map(self.land.sure, FULL_ORDER))) == self._sifted:
             return
         self._sifted = now
-        have = self._have()
-        hidden = {one: {} if one in done else self.land.hidden(one, tiers) for one in FULL_ORDER}
-        kinds = {one: {**self.land.every(one, tiers, one in done), **hidden[one]} for one in FULL_ORDER}
-        here, rows = kinds[region], []
-        lock = lambda where, code: where if where not in done and (code in hidden[where] or self.land.quest(where, (code,))) else ""
-        for code, n in here.items():
-            rows.append(Kind(code, _name(code), n, have=code in have, sure=self.land.sure(region), locked=lock(region, code)))
-        for other in FULL_ORDER:
-            if other != region:
-                rows += [Kind(code, _name(code), 0, MAPS[other], code in have, locked=lock(other, code)) for code in kinds[other] if code not in here]
-        rows = sorted((one for one in rows if word in one.name), key=lambda one: (bool(one.there), -one.here, one.name))
+        have, rows = self._have(), []
+        kinds = {one: self.land.listed(one, self.draft.at(one), one in done, self.draft.tiers) for one in FULL_ORDER}
+        for where in (region, *(one for one in FULL_ORDER if one != region)):
+            for code, (n, other, locked) in kinds[where].items():
+                if where == region or code not in kinds[region]:
+                    rows.append(Kind(code, _name(code), n if where == region else 0, "" if where == region else MAPS[where], code in have, self.land.sure(where), where if locked else "", other, self.draft.at(where)))
+        rows = sorted((one for one in rows if word in one.name), key=lambda one: (bool(one.there), bool(one.other), -one.here, one.name))
         self.list.show_rows(rows)
         self.list.setVisible(bool(rows))
         self.nothing.say("" if rows else self._missing(word))
@@ -733,7 +908,7 @@ class HuntPanel(Setting):
         from src.kibo.hunt_plan import told
         books = self.land.books
         code = next((code for book in books.values() for spot in book.spots for code, _n in spot.members if word and word in _name(code) and _fair(code)), "")
-        return t("hunt.find_out", name=_name(code), told=told({region: self.land.alone(region, code, self.draft.tiers, region in self.draft.done) for region in books})) if code else t("hunt.find_none")
+        return t("hunt.find_out", name=_name(code), told=told({region: self.land.alone(region, code, self.draft.at(region), region in self.draft.done) for region in books})) if code else t("hunt.find_none")
 
     def _have(self) -> set:
         """单子上已经有的，连同各自带着的进化形态。"""
@@ -759,6 +934,7 @@ class HuntPanel(Setting):
 
     def _surveyed(self, land) -> None:
         self.land, self.told = land or Land(stamp=stamp()), Guess()
+        self.tops = unlocked()
         self._reckon()
         self.sync()
 
@@ -804,7 +980,8 @@ class HuntPanel(Setting):
         if not self.draft.wants:
             return t("hunt.need_one"), False
         if self.told.why:
-            return self.told.why, False
+            told, top = self.told, self._top()
+            return t("hunt.need_unlock", n=told.better, top=top) if told.better > max(top, self.draft.at()) else told.why, False
         if facts.phase != "idle" or facts.chore is not None and facts.chore.ok is None or going(find()):      # 正看着家园、背包的，一开始打就把它挤掉了
             return t("hunt.busy"), False
         if why := closed(facts):
@@ -941,6 +1118,7 @@ class HuntPanel(Setting):
             self._load()
         if _now() - self.files_at >= LOOK_S:
             self.files, self.files_at = (stamp(), grounds()), _now()
+            self.tops = unlocked() if self.land is not None else {}            # 头一眼先不看：那边的东西头一次导入慢，等后台读资料的时候带进来
         if (self.land is None or self.land.stamp != self.files[0]) and not self.behind.busy:
             self._survey()
         elif self.land is not None and not self.behind.busy and self.draft.wants and self.told.swept != self._swept():
@@ -970,6 +1148,7 @@ class HuntPanel(Setting):
         self.raise_row.setVisible(draft.tiers)                 # 这个号还不能调世界等级的，没有这回事
         put(self.after, draft.after)
         put(self.tiers, not draft.tiers)
+        self._sync_level()
         self._sync_rows()
         self._sync_guess()
         if self.told.fits(draft) or self.land is None or not draft.wants:
@@ -990,13 +1169,82 @@ class HuntPanel(Setting):
         put(self.agree, not risky)
         self.settled.show(None if why or asking else "go")
         told = self.told if self.told.draft == draft else Guess()           # 单子刚改过、还没重算出来的那一眼，先不写数
-        ahead = t("hunt.go_sum", mean=told.mean, n=told.kills) if told.mean else ""        # 「大概会怎样」在下面，窗口小的时候要翻才看得到
+        ahead = t("hunt.go_sum_high" if draft.at() > _levels(draft.region)[0] else "hunt.go_sum", mean=told.mean, n=told.kills) if told.mean else ""        # 「大概会怎样」在下面，窗口小的时候要翻才看得到。高一级的快慢没量过，这一句里就要说
         self.why.say("" if asking else why or self.refused or ahead + (t("hunt.go_note_desk", key=stop_key(facts)) if facts is not None and facts.where == "desk" else t("hunt.go_note" if facts is None or facts.enter or facts.link == "on" else "hunt.go_note_hand")))       # 以前点过同意的看不到 first_desk，要小心的都得写在这一句里
         self.why.dress(ink="bad" if self.refused and not why else "text2")
         self.back.setVisible(back and not asking)
         self.fixed.setText(t("hunt.link_fixed_off" if p_auto.plan().get(p_auto.CHECK) is False else "hunt.link_fixed"))        # 关了开跑前核对的，任务不会再看
         self.fixed.setVisible(bool(why) and not asking and unfit(self.catch.radio.isChecked()) == (why, True))
         self.desk_row.show_left(facts, not asking and facts is not None and facts.where == "back")
+
+    def _top(self) -> int:
+        """上次看到这个号在这张图上最高能选第几级。没看过的当都能选。"""
+        return self.tops.get(self.draft.region, TOP)
+
+    def _sync_level(self) -> None:
+        """打的时候用第几级，下面那几句：到了这张图上是第几级；要去打的几级、比不比队伍高；上次看到最高能选到哪；改成几级更合适，会换来什么。只提醒，不拦、不替他换。"""
+        draft, told, land = self.draft, self.told, self.land
+        put(self.low, draft.low - 1)
+        self.low_row.setVisible(draft.tiers)
+        if not draft.tiers:
+            self._offered = 0
+            for widget in (self.low_say, self.low_go, self.low_cost):
+                widget.hide()
+            return
+        if draft.wants and land is not None and not told.fits(draft):           # 还没算完的那一眼照旧，不闪
+            return
+        note = t("hunt.low_note") + (t("hunt.low_floor", map=MAPS[draft.region], n=draft.at()) if draft.at() != draft.low else "")
+        said, warns = self._level_words()
+        self.low_row.note.say(note)
+        self.low_say.say(said)
+        self.low_say.dress(ink="warn" if warns else "text2")
+        if (tale := said if warns else note + said) != self.low.accessibleDescription():         # 念给读屏软件的：要紧的先说，平常那句就不念了
+            self.low.setAccessibleDescription(tale)
+        self._offer()
+
+    def _level_words(self) -> tuple:
+        """下拉框下面那几句，最要紧的在前：(写什么, 是不是要提醒他)。"""
+        draft, told, land = self.draft, self.told, self.land
+        at, floor, top, team, said, warns = draft.at(), _levels(draft.region)[0], self._top(), land.level if land is not None else None, [], False
+        if land is not None and team is None and at > floor:
+            said, warns = [t("hunt.low_unknown")], True
+        if told.foes:
+            (a, b), lv = told.foes, _span(told.foes)
+            if team is not None and b > team:
+                warns = True
+                said.append(t("hunt.low_beyond" if told.why else "hunt.low_hard" if a > team else "hunt.low_hard_some", at=lv, n=team) + (t("hunt.low_hard_floor") if at == floor else "" if told.why else t("hunt.low_hard_down")))
+            else:
+                over = t("hunt.low_over") if told.here.strong else ""
+                said.append(t("hunt.low_foes", at=lv, over=over) if team is None else t("hunt.low_foes_team", at=lv, over=over, n=team))
+        if top < at:
+            stops = told.least > top                           # 解锁到的那一级还碰不上单子上的几种：流程不会低一级打，会停下
+            warns |= stops
+            said.insert(0 if stops else len(said), t("hunt.low_locked_stop", name=_level_name(top), n=told.least) if stops else t("hunt.low_locked", name=_level_name(top)))
+        if told.better > max(at, top):
+            said.append(t("hunt.low_locked_up", names=self._gains(), n=told.better, name=_level_name(top)))
+        return "".join(said), warns
+
+    def _gains(self) -> str:
+        gains = self.told.gains
+        return t("hunt.and_more", name=gains[0], n=len(gains)) if len(gains) > 1 else "".join(gains)
+
+    def _offer(self) -> None:
+        """「改成几级，……」那个链接，和换过去要付出什么。那一级上次看到还没解锁的不摆：换了也是白换。"""
+        told, team = self.told, self.land.level if self.land is not None else None
+        self._offered = told.better if told.better <= self._top() else 0
+        self.low_go.setVisible(bool(self._offered))
+        cost = []
+        if self._offered and told.gains:                       # 往下改的只会更好打
+            top, now = (rung.foes[1] if rung.foes else 0 for rung in (told.there, told.here))
+            if top > now > 0 if team is None else top > team:
+                cost.append(t("hunt.low_cost_up" if team is None else "hunt.low_cost_hard", n=top))
+            if told.there.places < told.here.places:
+                cost.append(t("hunt.low_cost_few", old=told.here.places, n=told.there.places))
+        self.low_cost.say(t("hunt.low_cost", told="，".join(cost)) if cost else "")
+        if self._offered:
+            self.low_go.setText(t("hunt.low_go_up", n=self._offered, names=self._gains()) if told.gains else t("hunt.low_go_down" if told.calm else "hunt.low_go_more", n=self._offered))
+            self.low_go.setAccessibleName(f"{t('hunt.low')}{self.low_go.text()}")
+            self.low_go.setAccessibleDescription(self.low_cost.text())
 
     def _sync_rows(self) -> None:
         draft, land = self.draft, self.land or Land()
@@ -1013,7 +1261,7 @@ class HuntPanel(Setting):
                 self.kinds.addWidget(row)
         for row in self.rows:
             row.show_places(self.told.of(row.want) if self.told.fits(draft) else None, draft.region, self.told.own,
-                            draft.tiers and _name(row.want.code) in self.told.missed, self.told.sure)
+                            self.told.needs, draft.at() if draft.tiers else 0, self.told.sure, self.told.vain)
         lock = land.lock(draft.region, [code for want in draft.wants for code in want.line.codes])
         self.done.setVisible(bool(lock))
         self.done.setText(t("hunt.quest_done", quest=lock))
@@ -1039,7 +1287,7 @@ class HuntPanel(Setting):
         facts = self.fed.facts
         self.each.say("\n".join(t("hunt.guess_one" if one.mean else "hunt.guess_one_never", name=one.name, k=one.places, n=one.kills, mean=one.mean)
                                 for one in told.shares) if len(told.shares) > 1 else "")
-        self.late.say(t("hunt.late", names="、".join(told.late), tier=told.tier) if told.late else t("hunt.missed", names="、".join(told.missed)) if told.missed else "")
+        self.higher.say(t("hunt.guess_high") if told.draft.at() > _levels(told.draft.region)[0] else "")
         self.others.say(t("hunt.others", names="、".join(told.others)) if told.others else "")
         self.level.say(t("hunt.no_level") if self.land is not None and self.land.level is None else "")
         self.night.say(t("hunt.past_four") + (t("hunt.past_four_desk") if facts.where == "desk" else "") if facts is not None and past_four(facts.now, told.draft.hours) else "")

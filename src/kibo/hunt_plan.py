@@ -31,6 +31,7 @@ from .species_index import SPECIES
 SCENES = {100: "xysg", 101: "fls"}
 MAPS = {"xysg": "新芽山谷", "fls": "弗利斯城邦"}
 LOCKED = {"xysg": "约定的夙愿之星", "fls": "风暴阴霾之下"}          # 做完这个主线，那张图上带任务条件的刷新点才有东西。能出特殊奇波的只有这一个条件（2026-12-29 数过解包资料）
+FLOOR = {"xysg": 1, "fls": 2}          # 每张图最低是第几档：弗利斯城邦没有第 1 档（2026-12-29 数过本机资料，622 处都从第 2 档起）
 FILE, SCHEMA = "hunt.json", 1
 SPAWNS, LEVELS, CITY = ("gapfill/world/world/spawn_points.json", "tables/local/tables/world_difficulty_obj_level.json",
                         "tables/local/tables/world_difficulty_city.json")     # 刷新点；每档几级；哪一档起才出现
@@ -249,6 +250,11 @@ class Want:
     sites: tuple = ()                  # 只去这几群，写「群落12」；空是哪群都行
     late: tuple = ()                   # 选了、可是这一档还不会出现的编号
     past: bool | None = None           # 当他做完了主线，带任务条件的地方也去。None 是没说，照单子自己看，见 past()
+
+
+def step(region, low) -> int:
+    """用户选的「打第几级」，在这张图上是第几档：没有那么低的，就是这张图最低的那一档。界面、单子、计划、流程都问这一个。"""
+    return max(low, FLOOR.get(region, 1))
 
 
 def never(spot, past) -> bool:
@@ -652,6 +658,7 @@ class HuntPlan:
     forecast: Forecast
     dropped: dict                      # {原因: 几处}
     min_tier: int = 1                  # 低于这一档，表里没写这种奇波会出现
+    first_tier: int = 1                # 低于这一档，要打的几种一种都不出现
     absent: tuple = ()                 # 单子上有、这次一处都去不了的几系：((哪一系, {图: (几处, {缘故: 几处})}), ...)
     others: tuple = ()                 # 单子上没有的那些站在哪：((x, z, ...), ...)。它们今天头一批里也会出特殊的，靠这个分清是谁的
     lap: float = LAP_S                 # 一圈最多忙几秒
@@ -770,12 +777,13 @@ def build(spots, want, rates, *, region, pace=Pace(), start=None, keep_out=(), a
     if not tour:
         raise ValueError(nowhere(absent) if want.lines else f"没有能去打的地方（{_counted(dropped) or '这张图上没有'}）")
     whole = {s.key: s for s in kept}
-    least = max([1, *(tier for code, tier in (gates or {}).items() if tier <= now.tier and any(code == c for s in tour for c, _ in s.members))])
+    begins = [(gates or {}).get(code, 1) for code in {code for s in tour for code, _ in s.members}]
+    least = max([1, *(tier for tier in begins if tier <= now.tier)])
     first = min(range(len(tour)), key=lambda i: (dist(start, tour[i].where) if start else 0., tour[i].key))
     order = tuple(tour[first:] + tour[:first])
     at = wide.index(order[0])
     left = tuple(whole[s.key] for s in sorted(some, key=lambda s: -_worth(s, rates)) if s not in tour)
-    return HuntPlan(region, now, tuple(whole[s.key] for s in order), pace, rates, forecast(order, rates, pace, swept=swept), dropped, least, tuple(absent.items()),
+    return HuntPlan(region, now, tuple(whole[s.key] for s in order), pace, rates, forecast(order, rates, pace, swept=swept), dropped, least, min(begins), tuple(absent.items()),
                     lap=lap, most=max(1, most), left=left, more=tuple(whole[s.key] for s in wide[at:] + wide[:at]))
 
 

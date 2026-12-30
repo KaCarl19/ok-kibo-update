@@ -1164,7 +1164,7 @@ class Shell(Guide, QObject):
         return self.state.facts.phase != "idle" and self.state.facts.hunt is not None
 
     def _tier(self) -> str:
-        """打奇波时调低了、还没调回去的世界等级。"""
+        """打奇波时换过、还没调回去的世界等级。"""
         facts = self.state.facts
         return facts.hunt.tier if facts.hunt is not None and facts.hunt.tier else facts.left_low[0][1] if facts.left_low else ""
 
