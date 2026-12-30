@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 import time
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
@@ -17,7 +18,7 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack, game_version, launcher_version, servers, stats_cloud
+from src.kibo import consent, data_pack, game_version, launcher_version, mirror_git, servers, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
@@ -845,7 +846,7 @@ class AboutPanel(Setting):
 
     def _update(self) -> None:
         """外壳来办：正在跑图时它会拦住，说先停下。从图标打开的，头一下只把软件会先关掉说清楚：摆在提醒条上，那里可能正收着，所以这里也写。"""
-        if not launcher_version.by_icon or self._told == self.new:
+        if not launcher_version.by_launcher() or self._told == self.new:
             self.pressed.emit(Press("", "update", self.new))
         else:
             line = launcher_version.words()
@@ -857,7 +858,7 @@ class AboutPanel(Setting):
     def _updated(self, result) -> None:
         worked, error = result
         self.new = "" if worked else self.new
-        self._result((t("set.updating_icon" if launcher_version.by_icon else "set.update_done"), "good") if worked else (t("set.update_failed"), "warn"), "" if worked else str(error or ""))
+        self._result((t("set.updating_icon" if launcher_version.by_launcher() else "set.update_done"), "good") if worked else (str(error) if re.search(r"[\u4e00-\u9fff]", str(error or "")) else t("set.update_failed"), "warn"), "" if worked else str(error or ""))      # 中文的是我们自己写的，照说；框架报的是英文
 
     def _result(self, said: tuple, detail: str = "") -> None:
         self.said = said
@@ -868,7 +869,7 @@ class AboutPanel(Setting):
         """它忙着的时候说它在忙什么，不管是从哪里点的；闲着就说最近一次的结果。"""
         busy = getattr(self._card, "_busy", False) is True
         looking = busy and not self._card.check_progress.isHidden()
-        text, ink = (t("set.checking"), "text2") if looking else (t("set.updating_icon" if launcher_version.by_icon else "set.updating"), "text") if busy else self.said
+        text, ink = (t("set.checking"), "text2") if looking else (mirror_git.doing or t("set.updating_icon" if launcher_version.by_launcher() else "set.updating"), "text") if busy else self.said
         self.news.say(text)
         self.news.dress(ink=ink)
         self.update_go.setVisible(bool(self.new) and not busy)

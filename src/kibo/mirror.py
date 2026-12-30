@@ -2,7 +2,8 @@
 
 没填的人什么都不变，更新照旧从 GitHub 免费下。填了的分两种：
 - 便携版：更新程序（pyappify）本来就会从 Mirror酱 下，缺的只是 CDK。arm() 让它来这里拿，并且排到 GitHub 前面；下不动时它自己换回 GitHub。
-- 安装版：更新归启动器管，启动器不认 Mirror酱。这里替用户问一次最新的是几，拿到安装程序的下载地址，交给浏览器去下。
+- 安装版：更新归启动器管，启动器只认 GitHub。arm() 换掉查新版、换新版那两下：先问 Mirror酱，下包、换文件都在 mirror_git.py，不成再请启动器。
+- 找不到版本库的（开发环境）：替用户问一次最新的是几，拿到安装程序的下载地址，交给浏览器去下。
 
 CDK 只存在 Windows 凭据管理器里，也不放进环境变量：那样从软件里开的游戏、浏览器都会带着一份。它和下载地址都写在网址上，所以网址不进日志，也不进报错的话。
 带着 CDK 问，有新版时就算用掉当天的一次：只有保存、下载时才带。
@@ -20,15 +21,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from src.kibo import secret_store
+from src.kibo import mirror_git, secret_store
 
 logger = logging.getLogger(__name__)
 API = "https://mirrorchyan.com/api/resources/ok-kibo/latest"
 SITE = "https://mirrorchyan.com/zh/projects?rid=ok-kibo&source=ok-kibo"
 NAME = "mirrorchyan/cdk"
 SOURCE = "PYAPPIFY_UPDATE_SOURCE"       # pyappify.package_update 认的名字：先从哪里下
-WAIT_S, GITHUB_S = 15., 20.
-PACKAGE, SETUP, NONE = "package", "setup", "none"       # 这一份怎么从 Mirror酱 更新：更新程序自己下包；下安装程序盖着装；用不上
+WAIT_S, GITHUB_S, LAUNCHER_S = 15., 20., 40.
+PACKAGE, GIT, SETUP, NONE = "package", "git", "setup", "none"       # 这一份怎么从 Mirror酱 更新：更新程序自己下包；安装版，换版本库；下安装程序盖着装；用不上
 _looking = threading.local()            # 这个线程正在查最新的是几，用不着 CDK
 # 业务代码 → (给用户看的话, CDK 还留不留)。出处：MirrorChyan/docs 的 ErrorCode.md
 WHY = {7001: ("这个 CDK 过期了，去 Mirror酱 续上，或者换一个。", False), 7002: ("CDK 不对，回 Mirror酱 再复制一次。", False),
@@ -46,6 +47,7 @@ class Answer:
     newer: bool = False                     # 比现在这一版新
     until: float | None = None              # CDK 用到什么时候
     url: str = field(default="", repr=False)        # 下载地址，过一会儿就失效；不许进日志
+    sha256: str = ""                        # 那个包的校验值
 
 
 def tidy(text) -> str:
@@ -65,11 +67,16 @@ def way() -> str:
     try:
         from pyappify import package_update, updates
         if updates.uses_launcher() or not package_update.is_package_install():
-            return SETUP
+            return GIT if mirror_git.home() else SETUP
         return PACKAGE if "mirrorchyan" in package_update.get_update_sources()["sources"] else NONE
     except Exception as error:
         logger.warning("看不出更新归谁管：%s", type(error).__name__)
         return NONE
+
+
+def in_app() -> bool:
+    """安装版，填了 CDK：换新版不用请启动器，软件会自己重开。"""
+    return way() == GIT and secret_store.load(NAME) is not None
 
 
 def arm() -> bool:
@@ -78,13 +85,15 @@ def arm() -> bool:
         os.environ.pop(SOURCE, None)
         return False
     try:
+        import pyappify
         from pyappify import package_update
-        for name, make in (("_cdk", _with_cdk), ("get_version_list", _with_github)):
-            usual = getattr(package_update, name)
+        for place, name, make in ((pyappify, "get_version_list", _git_look), (pyappify, "update_to_version", _git_update)) if way() == GIT else \
+                ((package_update, "_cdk", _with_cdk), (package_update, "get_version_list", _with_github)):
+            usual = getattr(place, name)
             if not getattr(usual, "kibo", False):
                 ours = make(usual)
                 ours.kibo = True
-                setattr(package_update, name, ours)
+                setattr(place, name, ours)
     except Exception as error:
         logger.warning("更新程序接不上 Mirror酱：%s", type(error).__name__)
         return False
@@ -123,6 +132,68 @@ def _with_github(usual):
     return look
 
 
+def _listed(version: str) -> list:
+    """不带 CDK 问 Mirror酱 最新的是几，写成 pyappify 那样的一张单子。"""
+    from pyappify import package_update
+    data = package_update._mirrorchyan_query({"rid": "ok-kibo", "os": "win"}, None, version, "", WAIT_S)
+    notes = {data["version_name"]: package_update._note_lines(data.get("release_note"))}
+    notes.setdefault(version, [])
+    return package_update._entries(notes, version, 10)
+
+
+def _git_look(usual):
+    """安装版查新版：先问 Mirror酱，有更新的就不再请启动器去问 GitHub。启动器查一次会把新版整个取回来，连不上时要等两分钟。"""
+    def get_version_list(*args, **kwargs):
+        if not in_app():
+            return usual(*args, **kwargs)
+        found = None
+        try:
+            found = _listed(mirror_git.now(mirror_git.home()))
+            if any(one["relation"] == "newer" for one in found):
+                return found
+        except Exception as error:
+            logger.warning("查新版，Mirror酱 没答上来：%s", type(error).__name__)
+        try:
+            return usual(*args, **{**kwargs, **({"timeout": LAUNCHER_S} if found else {})})
+        except InterruptedError:
+            raise
+        except Exception as error:
+            if found is None:
+                raise
+            logger.warning("Mirror酱 上没有更新的，GitHub 又没问成：%s", type(error).__name__)
+            return found
+    return get_version_list
+
+
+def _git_update(usual):
+    """安装版换新版：Mirror酱 那条路不成，说一声缘故，照旧请启动器从 GitHub 换。"""
+    def update_to_version(version, **kwargs):
+        if not in_app():
+            return usual(version, **kwargs)
+
+        def with_cdk(now):
+            answer = ask(secret_store.load(NAME) or "", now, package=True)
+            if not answer.good and not answer.keep:
+                drop()
+            return answer
+        try:
+            return mirror_git.update(version, with_cdk, kwargs.get("exit_event"))
+        except mirror_git.NoRoom:
+            raise                                       # 软件照常开着，他腾出地方再点
+        except mirror_git.Failed as error:
+            logger.warning("没从 Mirror酱 换成，改请启动器从 GitHub 换：%s", error)
+            from src.kibo import launcher_version
+            mirror_git.doing = f"{error}改从 GitHub 换" + ("：软件会先关掉，约一分钟换好，再在启动器里点「启动应用」。" if launcher_version.by_icon else "，好了以后软件会自己重开。")
+        try:
+            said = mirror_git.doing
+            mirror_git.wait_idle(version, kwargs.get("exit_event"))        # 启动器是直接结束软件的
+            mirror_git.doing = said
+            return usual(version, **kwargs)
+        finally:
+            mirror_git.doing = ""
+    return update_to_version
+
+
 def keep(cdk: str) -> bool:
     return secret_store.save(NAME, cdk) and arm()
 
@@ -146,7 +217,7 @@ def ask(cdk: str, now: str, *, package: bool, get=None) -> Answer:
         version, until, url = str(data["version_name"]), data.get("cdk_expired_time"), str(data.get("url") or "")
         if urllib.parse.urlsplit(url).scheme != "https":            # 要交给系统去打开，软件又是管理员身份：别的一律不认
             url = ""
-        return Answer(True, version=version, newer=bool(is_greater_version(version, now)), url=url,
+        return Answer(True, version=version, newer=bool(is_greater_version(version, now)), url=url, sha256=str(data.get("sha256") or ""),
                       until=float(until) if isinstance(until, (int, float)) and 1e9 < until < 1e10 else None)      # 毫秒的、「永不过期」的算不出日子
     except Exception as error:                      # 断网、超时、回的不是那种东西。错误里可能带着网址，只记是哪一类
         logger.warning("问 Mirror酱 没问成：%s", type(error).__name__)

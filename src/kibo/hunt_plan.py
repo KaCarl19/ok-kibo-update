@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial
@@ -29,6 +30,7 @@ from .species_index import SPECIES
 
 SCENES = {100: "xysg", 101: "fls"}
 MAPS = {"xysg": "新芽山谷", "fls": "弗利斯城邦"}
+LOCKED = {"xysg": "约定的夙愿之星", "fls": "风暴阴霾之下"}          # 做完这个主线，那张图上带任务条件的刷新点才有东西。能出特殊奇波的只有这一个条件（2026-12-29 数过解包资料）
 FILE, SCHEMA = "hunt.json", 1
 SPAWNS, LEVELS, CITY = ("gapfill/world/world/spawn_points.json", "tables/local/tables/world_difficulty_obj_level.json",
                         "tables/local/tables/world_difficulty_city.json")     # 刷新点；每档几级；哪一档起才出现
@@ -60,6 +62,7 @@ SKIM_M, SKIM_MPS, SKIM_S = 175., 8.5, 3.8          # 贴着地骑过去（skim�
 DEN_FAR_M = 170.                        # 同一个洞里最多跑这么远：洞里上不了坐骑、飞不快，再远也是跑过去快（20261229_154854：隔着 79 米，飞进飞出花了 83 秒还没到）
 STROLL_M, RUN_MPS, TURN_S = 60., 4.5, 1.        # 一路上没有单子外的，离这么近的下一处跑过去，不上坐骑；跑一秒几米；转过去、起步。主人自己最远跑 56 米，跑着的记录一秒四米上下
 DEN_ROOM_M = 12.                       # 洞里从走廊落下来，离地这么高以内没有东西就行，再上面是洞顶
+RIDES_S = 30.                          # 排路线的时候，算哪两处之间能贴着地骑，最多花这么久
 CRUISE_M, SLANT, CLIMB_MPS = 15., .5, 6.                       # 平时离地这么高；往前一米能顺便升降几米；原地一秒升降几米
 PAIRS = 10_000                         # 直着飞过去要爬多高，一共最多算这么多对，从近的算起：一对约 0.1 毫秒，全算满一秒左右。实际用不到：最多的 24 种，要算的不到六千对
 CLASH = "和别的凑不到同一个世界等级，单独开一单能去"        # 去不了的缘故里的一种，后面接「几处」
@@ -208,7 +211,7 @@ class Spot:
     special: bool = True               # 这一处能不能出特殊奇波
     kind: str = "群落"                 # 群落、首领、任务
     appear: str = ""                   # 空是不分昼夜，否则「白天」「夜晚」
-    quest: bool = False                # 出不出现要看任务进度，我们查不到
+    quest: bool = False                # 做完那张图的主线（LOCKED）才有，做没做完我们查不到
     land: tuple | None = None          # 落点；没算过就落在群落中心
     rough: float | None = None         # 落点周围高低差几米；None 没算过
     station: float | None = None       # 最近的传送点离落点几米
@@ -245,6 +248,13 @@ class Want:
     lines: tuple = ()                  # codes 分成几系 (Line, ...)：每一系都要去到，分开记账。空是不分
     sites: tuple = ()                  # 只去这几群，写「群落12」；空是哪群都行
     late: tuple = ()                   # 选了、可是这一档还不会出现的编号
+    past: bool | None = None           # 当他做完了主线，带任务条件的地方也去。None 是没说，照单子自己看，见 past()
+
+
+def never(spot, past) -> bool:
+    """不管哪一档、地形怎样都不会去的：首领、任务怪、不出特殊奇波的、没做完主线还没有的、只在白天或夜里出现的。
+    排计划时不用给它们挑落点、算怎么过去：那些要在地形上找路，一对半秒到一秒多。和 _unfit 里头几条一样，缘故照样在那里说。"""
+    return spot.kind != "群落" or not spot.special or bool(spot.quest and not past) or bool(spot.appear)
 
 
 def choose(spots, want, rates, *, keep_out=(), avoid=None, can_fight=attackable):
@@ -272,8 +282,8 @@ def _unfit(spot, want, rates, keep_out, avoid, can_fight):
         return "不出特殊奇波"
     if not all(map(can_fight, codes)):
         return "有不能打的奇波"          # 要打光才会重生，所以混在一起的也不去
-    if spot.quest:
-        return "要看任务进度才出现"
+    if spot.quest and not want.past:
+        return f"要做完主线「{LOCKED[spot.region]}」才出现"
     if all(code in want.late for code in mine):
         return LATER
     if spot.appear and want.daylight is not (spot.appear == "白天"):
@@ -301,6 +311,21 @@ def _unfit(spot, want, rates, keep_out, avoid, can_fight):
     return ""
 
 
+def behind(spots) -> tuple:
+    """能出特殊奇波的地方，(做完主线才有的那几处住着哪几种, 别处住着哪几种)。"""
+    locked, free = set(), set()
+    for spot in spots:
+        if spot.kind == "群落" and spot.special:
+            (locked if spot.quest else free).update(code for code, _ in spot.members)
+    return frozenset(locked), frozenset(free)
+
+
+def past(spots, lines, sites=()) -> bool:
+    """单子上有没有哪一系，只在做完主线以后才有。选了它，就是他在游戏里见得到：那张图上带任务条件的地方都去。指定了只去哪几群的，只看那几群。"""
+    locked, free = behind([spot for spot in spots if not sites or spot.site in sites])
+    return any(not locked.isdisjoint(line.codes) and free.isdisjoint(line.codes) for line in lines)
+
+
 def _looks(spots, want, gates, climb, fit):
     """能用的每一档各看一遍，留下去得了的系最多的那几档，从低到高：[(这一档的 Want, 留下的, {去掉的缘故: 几处}, 有地方去的几系, 没地方去的几系), ...]。
     有的进化形态要到高一点的档才出现。调高了碰得上它，别的可能就打不过了，所以高低都看，别让一种形态拖累整张单子。climb：能不能往高调。
@@ -318,15 +343,17 @@ def _looks(spots, want, gates, climb, fit):
     return [look for look, far in zip(looks, reach) if far == max(reach)]
 
 
-def places(lines, spots, rates, *, tier=1, max_level=None, sites=(), gates=None, climb=True, keep_out=(), avoid=None, can_fight=attackable):
+def places(lines, spots, rates, *, tier=1, max_level=None, sites=(), gates=None, climb=True, keep_out=(), avoid=None, can_fight=attackable, past=None):
     """填单子的时候问：这几系放在一张单子上，在一张图上各有几处能去，{Line: (几处, {去不了的缘故: 几处})}。spots、gates 是那张图的。
     看哪一档和 build 一个道理。spots 没看过地形、没给首领领地和禁飞区（keep_out、avoid，同 choose）的，就是只照资料说。"""
-    return _each(tuple(lines), list(spots), Want(tier=tier, max_level=max_level, sites=tuple(sites)), gates, climb,
+    return _each(tuple(lines), list(spots), Want(tier=tier, max_level=max_level, sites=tuple(sites), past=past), gates, climb,
                  partial(choose, rates=rates, keep_out=keep_out, avoid=avoid, can_fight=can_fight))
 
 
 def _each(lines, spots, want, gates, climb, fit):
-    looks = _looks(spots, replace(want, codes=tuple(code for line in lines for code in line.codes), lines=lines), gates, climb, fit)
+    codes = tuple(code for line in lines for code in line.codes)
+    want = replace(want, past=past(spots, lines, want.sites) if want.past is None else want.past)
+    looks = _looks(spots, replace(want, codes=codes, lines=lines), gates, climb, fit)
     now, out = looks[0 if looks[0][1] else -1][0], {}        # 哪一档都去不了的，照高的那一档说为什么：照低的说「还不出现」，调高了还是去不了
     for line in lines:
         kept, dropped = fit(filter(line.at, spots), replace(now, codes=line.codes))
@@ -725,6 +752,7 @@ def build(spots, want, rates, *, region, pace=Pace(), start=None, keep_out=(), a
     want.lines 里的每一系，只要有去得了的就至少去一处，剩下的名额给最划算的；一处都去不了的写进 absent，别的照样开。
     elsewhere 是那几系在别的图上的情形 {Line: {图: (几处, {缘故: 几处})}}，说去不了的时候一起说。pure：有不混着别的种类的，就只去不混的。"""
     here = [s for s in spots if s.region == region]
+    want = replace(want, past=past(here, want.lines or (Line("", want.codes),), want.sites) if want.past is None else want.past)
     fit = partial(choose, rates=rates, keep_out=keep_out, avoid=avoid, can_fight=can_fight)
     looks, best = _looks(here, want, gates, climb, fit), None
     for now, kept, dropped, on, gone in looks if easy is not None else looks[:1]:
@@ -859,10 +887,10 @@ def merge(spots):
     """同一群里隔得近的几个刷新点并成一处：人站在旁边，它们本来就会一起围上来。分开算的话，打完这一处，下一处早就没有了，要白等一分钟。"""
     out, groups = [], {}
     for spot in sorted(spots, key=lambda s: s.key):
-        if not spot.site or spot.kind != "群落" or spot.quest or not spot.special or not spot.respawn_s:
+        if not spot.site or spot.kind != "群落" or not spot.special or not spot.respawn_s:
             out.append(spot)
             continue
-        near = groups.setdefault((spot.region, spot.site, spot.appear), [])
+        near = groups.setdefault((spot.region, spot.site, spot.appear, spot.quest), [])          # 做完主线才有的，不和一直都有的并成一处：没做完的人去了只有一半
         room = next((group for group in near if all(dist((spot.x, spot.z), (o.x, o.z)) <= GROUP_M for o in group)), None)
         room.append(spot) if room else near.append([spot])
     return out + [_joined(group) for near in groups.values() for group in near]
@@ -990,11 +1018,25 @@ def _off_port_s(data, port, spot, shut):
     return min(run or inf, round(SKIM_S + float(got[1][-1]) / SKIM_MPS, 1))
 
 
+def _rides(spots, data, shut, dens, clock=time.monotonic) -> dict:
+    """哪两处之间贴着地骑得过去、几米，近的先算。一对要在地形上找半秒到一秒多的路，几十处挤在一片的有上百对：最多算 RIDES_S 秒，剩下的当骑不过去，照旧飞。"""
+    known, until = {}, clock() + RIDES_S
+    pairs = [(gap, i, j) for i, spot in enumerate(spots) for j in range(i + 1, len(spots)) if dens.get(spot.key) is dens.get(spots[j].key)
+             and (gap := _ends(spots[j], spot)[0]) <= SKIM_M] if skim.ON else []
+    for _gap, i, j in sorted(pairs):
+        if clock() > until:
+            known[frozenset((spots[i].key, spots[j].key))] = None
+            continue
+        den = dens.get(spots[i].key)
+        _ride(data, spots[j], spots[i], None if den is not None else shut, () if den is None else den_off(data, den), known)
+    return known
+
+
 def _walks(spots, data, shut, strangers, dens={}):
     """从哪一处打完，跑过去就到下一处。人打完站在哪说不准，从那一处离得最近的站位算起。"""
     def feet(spot):
         return spot.stands or ((spot.x, spot.z, None),)
-    out, rides = [], {}
+    out, rides = [], _rides(spots, data, shut, dens)
     for spot in spots:
         rows = []
         for before in spots:
@@ -1018,12 +1060,17 @@ def _walks(spots, data, shut, strangers, dens={}):
     return out
 
 
+def _ends(before, spot) -> tuple:
+    """两处离得最近的一对站位：(几米, (这头, 那头))。"""
+    return min(((dist(a[:2], b[:2]), (a[:2], b[:2])) for a in before.stands or ((before.x, before.z),) for b in spot.stands or ((spot.x, spot.z),)), key=lambda one: one[0])
+
+
 def _ride(data, before, spot, shut, avoid, known):
     """从 before 打完，贴着地骑到 spot 要几秒，骑不过去的是 None。来回走同一条线，算过一头就不再算；known 记着算过的。"""
     if not skim.ON:
         return None
-    ends = min(((a[:2], b[:2]) for a in before.stands or ((before.x, before.z),) for b in spot.stands or ((spot.x, spot.z),)), key=lambda pair: dist(*pair))
-    if not 1. < dist(*ends) <= SKIM_M:
+    gap, ends = _ends(before, spot)
+    if not 1. < gap <= SKIM_M:
         return None
     pair = frozenset((before.key, spot.key))
     if pair not in known:
@@ -1362,7 +1409,7 @@ def main(argv=None):
     path = write(args.harvest, args.out)
     for region in SCENES.values():
         book = load(region, args.out)
-        print(f"{region}：{len(book.spots)} 个刷新点，{sum(s.special and s.kind == '群落' and not s.quest for s in book.spots)} 个能刷特殊奇波")
+        print(f"{region}：{len(book.spots)} 个刷新点，{sum(s.special and s.kind == '群落' for s in book.spots)} 个能刷特殊奇波，做完主线才有的 {sum(s.special and s.kind == '群落' and s.quest for s in book.spots)} 个")
     print(f"已写到 {path}，{path.stat().st_size / 1e3:.0f} KB")
 
 

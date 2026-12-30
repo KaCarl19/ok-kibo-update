@@ -18,14 +18,24 @@ SWITCH = True
 by_icon = False                         # 这回是不是从图标打开的
 
 
+def by_launcher() -> bool:
+    """从图标打开的，又要请启动器换：换的时候软件会先没了，停在启动器上。填了 Mirror酱 CDK 的在软件里自己换（mirror_git）。"""
+    from src.kibo import mirror
+    return by_icon and not mirror.in_app()
+
+
 def reopen_first() -> bool:
     """这一份换不了自己，要先退出，再从启动器打开。"""
+    return by_launcher() and _stuck()
+
+
+def _stuck() -> bool:
     return by_icon and (not SWITCH or _launcher_open())
 
 
 def words() -> str:
     """有新版可以换的时候说哪一句（texts.py 里的编号）。"""
-    return "alert.update_icon" if reopen_first() else "alert.update_switch" if by_icon else "alert.update_line"
+    return "alert.update_icon" if reopen_first() else "alert.update_switch" if by_launcher() else "alert.update_line"
 
 
 def _launcher_open() -> bool:
@@ -43,9 +53,9 @@ def _launcher_open() -> bool:
 
 
 def _guarded(usual):
-    """旧界面「关于」页上的「更新」不经过外壳，直接叫 pyappify。"""
+    """旧界面「关于」页上的「更新」不经过外壳，直接叫 pyappify。从 Mirror酱 没换成、回头来请启动器的也走这里。"""
     def update_to_version(version, **more):
-        if reopen_first():
+        if _stuck():
             from src.ui.texts import t
             raise RuntimeError(t("alert.update_icon", ver=version))
         return usual(version, **more)

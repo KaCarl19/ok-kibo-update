@@ -17,6 +17,10 @@ def main():
         with TemporaryDirectory(prefix="ok-kibo-map-") as folder, chdir(folder):
             from src.ui.OfflineWindow import run
             return run()
+    from pathlib import Path
+    from src.kibo import mirror_swap    # 只用 Python 自带的：上回换新版断在半路的话，别的可能一半新一半旧
+    if mirror_swap.resume(Path(__file__).resolve().parents[1] / "pyappify-update"):
+        return                          # 先接着换完，换完它会把软件打开
     import ok
     from src.config import config
 
@@ -24,10 +28,11 @@ def main():
     # 新电脑头一次打开要展开随软件带的游戏数据，在后台做，窗口不等它。
     # 要放在这里：上面那句抢「只开一份」的锁，放在它前面的话，连点两次图标，两份会同时展开。
     from threading import Thread
-    from src.kibo import data_pack, game_screen, kicked, launcher_off, launcher_version, mirror, update_fit
+    from src.kibo import data_pack, game_screen, kicked, launcher_off, launcher_version, mirror, mirror_git, update_fit
     Thread(target=data_pack.prepare, name="kibo-data-pack", daemon=True).start()
     kicked.remember()                   # 上次被顶下线、被查以后拦着的，这次打开接着拦
     launcher_version.fill()             # 从图标打开的，替启动器说一声它是几版，不然查不了新版。也要赶在窗口起来查更新以前
+    mirror_git.settle()                 # 上次是从 Mirror酱 换的版本：把启动器记着的版本号也改过来
     mirror.arm()                        # 填过 Mirror酱 CDK 的，更新改从那里下。要赶在窗口起来查更新以前
     update_fit.arm()                    # 便携版下完增量包，先把别的文件也看一遍，套不上的在软件里就下整包
     game_screen.arm()                   # 后台桌面里开游戏以前，窗口的替他换成全屏

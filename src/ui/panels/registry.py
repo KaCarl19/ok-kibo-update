@@ -137,7 +137,7 @@ AUTO = _new(
              narrow=((4, ("routeset", *CATCHING, "habits", "calib")), (5, ("start",)))),
     START,
     PanelSpec("routeset", "auto.routeset", RoutePanel, modes=ADVANCED, min_w=330, min_h=326, max_h=640 + 38, grow=True),       # 大屏上不拉到底，空出一大截
-    PanelSpec("habits", "auto.habits", HabitsPanel, modes=ADVANCED, tall=334 + 38),
+    PanelSpec("habits", "auto.habits", HabitsPanel, modes=ADVANCED, tall=378 + 38),
     PanelSpec("calib", "auto.calib", CalibPanel, modes=ADVANCED, tall=146 + 38, label="move"),
     *((PanelSpec("catchset", "catch.title", CatchPanel, modes=ADVANCED, min_w=380, min_h=300, max_h=640 + 38, grow=True, label="move"),) if CATCHING else ()))
 # 退回旧样子：把 _ROWS 里的 AI 换成下面这一行，再从 RETIRED 里去掉 AgentPanel。「等你点头的事」就只剩通道自己管，界面上点不到

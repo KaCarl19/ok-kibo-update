@@ -21,6 +21,7 @@ from src.kibo import helpers_alive, launcher_off
 from src.kibo.apmap_client import MapState
 from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed, is_sure
 from src.kibo.live_height import LiveHeight
+from src.kibo.rings import Rings
 
 APMAP_DIR = Path(__file__).resolve().parents[2] / "apmap"
 if str(APMAP_DIR) not in sys.path:
@@ -304,6 +305,7 @@ class MapService:
         self.special_kibo_at = 0.0
         self._mark_feedback = None
         self._alert_unlocated = False
+        self._rings = Rings()
         self.special_alerts = None
         self._recorded_marks = set()
         self._retry_after = {}
@@ -371,6 +373,7 @@ class MapService:
             self.special_kibo_at = 0
             self._mark_feedback = None
             self._alert_unlocated = False
+            self._rings = Rings()
             if self.special_alerts is not None:
                 self.special_alerts.stop()
             self._day = day
@@ -663,6 +666,7 @@ class MapService:
                     self._refresh_mount()
                     self._mark_feedback = None
                     self._alert_unlocated = False
+                    self._rings.lost()
                     self.special_kibo_at = 0.
                     continue
                 if event in ("special_kibo_batch", "special_kibo_frame"):
@@ -709,7 +713,7 @@ class MapService:
         if not self._same_day(day, generation, stamp):
             return
         alerts = self.special_alerts
-        pairs = [] if alerts is not None else None
+        pairs = []                                              # 这一拍每个图标：(看到什么, 算到了哪条标点上)
         if alerted:
             self._mark_feedback = None
         # 先认近处看准的：远远看着、后来飞到跟前的那条是它的，不能先被另一只的方向占了
@@ -724,12 +728,12 @@ class MapService:
             mark = self._apply("special_kibo_seen", ((*one, None, None, None)[:8] + (stamp,)), expected_day=day)
             if not self._same_day(day, generation, stamp):
                 return
-            if pairs is not None:
-                pairs.append((one, mark))
+            pairs.append((one, mark))
             self._notify("special_kibo_seen", one)
             if not self._same_day(day, generation, stamp):
                 return
         self._mark_feedback = said or self._mark_feedback       # 看清了的那句比「只看到个方向」要紧
+        alerted = self._rings.ring([mark and {**mark, "source": one[5] if len(one) > 5 else ""} for one, mark in pairs], confirmed, stamp, alerted)       # 刚响过一只，一分钟里冒出来的另一只也要响；同一只不响两回
         if alerts is not None and alerts is self.special_alerts:
             try:
                 alerts.receive(generation, stamp, pairs, alerted)
@@ -1031,6 +1035,7 @@ class MapService:
         self._special_stamp = None
         self._generation += 1
         self._mark_feedback = None
+        self._rings.lost()
         self.special_kibo_at = 0.
 
     def _change_search(self):

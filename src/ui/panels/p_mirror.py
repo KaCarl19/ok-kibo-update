@@ -16,7 +16,7 @@ from src.ui.texts import t
 
 
 class MirrorBlock(QWidget):
-    looked = Signal()               # 问到有新版，便携版的更新归框架那张卡，请它再查一次
+    looked = Signal()               # 问到有新版，更新归框架那张卡，请它再查一次
     _back = Signal(int, object)     # 第几回问的, mirror.Answer
 
     def __init__(self, small, version):
@@ -55,7 +55,7 @@ class MirrorBlock(QWidget):
         self.entry.setVisible(tail is None)
         self.kept.setVisible(tail is not None)
         self.have.say(t("mirror.have", tail=tail) if tail else t("mirror.have_short"))
-        self.fetch.setVisible(self.way == mirror.SETUP)         # 便携版点上面的「检查更新」就行
+        self.fetch.setVisible(self.way == mirror.SETUP)         # 别的点上面的「检查更新」就行
         for widget in (self.cdk, self.save, self.fetch, self.drop):
             widget.setEnabled(not self.busy)
 
@@ -83,7 +83,7 @@ class MirrorBlock(QWidget):
         self._cdk = cdk if what == "save" else ""
         self._say(t("mirror.asking"))
         self.sync()
-        turn, now, package = self.turn, "v" + self.version().lstrip("v"), self.way == mirror.PACKAGE
+        turn, now, package = self.turn, "v" + self.version().lstrip("v"), self.way != mirror.SETUP
 
         def work():
             answer = mirror.ask(cdk, now, package=package)
@@ -122,7 +122,7 @@ class MirrorBlock(QWidget):
             return self._say(t("mirror.kept_unsure", why=answer.text), "warn")
         until = t("mirror.until", day=self._day(answer.until)) if answer.until else ""
         news = t("mirror.new", ver=answer.version.lstrip("v")) if answer.newer else t("mirror.newest")
-        package = self.way == mirror.PACKAGE
+        package = self.way != mirror.SETUP
         how = ("mirror.how_package" if answer.newer else "mirror.how_later") if package else "mirror.how_setup" if answer.newer else "mirror.how_setup_later"
         self._say(until + news + t(how), "good")
         if package and answer.newer:

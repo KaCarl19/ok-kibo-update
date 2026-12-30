@@ -186,6 +186,7 @@ class Order:
     raise_first: bool = True        # 出了特殊奇波先调高再抓；假的就在打的那一档抓（docs/spec/capture.md）
     tiers: bool = True              # 要不要调大世界等级。新号地图左上角还没有那个按钮的写假：不读也不调
     who: int = AUTO                 # 几号位上场打，1 到 3；AUTO 从队里挑练度最高的；HERE 是到了那里谁在场就谁打
+    past: bool | None = None        # 这张图的主线（hunt_plan.LOCKED）做完了没有：做完了，只在那以后才有奇波的地方也去。None 是没说，照选的是哪几种自己看
     dress: bool = False             # 开跑前换编队：带上星云伊欧，主控换成练度高的远程角色；跑完换回去（outfit.py）。单子没写的不换，另外点过头（DRESSING）才换
 
     @property
@@ -204,21 +205,22 @@ class Order:
                 f"最多 {self.hours:g} 小时，处理完一只以后{'停下' if self.after == 'stop' else '接着打'}")
 
 
-def places(kinds, family=False, *, region=None, low=None, sites=(), tiers=True):
+def places(kinds, family=False, *, region=None, low=None, sites=(), tiers=True, past=None):
     """填单子的时候当场问：选的这几种，每张图上各有几处能去。kinds、family 和下面几样的写法都和 write_order 一样，low、sites 只管 region 那张图。
+    past：哪几张图的主线（hunt_plan.LOCKED）做完了 {图的代号: 真假}，没写的那张照选的是哪几种自己看；给一个真假的只管 region 那张图。
     region 那张图照一张单子合着看；别的图要另开一单，一系一系单独看。
     返回 {Line: {图的代号: (几处, {去不了的缘故: 几处})}}，一系的用 hunt_plan.told() 说成一句话。没有资料的图不在里面。
     只照资料数：落点平不平、在不在首领领地里，要开跑看了地形才知道，真去的可能少几处。"""
-    return _places(hunt_plan.pick(kinds, family), _code_of(region), low, sites, tiers)
+    return _places(hunt_plan.pick(kinds, family), _code_of(region), low, sites, tiers, past if isinstance(past, dict) else {_code_of(region): past})
 
 
-def _places(lines, region, low, sites, tiers):
+def _places(lines, region, low, sites, tiers, past={}):
     rates, top, out = hunt_plan.load_rates(), cap(), {line: {} for line in lines}
     for name in REGIONS if rates else ():
         if book := hunt_plan.load(name):
             own = dict(tier=_lowest(low, tiers), sites=sites) if name == region else {}
             for some in [lines] if own else [(line,) for line in lines]:
-                for line, found in hunt_plan.places(some, _merged(book.spots, some), rates, max_level=top, gates=book.gates, climb=tiers, **own).items():
+                for line, found in hunt_plan.places(some, _merged(book.spots, some), rates, max_level=top, gates=book.gates, climb=tiers, past=past.get(name), **own).items():
                     out[line][name] = found
     return out
 
@@ -241,7 +243,7 @@ def write_order(kinds, region, *, family=False, sites=(), **more):
     """写下单子，返回 Order。kinds 一种一种地列：[("苗鸡", True), ("嘟噜", False)]，名字或编号，后面是要不要连同进化形态；只写名字的照 family。
     region 写图名或代号。哪里不对、这几种在这张图上一处都没有、处数少得放不下，都抛 ValueError 说清楚，不写。"""
     order = _checked(dict(region=(region := _code_of(region)), lines=hunt_plan.pick(kinds, family), sites=tuple(sites), **more))
-    found = {line: maps for line, maps in _places(order.lines, region, order.low, order.sites, order.tiers).items() if region in maps}       # 没有资料的先不拦，开跑的时候会说
+    found = {line: maps for line, maps in _places(order.lines, region, order.low, order.sites, order.tiers, {region: order.past}).items() if region in maps}       # 没有资料的先不拦，开跑的时候会说
     if found and not (going := [line for line, maps in found.items() if maps[region][0]]):
         raise ValueError(hunt_plan.nowhere(found))
     if found:
@@ -280,6 +282,7 @@ def _checked(row):
                             ("lines", lambda v: all(words((one.name, *one.codes)) and one.codes for one in v), "打哪几种，要写奇波的名字"),
                             ("sites", words, "只去哪几群，要写成「群落12」这样"), ("ticket", lambda v: isinstance(v, str), "用卡的凭证要写成字"),
                             ("raise_first", lambda v: type(v) is bool, "先不先调高，要写要或者不要"),
+                            ("past", lambda v: v is None or type(v) is bool, "主线做没做完，要写做完了或者没做完"),
                             ("dress", lambda v: type(v) is bool, "开跑前换不换编队，要写要或者不要"),
                             ("who", lambda v: type(v) is int and HERE <= v <= 3, "谁上场打，只能写 1、2、3 号位，0 自动挑练度最高的，-1 谁在场谁打")):
         if not fits(getattr(order, name)):
@@ -427,20 +430,21 @@ def plan_for(task, order, nav, state):
     whole = hunt_plan.with_stands(book.spots, snap.table_for(region), data)
     where = [(at, _codes(s) - set(order.kinds)) for s in whole for at in s.stands or ((s.x, s.z, None),)]
     crowd, others = tuple(at for at, _ in where), tuple((*at[:2], codes) for at, codes in where if codes)
-    usual = tuple((*at[:2], s.count / max(1, len(s.stands))) for s in whole if s.kind == "群落" and not s.quest and not s.appear and _codes(s) - set(order.kinds)
+    past = hunt_plan.past(whole, order.lines, order.sites) if order.past is None else order.past         # 做完了主线的，那些地方别的奇波平时也站着
+    usual = tuple((*at[:2], s.count / max(1, len(s.stands))) for s in whole if s.kind == "群落" and (past or not s.quest) and not s.appear and _codes(s) - set(order.kinds)
                   for at in s.stands or ((s.x, s.z, None),))
     mine = _merged(whole, order.lines)
-    skip = [s for s in mine if order.sites and s.site not in order.sites]                   # 不去的那几群不用算落点，留着是为了说清楚为什么
+    skip = [s for s in mine if order.sites and s.site not in order.sites or hunt_plan.never(s, past)]           # 不去的不用算落点，留着是为了说清楚为什么
     ports = _ports(region, data.world)
     spots = hunt_plan.with_ground([s for s in mine if s not in skip], data, shut=shut, others=crowd, ports=ports, ground=ground, strangers=others, near=hunt_plan.BESIDE_M) + skip
     times = leg_times.Book(region)
     real = times.known()
     spots = [replace(s, timed=tuple((a, seconds) for (a, b), seconds in real.items() if b == s.key)) for s in spots] if real else spots
     here = state()
-    want = hunt_plan.Want(order.kinds, tier=_lowest(order.low, order.tiers), max_level=cap(), lines=order.lines, sites=order.sites)
+    want = hunt_plan.Want(order.kinds, tier=_lowest(order.low, order.tiers), max_level=cap(), lines=order.lines, sites=order.sites, past=past)
     start = data.world(here.x, here.y) if here.located and here.region == region else None
     plan = hunt_plan.build(spots, want, rates, region=region, start=start, keep_out=bosses, avoid=shut, most=order.most, gates=book.gates, climb=order.tiers,
-                           easy=level, swept=_swept_today(), pure=not order.sites, elsewhere=_places(order.lines, region, order.low, order.sites, order.tiers))
+                           easy=level, swept=_swept_today(), pure=not order.sites, elsewhere=_places(order.lines, region, order.low, order.sites, order.tiers, {region: past}))
     return replace(plan.whole(), others=others), Land(data, shut, crowd, others, usual, ports, ground, times)
 
 
@@ -453,13 +457,19 @@ def _others(order, plan):
     return sorted({SPECIES[code][0] for s in plan.spots for code in _codes(s) - set(order.kinds) if code in SPECIES})
 
 
+def _behind(plan):
+    """有几处是做完主线才有奇波的。软件看不出他做没做完，先说在前头：没做完的到了那里是空的。没有这种的是空串。"""
+    n = sum(spot.quest for spot in plan.spots)
+    return f"其中 {n} 处要做完主线「{hunt_plan.LOCKED[plan.region]}」才有奇波，没做完的话那里是空的。" if n else ""
+
+
 def _late_forms(order, plan):
     """有的进化形态要到高一点的档才出现。为它们调高了的，说清楚整张单子为什么不在最低那一档刷；没调高的，说清楚这次碰不上谁。"""
     book, gone, out = hunt_plan.load(order.region), {code for line, _ in plan.absent for code in line.codes}, []
 
     def helps(code):                                    # 调上去就去得了它那里；只在夜里出现的、太强的，调上去也没用
         line = hunt_plan.Line("", (code,))
-        return order.tiers and _places((line,), order.region, None, order.sites, True)[line].get(order.region, (0,))[0] > 0
+        return order.tiers and _places((line,), order.region, None, order.sites, True, {order.region: order.past})[line].get(order.region, (0,))[0] > 0
     for first in sorted(set(book.gates.values())) if book else ():
         name, names = TIER_NAMES[first - 1], lambda codes: "、".join(SPECIES[code][0] for code in codes if book.gates.get(code) == first and code not in gone and code in SPECIES)
         if first == plan.min_tier > (order.low or 1):
@@ -542,7 +552,7 @@ def run(task, order, nav, state, fly):
         record.say(why := f"这次不打{hunt_plan.said(dict(plan.absent))}。" + "一趟只打一张图，别的图上有的要另开一单。" * elsewhere)
         task.log_info(f"打群落：{why}", notify=True)
     task.log_info(f"打群落：{going.lap_text()}")
-    for why in _late_forms(order, plan):
+    for why in filter(None, (_behind(going), *_late_forms(order, plan))):
         record.say(why)
         task.log_info(f"打群落：{why}")
     if others := _others(order, going):

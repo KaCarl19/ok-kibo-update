@@ -30,7 +30,7 @@ from ok.ui.qt.shell.lazy_page import LazyPage
 from ok.ui.qt.tasks import tasks_page
 from shiboken6 import isValid
 
-from src.kibo import account, chest_book, child_apps, child_logon, consent, data_pack, game_version, launcher_version, place_text, run_recorder, servers, stats_cloud, tested, watch
+from src.kibo import account, chest_book, child_apps, child_logon, consent, data_pack, game_version, launcher_version, mirror_git, place_text, run_recorder, servers, stats_cloud, tested, watch
 from src.kibo.ai import providers
 from src.kibo.game_launcher import playing
 from src.kibo.kibo_marks import is_confirmed, outcome
@@ -1792,7 +1792,7 @@ class Shell(Guide, QObject):
         elif why == "abroad":
             self.toast(only(playing()), "warning")
         elif words := {"wait": t("daily.wait"), "soon": t("toast.wait_a_sec"), "busy": t("toast.one_only"), "none": t("toast.not_ready"),
-                       "far": t("toast.egg_far"), "owner": t("toast.remote"), "update": t("set.updating_icon" if launcher_version.by_icon else "set.updating"), "day": t("toast.new_day")}.get(why):
+                       "far": t("toast.egg_far"), "owner": t("toast.remote"), "update": mirror_git.doing or t("set.updating_icon" if launcher_version.by_launcher() else "set.updating"), "day": t("toast.new_day")}.get(why):
             self.toast(words, "warning")
 
     def _ask_daily(self, press: Press, why: str) -> None:

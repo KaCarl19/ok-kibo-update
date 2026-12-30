@@ -179,8 +179,9 @@ ITEMS = (
                RECORDED: (WARN, GUESS, "这是以前的飞法，新版里几乎没试过"), ROUGHLY: (WARN, GUESS, "不看地形，山多的地方会飞很高")},
           show=lambda value: value if isinstance(value, str) else f"贴着地面 {_m(value)}"),
     _soft("s.dodge", DODGE, "自动躲开障碍", (Tried("全都开着", 132, D24),), WARN, GUESS, "少躲一样，就容易撞上、卡住", put=dict.fromkeys(DODGE, True)),
-    _soft("s.scan", (SCAN, EVERY), "跑图时轮流换角色", (Tried("每 4 秒换一次", 132, D24),), WARN, GUESS, "路上的奇波可能会漏", put={SCAN: True, EVERY: 4.},
-          odd={NO_GAP: (STOP, CODE, "换角色的间隔要大于 0 秒，不然跑不起来")}),
+    _soft("s.scan", (SCAN, EVERY), "跑图时轮流换角色", (Tried(4., 132, D24),), WARN, GUESS, "路上的奇波可能会漏", put={SCAN: True, EVERY: 4.}, fine=(Span(2., 6.),),
+          odd={NO_GAP: (STOP, CODE, "换角色的间隔要大于 0 秒，不然跑不起来"), Span(-math.inf, 2.): (WARN, GUESS, "换得太快，游戏可能不让换")},
+          show=lambda value: value if isinstance(value, str) else f"每 {value:g} 秒换一次"),
     _soft("s.keys", (SWAPS,), "换角色的键", (Tried("1、2、3", 132, D24),), NOTE, CODE, "", put={SWAPS: "1,2,3"},
           odd={FEW: (STOP, CODE, "路上要轮流换角色才看得到奇波，至少要两个键")}),
     _soft("s.go", AHEAD, "往前走的键", (Tried("W", 132, D24),), STOP, CODE, "打奇波的时候，软件只会按 W 往前走", jobs=(HUNT,), put={AHEAD: "w"}),
@@ -343,7 +344,7 @@ def soft(get, default, kind="") -> dict:
     seen["s.dodge"] = f"关着 {off} 样" if off else "全都开着"
     scans, every = bool(get(SCAN)), _number(get(EVERY))
     if every is not None:
-        seen["s.scan"] = "关着" if not scans else f"每 {every:g} 秒换一次" if every > 0 else NO_GAP       # 0 秒的，一开跑就报错（scan.ScanCycler）
+        seen["s.scan"] = "关着" if not scans else every if every > 0 else NO_GAP       # 0 秒的，一开跑就报错（scan.ScanCycler）
     note("s.keys", SWAPS, lambda text: _swaps(text, scans))
     note("s.go", AHEAD, lambda key: str(key).upper())
     note("s.cruise", "巡航离地高度(米)", _number)

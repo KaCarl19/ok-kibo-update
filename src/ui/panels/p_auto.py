@@ -38,6 +38,8 @@ SOURCE, FILE, LAPS, RECORDING, MINUTES = actions.SOURCE, "路线文件", "循环
 CRUISE, MOUNT, BOOT, FRAMES = "巡航离地高度(米)", "使用坐骑格", "自动启动并进入大世界", "跑图录像(供分析)"
 CHECK = "开跑前核对游戏设置"                                    # 就是 game_settings.SWITCH。那边要看图，这里不导入它
 GO_KEY, SWAP_KEYS, TURN_ONLY = "前进键", "切人键", "仅校准转向"
+SCAN, PACE = "跑图时循环扫描", "切人间隔(秒)"                   # 飞着的时候隔几秒切一次人：切一次，游戏就扫一圈
+QUICKEST, SLOWEST = 2, 8
 AVOID = ("启用避障", "画面预判撞墙", "地势提示(试验)", "智能三维落点校验", "智能三维脱困选路", HILLS)
 LOWEST, TREES, HIGHEST = 5, 15, 80                             # 贴地能选几米到几米，低于几米提醒会擦到树
 ROUGH_M = 20                                                   # 地形和游戏不是同一版时至少飞这么高，同任务的 ROUGH_CLEARANCE_M
@@ -235,6 +237,10 @@ def _swaps(get) -> list:
     return [key.strip() for key in str(get(SWAP_KEYS) or "").split(",") if key.strip()]
 
 
+def _tell_pace(get) -> str:
+    return t("auto.pace_is", n=f"{get(PACE) or 0:g}") if get(SCAN) is not False else t("auto.off")
+
+
 def _switch(key: str, name: str) -> Control:
     return Control(name, (key,), lambda get: t("auto.on" if get(key) is True else "auto.off"), lambda get: get(key) != plan().default(key))
 
@@ -248,6 +254,7 @@ CONTROLS = (
             lambda get: get(FILL) != plan().default(FILL)),
     Control("auto.avoid", AVOID, lambda get: t({len(AVOID): "auto.on", 0: "auto.off"}.get(_dodging(get), "auto.avoid_some")).rstrip("。"),
             lambda get: _dodging(get) != len(AVOID)),
+    Control("auto.pace", (SCAN, PACE), _tell_pace, lambda get: (get(SCAN) is not False, get(PACE)) != (plan().default(SCAN) is not False, plan().default(PACE))),
     _switch(BOOT, "auto.boot"), _switch(CHECK, "auto.check"), _switch(MONTH, "auto.month"), _switch(FRAMES, "auto.frames"),
     Control("auto.keys", (GO_KEY, SWAP_KEYS), lambda get: t("auto.keys_is", go=str(get(GO_KEY) or "").upper(), swap="、".join(_swaps(get)).upper()),
             lambda get: (get(GO_KEY), _swaps(get)) != (plan().default(GO_KEY), _swaps(plan().default))),
@@ -395,10 +402,11 @@ def show_number(box: NumberBox, value) -> None:
 
 
 class Slide(QWidget):
-    """拖着选几米。拖的时候只变字，松手才写：每写一次都要存盘。"""
+    """拖着选几米（unit 是右边那几个字）。拖的时候只变字，松手才写：每写一次都要存盘。"""
 
-    def __init__(self, low: int, high: int, name: str, act):
+    def __init__(self, low: int, high: int, name: str, act, unit: str = "auto.h_m"):
         super().__init__()
+        self.unit = unit
         self.act, self.slider, self.text = act, QSlider(Qt.Orientation.Horizontal), Text(face="panel", wrap=False)
         self.slider.setRange(low, high)
         self.slider.setPageStep(5)
@@ -416,7 +424,7 @@ class Slide(QWidget):
         row.addWidget(self.text)
 
     def _moved(self, value: int) -> None:
-        self.text.setText(t("auto.h_m", n=value))
+        self.text.setText(t(self.unit, n=value))
         self.slider.setAccessibleDescription(self.text.text())
         if not self.slider.isSliderDown():             # 用键盘、点空白处挪的，没有松手那一下
             self.act(value)
@@ -426,7 +434,7 @@ class Slide(QWidget):
             self.slider.blockSignals(True)
             self.slider.setValue(round(value or 0))
             self.slider.blockSignals(False)
-            self.text.setText(t("auto.h_m", n=round(value or 0)))
+            self.text.setText(t(self.unit, n=round(value or 0)))
 
 
 class KeyBox(Button):
@@ -783,6 +791,9 @@ class HabitsPanel(Setting):
         self.boot, self.check, self.month, self.frames = (flip(lambda on, key=key: plan().put({key: bool(on)}, now=key == MONTH))
                                                           for key in (BOOT, CHECK, MONTH, FRAMES))
         self.avoid_line = Line(t("auto.avoid"), self.avoid)
+        self.pace = Slide(QUICKEST, SLOWEST, t("auto.pace"), lambda n: plan().put({SCAN: True, PACE: float(n)}), "auto.pace_n")
+        self.pace.slider.setPageStep(1)
+        self.pace_line = Line(t("auto.pace"), self.pace, fill=True)
         self.lines = {key: Line(t(name), switch) for key, name, switch in (
             (BOOT, "auto.boot", self.boot), (CHECK, "auto.check", self.check), (MONTH, "auto.month", self.month), (FRAMES, "auto.frames", self.frames))}
         self.go, self.swaps = KeyBox(t("auto.key_go")), [KeyBox(f"{t('auto.key_swap')} {i}") for i in range(1, 5)]
@@ -792,6 +803,7 @@ class HabitsPanel(Setting):
             if line is self.avoid_line:
                 self.box.addWidget(self.avoid_all, 0, Qt.AlignmentFlag.AlignLeft)
                 self.box.addWidget(self.ask)
+                self.box.addWidget(self.pace_line)
         self.keys_when = Text(t("auto.next"), "note", "text3", wrap=False)
         title = QHBoxLayout()
         title.addWidget(Text(t("auto.keys")), 1)
@@ -879,6 +891,8 @@ class HabitsPanel(Setting):
         put(self.avoid, count > 0 and not asking)
         self.avoid_line.tell(t("auto.avoid_some") if some else "")
         self.avoid_all.setVisible(some and not asking)
+        self.pace.show_value(get(PACE))
+        self.pace_line.tell(t("auto.next") + "。" if busy else t("auto.pace_note" if get(SCAN) is not False else "auto.pace_off"))      # 滑块占了大半行，右边再写就把名字挤成两行
         for key, switch in ((BOOT, self.boot), (CHECK, self.check), (MONTH, self.month), (FRAMES, self.frames)):
             put(switch, get(key) is True)
         desk = self.fed.facts is not None and self.fed.facts.where == "desk" and not tested.DESK        # 自己的桌面上也会看了的，两种一样

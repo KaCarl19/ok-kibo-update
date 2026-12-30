@@ -546,6 +546,13 @@ def hunt(window=None, ask: bool = False, **order) -> str:
         return "first"
     if ask and _unsettled(own=False):
         return "tested"
+    if order and order.get("past") is None:                    # AI 开的单子：他在「反复打奇波」那一页勾过「主线做完了」的，也算数
+        from ok import og
+        prefs = getattr(getattr(window or getattr(og, "main_window", None), "_kibo_mode", None), "prefs", None)
+        saved = prefs.data.get("hunt") if prefs is not None else None
+        done = saved.get("done") if isinstance(saved, dict) else None
+        if isinstance(done, list) and hunt_hands._code_of(order.get("region")) in done:
+            order["past"] = True
 
     def write():
         try:

@@ -148,8 +148,17 @@ class Orders:
             return _no(str(error), "not_found")
         order |= {"who": int(who)} if who else {}
         return self._set_off("hunt", **order, hours=minutes / 60) or _begun(
-            f"开始在{order['region']}打「{name}」了，{f'{who:g} 号位上场，' if who else ''}最多 {minutes:g} 分钟。{self._how_long(name)}它会先把世界等级调低，也会停下来问用户：用户再问起时，先用 get_state 看它在不在等回话。"
+            f"开始在{order['region']}打「{name}」了，{f'{who:g} 号位上场，' if who else ''}最多 {minutes:g} 分钟。{self._locked(order)}{self._how_long(name)}它会先把世界等级调低，也会停下来问用户：用户再问起时，先用 get_state 看它在不在等回话。"
             "不刷了用 hunt_answer 填「收尾结束」。")
+
+    def _locked(self, order):
+        """这几种只在做完主线以后才有的，要当面说：没做完的话白跑一趟，三处扑空它就自己停了。"""
+        from src.kibo import goto, hunt_plan
+        code = next((code for code, name in goto.REGIONS.items() if name == order["region"]), "")
+        book = self._book(code) if code else None
+        if book is None or not hunt_plan.past(book.spots, hunt_plan.pick(order["kinds"], False), order["sites"]):
+            return ""
+        return f"要告诉用户：它们要做完主线「{hunt_plan.LOCKED[code]}」才会出现，没做完的话那里是空的。"
 
     def _how_long(self, name):
         """要打多少只才出一只特殊的。小模型只复述最后一个工具说的话（12-23 考 gpt-6-luna，三回都漏了），所以开始的那句话里也带上。"""

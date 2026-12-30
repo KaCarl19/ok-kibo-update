@@ -657,7 +657,7 @@ def intersect(rays, scale):
     if not any(abs(sin(a[2]-b[2])) >= sin(radians(15)) for i,a in enumerate(rays) for b in rays[:i]):
         return None
     xx = xy = yy = bx = by = 0.
-    for ox, oy, angle in rays:
+    for ox, oy, angle, *_ in rays:
         nx, ny = cos(angle), sin(angle)
         d = nx*ox + ny*oy
         xx += nx*nx
@@ -668,7 +668,7 @@ def intersect(rays, scale):
     det = xx*yy-xy*xy
     x, y = (yy*bx-xy*by)/det, (xx*by-xy*bx)/det
     errors = []
-    for ox, oy, angle in rays:
+    for ox, oy, angle, *_ in rays:
         dx, dy = x-ox, y-oy
         if dx*sin(angle)-dy*cos(angle) <= 0 or hypot(dx,dy)*scale > 100:
             return None

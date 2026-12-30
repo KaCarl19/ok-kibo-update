@@ -16,7 +16,7 @@ from math import ceil, dist, floor, inf
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from .hunt_plan import Meter, clock, leg, span
+from .hunt_plan import LOCKED, Meter, clock, leg, span
 from .records import BEIJING, game_day
 
 TIERS = ("初之星溯", "启之星泉", "跃之星涌", "莹之星洄", "灵之星流", "幽之星洋", "恒之星渊")   # 从低到高，第 1 到 7 档
@@ -1123,7 +1123,7 @@ class HuntLoop:
             self._failed.discard(self.spot.key)
             late = self._redo or now - self.run["due"].get(self.spot.key, -inf) > self.limits.grace          # 回来补的，转一圈没有就是没有（20261229_191356 第 8 场，刚倒的那一处站着等了一分钟）；头一回来的、早就该出来了的：端口转满一圈说没有，就是没有。刚到点的才多等一会儿
             if waiting or late or now - self._since > self.limits.grace:
-                return self._leave("rest" if waiting else "skip", "没有重生，或者这个时段不出现")
+                return self._leave("rest" if waiting else "skip", "没有重生，或者这个时段不出现" + f"，也可能是主线「{LOCKED[self.plan.region]}」还没做完" * self.spot.quest)
             if look.counted is not None:                     # 端口自己会走去别的站位找、自己会歇，别打断它
                 return self.limits.beat
             self.port.cease()                                # 歇着的时候别按着往前走
