@@ -13,10 +13,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from src.kibo import caves
 from src.kibo.no_go import walled_off
 from src.kibo.route import (BLOCK_APPROACH_COST, BLOCK_CUT_COST_M, BLOCK_FAR_COST, BLOCK_FREE_M, BLOCK_MIN_M, BLOCK_NEAR_M, BLOCK_OVER_COST, Route,
                             Waypoint)
-from src.kibo.route_cost import CELL_M, NEVER, SINK, SPEED_MPS, WAYS, slow_start
+from src.kibo.route_cost import CELL_M, NEVER, SINK, SPEED_MPS, WAYS, slow_start, transfer_s
 from src.kibo.swept import DWELL_S, GAP_S, RULE, Rule
 from src.kibo.teleport import lookout
 
@@ -54,8 +55,8 @@ class Spot:
 @dataclass(frozen=True)
 class Options:
     rule: Rule = RULE            # 离多近算扫得到
-    transfer_s: float = 26.      # 传送一次，从上一块飞完到重新骑好：12-22 两趟实飞 18 次，平均 26.7 秒，最短 15、最长 53
-    block_m: float = 800.        # 一块飞得比这远、中间又经过传送点附近，就在那里切开；0 是不管
+    transfer_s: float = None     # 传送一次几秒；不给就照这张图的（route_cost.transfer_s）
+    block_m: float = 2500.       # 一块飞得比这远、中间又经过传送点附近，就在那里切开；0 是不管。弗利斯 2300 米的两段飞过八趟，高度只差 1 到 4 米
     margin_m: float = 14.        # 找走法时，离扫描范围的边要留多少余地：实际会切弯、往低处偏
     starts: int = 3              # 从头找几遍走法，挑最好的：一遍找得再久，也常常卡在一开始分块分得不好
     search: int = 200_000        # 每遍改多少次。按次数不按时间：同一个种子每次结果都一样
@@ -64,6 +65,10 @@ class Options:
     run: int = 11                # 修的时候飞模拟里的哪一趟（随机数的种子）
     checks: tuple = (21, 22, 23) # 每修完一遍，换这几趟再飞，看哪里会漏、会出事
     seed: int = 1
+
+
+def _paced(options, region):
+    return options if options.transfer_s is not None else replace(options, transfer_s=transfer_s(region))
 
 
 CATCH_UP = Options(block_m=0., margin_m=30., starts=2, tries=8)       # 补漏：人在半空等着算，几秒里要排好
@@ -133,19 +138,27 @@ def shut_in(region, places):
 def room(rule, far, high):
     """水平离 far 米、高差 high 米时，离「扫不到」还富余几米；负的是扫不到。"""
     reach = np.sqrt(np.maximum(0., rule.ball ** 2 - np.square(high))) if math.isfinite(rule.ball) else np.full(np.shape(high), np.inf)
-    return np.where(np.abs(high) <= rule.tall, np.minimum(reach, rule.flat), 0.) - far
+    # 超过球半径或高差上限时，没有任何水平距离可达。填 0 会把正上方当成刚好够得着。
+    inside = np.isfinite(high) & np.isfinite(far) & (np.abs(high) <= min(rule.ball, rule.tall))
+    return np.where(inside, np.minimum(reach, rule.flat) - np.where(inside, far, 0.), -np.inf)
 
 
 def moments(rule, spots, scale, looks):
     """照软件看的每一拍 [(秒, x, y, 高度)] 算：从哪一拍起接连看够了 1.5 秒，这期间每个站位最远时还富余几米。
     返回 (每一次的时刻, 那时在哪, 富余表)。规矩和 swept.py 的「确认扫到」、决定补飞的 coverage.py 一样：有一拍认不出位置（是空的），
     或者两拍隔了 1.5 秒以上，就重新等。"""
-    at, known = np.array([(s.x * scale, s.y * scale, s.z) for s in spots]).reshape(-1, 3), np.isfinite(looks[:, 3])
+    at, known = np.array([(s.x * scale, s.y * scale, s.z) for s in spots]).reshape(-1, 3), np.isfinite(looks[:, :4]).all(axis=1)
     lost, looks = np.cumsum(~known)[known], looks[known]
     t, here = looks[:, 0], looks[:, 1:3] * scale
     least = room(rule, np.hypot(here[:, :1] - at[:, 0], here[:, 1:] - at[:, 1]), looks[:, 3, None] - at[:, 2])
-    part = lost + np.cumsum(np.diff(t, prepend=t[:1]) > GAP_S)               # 同一个数的拍才是接连的
-    first, last = np.arange(len(t)), np.searchsorted(t, t + DWELL_S - 1e-6)
+    gap = np.diff(t, prepend=t[:1])
+    part = lost + np.cumsum((gap > GAP_S) | (gap < 0.))                   # 同一个数的拍才是接连的
+    first, last = np.arange(len(t)), np.empty(len(t), dtype=np.intp)
+    # searchsorted 只能在有序的一段里找。时间倒退要分开查，不能把前后两眼拼起来。
+    back = np.flatnonzero(gap < 0.)
+    for start, end in zip(np.r_[0, back], np.r_[back, len(t)]):
+        clock = t[start:end]
+        last[start:end] = start + np.searchsorted(clock, clock + DWELL_S - 1e-6)
     good = part == np.append(part, -1)[last]
     first, last = first[good], last[good]
     whole = least[first]
@@ -173,7 +186,7 @@ class Sight:
         self.view, self.always, self.cells = [[0] * sky.size ** 2 for _ in range(WAYS)], [0] * sky.size ** 2, []
         for k in range(len(self.spots)):
             (cells, rooms), margin = self.window(k), margin_m
-            free = reached[cells] & (not walled_off(sky.region, self.spots[k].x, self.spots[k].y))      # 隔着空气墙飞过，账上不算看过
+            free = reached[cells] & (not caves.room(sky.region, self.spots[k].x, self.spots[k].y, self.spots[k].z))      # 隔着空气墙、洞顶飞过，账上不算看过
             while True:
                 seen = [free & (r >= margin) for r in rooms]
                 some, every = np.logical_or.reduce(seen), np.logical_and.reduce(seen)
@@ -207,6 +220,7 @@ class Tour:
     CUT_S = 35.              # 太长的一块要在中间切开：每切一刀多传送一次，再从传送点飞回来
 
     def __init__(self, sky, spots, options, legal=None):
+        options = _paced(options, sky.region)
         self.sky, self.rng, self.block_m = sky, random.Random(options.seed), options.block_m or math.inf
         self.toll = options.transfer_s + slow_start(self.block_m)
         # 头顶压着石头的传送点不用：模拟里弗利斯的瀑布湖起飞 12 次有 4 次被困，别的传送点 400 次一次没有
@@ -775,7 +789,7 @@ class _Trimmer:
 def design(sky, spots, options=Options(), fly=None, legal=None, cut=None, tell=None):
     """排一张图。fly(航点, 传送点, 第几趟) 在模拟里飞一块，返回带 seconds、metres、track、looks、passed、hits、stuck、jumps 的结果；不给就只按估计排。
     legal(传送点, 点)：软件从那里起飞会不会选这个传送点、连线合不合法。cut(航点)：太长的块该在哪几个航点之前切开，[(第几个, 从哪个传送点接着飞)]。"""
-    say, scale = tell or (lambda text: None), sky.scale
+    say, scale, options = tell or (lambda text: None), sky.scale, _paced(options, sky.region)
     tour, best = Tour(sky, spots, options, legal), (math.inf, [])
     for turn in range(1, options.starts + 1):
         runs = tour.solve([], options.search)
@@ -845,6 +859,7 @@ def catch_up(sky, places, left_s=math.inf, legal=None, closer=False, options=CAT
     人在半空等着，没工夫模拟，照估计飞（coast），所以每处多留些余地；closer：上一遍去过还不算扫到的，再靠近些。
     legal 和 design 的一样。返回 Plan，missed 是没去的 (Spot, 为什么)，Spot.key 是那一处的编号。"""
     spots, scale, closer = [replace(s, key=p.id) for s, p in zip(spots_at(sky.ground, places), places)], sky.scale, CLOSER_M * closer
+    options = _paced(options, sky.region)
     tour = Tour(sky, spots, replace(options, margin_m=options.margin_m + closer), legal)
     search = min(9000, max(1500, 150 * len(spots)))      # 60 处找 9000 次比 3000 次多等两秒，省下二十秒；不到十处的，再找也省不了一两秒
     runs = min((tour.solve([], search) for _ in range(options.starts)), key=lambda runs: tour.total(runs)[0])
@@ -951,5 +966,7 @@ def why_not(sky, spot, reached):
     """这个站位为什么扫不到。reached：每格飞不飞得到。"""
     if walled_off(sky.region, spot.x, spot.y):
         return "在空气墙围住的地方里，从外面看不到"
+    if caves.room(sky.region, spot.x, spot.y, spot.z):
+        return "在山洞里，从上面看不到，软件还不敢自己飞进去"
     near = float(np.hypot(sky.x - spot.x * sky.scale, sky.y - spot.y * sky.scale)[reached].min(initial=math.inf))
     return f"能飞到的地方离它最近 {near:.0f} 米，加上高度差就超出扫描范围"

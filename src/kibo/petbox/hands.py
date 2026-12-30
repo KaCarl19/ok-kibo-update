@@ -4,7 +4,7 @@
 照 Walk(清单, 本机清单, …).steps() 做：每次给出一个 Step，做完把新的一眼送回来。
 会改仓库的只有两下，全文件各只有一处说得出：LOCK 在 _lock()，一只点一下；LET_GO 在 _let_go()，一趟只有一下，整批一起放。
 放生不能挽回，要看四遍：进放生模式之前逐只点开；选每一只之前；全选好以后一间一间再看；最后看弹出来的单子。哪一遍对不上、看不清，整批都停。
-「一键放生」「快速选择」「喂食」「整理」、游戏中途问的「确认」一下都不点。弹出来的框没有样本，按字找，位置不写死。约定见 docs/spec/petbox.md「动手」。
+「一键放生」「快速选择」「喂食」「整理」、游戏中途问的「确认」一下都不点。放生那几屏照 2026-12-26 主人自己放的那段录像写。约定见 docs/spec/petbox.md「动手」。
 """
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ import logging
 from pathlib import Path
 import re
 
-import cv2
 import numpy as np
 
 from src.kibo.game_locale import canonical
@@ -29,22 +28,25 @@ logger = logging.getLogger(__name__)
 NOTES = Path(__file__).resolve().parents[3] / "user_data" / "petbox" / "hands.json"        # petbox 这个文件夹跟着游戏号走
 LOCK, LET_GO = "锁", "放"               # 会改仓库的两步
 DOES = "lock", "release"                # 会做哪几种清单
-# 按了「确认放生」弹出来的那张单子还没有真图。拍到了、逐字核对过，才改成 True；在那之前走到那一步就点「取消」，一只都不放
+# 放生的总开关。那几屏有录像了，可是软件自己还没在游戏里走过，主人也没点头：走到最后那张单子，对完就点「取消」，一只都不放
 PROVEN = False
 
 BIG_LOCK, CONFIRM = (1565, 167), (1776, 1030)       # 名字后面那把大锁；黄条「确认放生」的右下角：再往左、往上，平时的样子下是「喂食」
-BLANK = 960, 40                         # 奖励画面叫点空白处时点这里：小屋的两种样子，这一处也都空着
+BLANK = 1375, 935                       # 「点击下方空白处关闭」点这里：在那行字下面，小屋平时的样子这一处也空着，离「喂食」还有三十多个像素
 COUNT = 1430, 1004, 1550, 1042          # 「已选：3」
+MINUS = -56.6, -34.1                    # 选上的那一格，左上角奶白圆牌上一道黑杠，圆牌的正中离小图中心多远
+SHEET, SHEET_STEP = (378, 415.5), (144.6, 144.7)        # 最后那张单子：头一只的小图中线、总评中线；隔一列、隔一行差多少
+SHEET_COLS, SHEET_ROWS = 4, plan.BATCH // 4
 LEAST = 1060                            # 画面至少多高：1080 的留一点余地。再小，格子上的分数和锁就说不准了
 LOOKS = 12                              # 做完一步最多看几眼，每眼隔半秒
-PART, MOVED = 25, 3                     # 一格缩成 12×12 小块，一块差这么多算变了，这么多块变了才算那一格变了样
 LIGHT = .6                              # 圆底里浅色的地方有几成像一把锁。拼在真画面上试过：没锁的多在 0.94，别的地方最高 0.53，锁着的是负的
 MUST = "species", "special", "level", "grade", "aptitude", "locked"        # 点开以后右边至少要看清这几样，才说得出是不是清单上那只
 
-# 下面的话都取自客户端文字表：最后那张单子上的一句；认得的框，点「取消」不会动什么；单子上多了这些字就不放；飘过的一句，没有按钮
-FINAL = "是否确认放生如下奇波"
-KNOWN = FINAL, "选择放生", "确认要放生"
-WARNS = "注意", "高等级", "已上阵", "上限"
+# 下面的话都取自客户端文字表（FINAL 表里没有，照录像抄的）：最后那张单子上的一句；认得的框，点「取消」不会动什么；单子上多了这些字就不放；飘过的一句，没有按钮。
+# 不能拿「放生奇波不可逆转」认单子：点到锁着的，问要不要解锁的那个框上标题、红字都一样，那个「确认」一点就解了锁
+FINAL = "升级与成长材料"
+KNOWN = FINAL, "是否确认放生如下奇波", "选择放生", "确认要放生"
+WARNS = "注意", "高等级", "已上阵", "上限", "特殊个体", "锁定", "选择放生"
 REFUSED = "不可放生", "无法放生", "不能放生", "超过上限"
 STUCK = "游戏画面停住了，没有再动。请看一眼游戏，再试一次。"
 CHANGED = "仓库变过了，请重新看一遍奇波仓库，再照新的清单做。"
@@ -60,7 +62,8 @@ class Shelf:
     box: int                            # 第几间：编号和短横说的一样才算
     count: int | None                   # 放生模式右下角的「已选：3」。看不清、不在放生模式是 None
     cells: dict                         # 问到的那几格：第几格 → read.Slot
-    looks: dict = field(compare=False)  # 那几格的样子，缩成 12×12，拿来比有没有变。选上以后画的是什么没有样本，只比变没变
+    minus: dict = field(default_factory=dict)       # 那几格左上角有没有「－」：有就是选上了，说不准是 None
+    full: dict = field(default_factory=dict)        # 问了哪几格，就把整间 30 格有没有主也说一遍，说不准是 None：放完以后拿它数少了谁
 
 
 def read_shelf(frame, ocr, slots=(), facts=None, icons=None):
@@ -73,20 +76,31 @@ def read_shelf(frame, ocr, slots=(), facts=None, icons=None):
     if box.sure < SURE:
         return None
     facts = data.load() if facts is None else facts
-    edges, cells, looks = read._sharpen(view.astype(np.float32).mean(2)) if slots else None, {}, {}
-    for slot in slots:
-        there = read._taken(view, edges, icons, slot - 1)
-        bare = read.Slot(slot, read.BLIND if there is None else read.Seen(False, .99))
-        cells[slot] = read._slot(view, icons, slot - 1, page, ocr, facts) if there else bare
-        x, y = map(round, read._centre(slot - 1))
-        looks[slot] = cv2.resize(view[y - 66:y + 58, x - 62:x + 62], (12, 12), interpolation=cv2.INTER_AREA).astype(np.int16)
+    edges = read._sharpen(view.astype(np.float32).mean(2)) if slots else None
+    full = {n + 1: read._taken(view, edges, icons, n) for n in range(read.COLS * read.ROWS)} if slots else {}
+    cells = {slot: read._slot(view, icons, slot - 1, page, ocr, facts) if full[slot] else
+             read.Slot(slot, read.BLIND if full[slot] is None else read.Seen(False, .99)) for slot in slots}
     said = re.fullmatch(r"已选:?(\d{1,3}|[Oo])", read._text(view, ocr, COUNT)) if page == RELEASE else None
-    return Shelf(page, box.value, None if said is None else int(said[1]) if said[1].isdigit() else 0, cells, looks)
+    return Shelf(page, box.value, None if said is None else int(said[1]) if said[1].isdigit() else 0, cells, {slot: _minus(view, slot) for slot in slots}, full)
 
 
-def changed(now, before):
-    """这一格是不是变了样。"""
-    return bool((np.abs(now - before).max(-1) > PART).sum() >= MOVED)
+def _minus(view, slot):
+    """这一格左上角有没有「－」。录像上选上的 7 格，圆牌和黑杠都有九成以上的点对得上；没选的 56 格一点没有。"""
+    x, y = (round(v + d) for v, d in zip(read._centre(slot - 1), MINUS))
+    part, far = view[y - 14:y + 15, x - 14:x + 15].astype(int), np.arange(-14, 15)
+    plate = (np.hypot(far[:, None], far) < 14) & (np.abs(far)[:, None] > 5)
+    likes = (np.abs(part - (210, 240, 253)).max(-1) < 20)[plate].mean(), (part[13:16, 6:23].max(-1) < 90).mean()
+    return True if min(likes) > .7 else False if max(likes) < .2 else None
+
+
+def read_sheet(frame, ocr):
+    """最后那张单子上一只一只的总评，先左右后上下，和小屋里的先后一样（第几间、第几格）。看不清的那一只是 None，没写字的格子跳过。"""
+    view, scores = read._view(frame), []
+    for row, col in np.ndindex(SHEET_ROWS, SHEET_COLS) if view is not None else ():
+        x, y = round(SHEET[0] + SHEET_STEP[0] * col), round(SHEET[1] + SHEET_STEP[1] * row)
+        if text := read._text(view, ocr, (x - 12, y - 12, x + 41, y + 13)):
+            scores.append(int(text) if re.fullmatch(r"\d{3,5}", text) else None)
+    return tuple(scores)
 
 
 def read_lock(frame, icons=None):
@@ -116,7 +130,6 @@ class Words:
     said: str = ""                      # 按钮上面那一片写的，给用户看
     no: tuple = ()                      # 单独一块「取消」「确认」的正中，0–1。没有、不止一块是空的
     yes: tuple = ()
-    levels: tuple = ()                  # 一只一只写着的「等级 12」，从小到大。客户端文字表里单子上就这么写；背后变暗的「Lv.1」是技能的，不算
     asking: bool = False                # 有这种按钮，就是弹了框
 
 
@@ -127,9 +140,8 @@ def read_words(frame, boxes):
             for box in boxes(frame)]
     no, yes = ([at for text, at in rows if text in names] for names in (("取消",), ("确认", "确定")))
     low = min((y for _, y in no + yes), default=1.)
-    found = [re.fullmatch(r"等级(\d{1,3})", text) for text, _ in rows]
     return Words("".join(text for text, _ in rows), "".join(text for text, (x, y) in rows if .2 < x < .8 and y < low - .01)[-60:],
-                 no[0] if len(no) == 1 else (), yes[0] if len(yes) == 1 else (), tuple(sorted(int(one[1]) for one in found if one)), bool(no or yes))
+                 no[0] if len(no) == 1 else (), yes[0] if len(yes) == 1 else (), bool(no or yes))
 
 
 # ---- 做到哪了 ----
@@ -214,11 +226,11 @@ class Walk:
         self.rows = [dict(pet=item.pet, name=item.name, box=item.box, slot=item.slot, state=WAIT, why="") for item in self.items]
         self.frame, self.new = None, False
         self.since = 1                  # 上一下以后，从见到头一张新画面算起看了几眼。0 就是还没有动静，它理没理那一下不知道
-        self.known, self.plain = {}, {}         # 编号 → 点开核对时的总评、评级、资质；编号 → 选上之前那一格的样子
+        self.known, self.picked, self.full = {}, 0, {}          # 编号 → 点开核对时的总评、评级、资质；放生模式里选上了几只；第几间 → 按「确认放生」之前每一格有没有主
 
     def told(self):
         touched = {row["state"] for row in self.rows} & {DONE, HOT}
-        return told(self.sheet.op, self.rows) + (f"游戏里还选着 {len(self.plain)} 只，不想放就点右下角的「离开」。" if self.plain and not touched else "")
+        return told(self.sheet.op, self.rows) + (f"游戏里还选着 {self.picked} 只，不想放就点右下角的叉退出来。" if self.picked and not touched else "")
 
     def text(self):
         """整件事怎么样了，直接给用户看。"""
@@ -361,7 +373,7 @@ class Walk:
                 raise (yield from self._lost("看不清奇波小屋"))
             if here[0] == want:
                 if want == HOUSE:
-                    self.plain.clear()          # 一退出放生模式，选好的就都不算了
+                    self.picked = 0             # 一退出放生模式，选好的就都不算了
                 return
             spot, note = (read.SPOTS["release"], "进放生模式") if want == RELEASE else (read.SPOTS["leave_release"], "退出放生模式")
             yield from self._until(Step("点", note, _at(spot)), lambda: self._here() == (want, here[1]) or None)
@@ -509,27 +521,30 @@ class Walk:
         return ""
 
     @staticmethod
-    def _picked(shelf, box, count):
+    def _count(shelf, box, count):
         """放生模式里在不在那一间、是不是正好选着这么多，不对的说哪里不对。"""
         if (shelf.page, shelf.box) != (RELEASE, box):
             return f"不在放生模式的第 {box} 间"
         return "" if shelf.count == count else "看不清选了几只" if shelf.count is None else f"游戏写着选了 {shelf.count} 只，应该是 {count} 只"
 
     def _choose(self, item):
-        """在放生模式里选上一只。点之前那一格要和刚才点开核对过的一样；点完「已选」正好多一只、那一格也变了样，才算选上。"""
+        """在放生模式里选上一只。点之前那一格要和刚才点开核对过的一样；点完「已选」正好多一只、那一格左上角也出来「－」，才算选上。"""
         yield from self._to(item.box, RELEASE)
-        n, name, slot = len(self.plain), place(vars(item)), item.slot
-        shelf, why = yield from self._agree((slot,), lambda shelf: self._picked(shelf, item.box, n) or self._other(item, shelf.cells[slot]))
+        n, name, slot = self.picked, place(vars(item)), item.slot
+
+        def bare(shelf):
+            return self._count(shelf, item.box, n) or ("" if shelf.minus[slot] is False else "它已经选着了，或者看不清选没选")
+        _, why = yield from self._agree((slot,), lambda shelf: bare(shelf) or self._other(item, shelf.cells[slot]))
         if why := why or self._may(item):
             raise (yield from self._lost(f"要选{name}的时候，{why}"))
-        before = self.plain[item.pet] = shelf.looks[slot]
+        self.picked += 1
 
         def missed(shelf):
-            return self._picked(shelf, item.box, n + 1) or ("" if changed(shelf.looks[slot], before) else "那一格没有变样")
+            return self._count(shelf, item.box, n + 1) or ("" if shelf.minus[slot] else "没看到选上的「－」")
 
-        def still():                            # 游戏没理那一下：还是选着那么多，那一格也没变，再点一次不会点掉
+        def still():                            # 游戏没理那一下：还是选着那么多，那一格也没有「－」，再点一次不会点掉
             shelf = self._shelf((slot,))
-            return shelf is not None and not self._picked(shelf, item.box, n) and not changed(shelf.looks[slot], before)
+            return shelf is not None and not bare(shelf)
         _, why = yield from self._agree((slot,), missed, Step("点", f"选上{name}", read.spot(slot)), still)
         if why:
             raise (yield from self._lost(f"点了{name}，{why}"))
@@ -542,22 +557,23 @@ class Walk:
             mine = [item for item in self.items if item.box == box]
 
             def odd(item, shelf):
-                why = self._other(item, shelf.cells[item.slot], True) or ("" if changed(shelf.looks[item.slot], self.plain[item.pet]) else "没有选着")
+                why = self._other(item, shelf.cells[item.slot], True) or ("" if shelf.minus[item.slot] else "没有选着")
                 return why and place(vars(item)) + why
 
             def wrong(shelf, box=box, mine=mine):
-                return self._picked(shelf, box, len(self.items)) or next(filter(None, (odd(item, shelf) for item in mine)), "")
-            _, why = yield from self._agree([item.slot for item in mine], wrong)
+                return self._count(shelf, box, len(self.items)) or next(filter(None, (odd(item, shelf) for item in mine)), "")
+            shelf, why = yield from self._agree([item.slot for item in mine], wrong)
             if why:
                 raise (yield from self._lost(f"按「确认放生」之前又看了一遍，{why}"))
+            self.full[box] = shelf.full
 
-    def _not_ours(self, words):
-        """弹出来的单子是不是正好就是清单上这几只，不是的说哪里不对。"""
-        want = tuple(sorted(self.pets[item.pet].known("level") for item in self.items))
+    def _not_ours(self, words, scores):
+        """弹出来的单子是不是正好就是清单上这几只，不是的说哪里不对。单子照第几间、第几格排，所以总评要一个挨一个都一样。"""
+        want = tuple(self.known[item.pet]["score"] for item in self.items)
         if odd := next((one for one in WARNS if one in words.text), ""):
             return f"游戏提醒说「{words.said}」" if words.said else f"游戏提醒里写着「{odd}」"
-        if words.levels != want:
-            return f"单子上看到 {len(words.levels)} 只，清单是 {len(want)} 只" if len(words.levels) != len(want) else "单子上的等级和清单对不上"
+        if scores != want:
+            return f"单子上看到 {len(scores)} 只，清单是 {len(want)} 只" if len(scores) != len(want) else "单子上的总评和清单对不上"
         return "" if words.yes[0] > words.no[0] + .05 and abs(words.yes[1] - words.no[1]) < .03 else "两个按钮的位置不对劲"
 
     def _let_go(self):
@@ -566,55 +582,53 @@ class Walk:
 
         def final():
             words = self._words()
-            return words if FINAL in words.text and words.no and words.yes else None
+            return (words, read_sheet(self.frame, self.ocr)) if FINAL in words.text and words.no and words.yes else None
 
-        def same(words):
-            return words.levels, *(round(v, 2) for v in words.no + words.yes)
-        words = yield from self._wait(final, same)
-        if words is None:
+        def same(seen):
+            return seen[1], *(round(v, 2) for v in seen[0].no + seen[0].yes)
+        seen = yield from self._wait(final, same)
+        if seen is None:
             raise (yield from self._lost("按了「确认放生」，没看到要放哪几只的单子"))
-        why = self._not_ours(words) or next(filter(None, map(self._may, self.items)), "")
+        why = self._not_ours(*seen) or next(filter(None, map(self._may, self.items)), "")
         if why or not PROVEN:
-            yield from self._cancel(words)
-            raise _Stop(f"最后那张单子和清单对不上：{why}。软件点了「取消」。" if why else "最后那张单子软件还没拿真图核对过，走到这里先点「取消」。")
+            yield from self._cancel(seen[0])
+            raise _Stop(f"最后那张单子和清单对不上：{why}。软件点了「取消」。" if why else "最后那张单子和清单一只不差。放生还没开放，走到这里先点「取消」。")
         everyone = range(len(self.items))
         self._mark(HOT, *everyone)
         yield from self._look()                 # 落盘可能停了一阵，再看一眼还是不是它
-        if (now := final()) is None or same(now) != same(words):
+        if (now := final()) is None or same(now) != same(seen):
             self._mark(WAIT, *everyone)
             raise (yield from self._lost("要点「确认」的时候画面变了"))
-        yield from self._look(Step(LET_GO, at=now.yes))
+        yield from self._look(Step(LET_GO, at=now[0].yes))
 
     def _after(self):
-        """点过以后看那几格是不是空了。空了才算放掉；看着还在的也不敢说没放：服务器慢的时候，过一会儿才空。"""
-        page = yield from self._settled()
+        """点过以后数那几间少了谁。正好少了那几格，才算放掉、才记账；多了少了、看着还在的，都只说没看清，不说没放：服务器慢的时候，过一会儿才空。"""
+        yield from self._settled()
         yield from self._look(ASIDE)
         for box in sorted({item.box for item in self.items}):
-            yield from self._to(box, page)
-            mine = {i: item.slot for i, item in enumerate(self.items) if item.box == box}
+            yield from self._to(box)
+            mine = {item.slot: i for i, item in enumerate(self.items) if item.box == box}
 
             def gone(mine=mine, box=box):
-                shelf = self._shelf(tuple(mine.values()))
-                return tuple(i for i, slot in mine.items() if shelf.cells[slot].taken.value is False) if shelf and shelf.box == box else None
-            done = tuple(mine) if (yield from self._wait(lambda: gone() == tuple(mine) or None)) else (yield from self._wait(gone))
-            if done:
-                self._mark(DONE, *done)
+                shelf = self._shelf(tuple(mine))
+                less = shelf and shelf.box == box and {slot for slot, there in shelf.full.items() if there is False and (slot in mine or self.full[box][slot])}
+                return less == set(mine) or None
+            if (yield from self._wait(gone)):
+                self._mark(DONE, *mine.values())
 
     def _settled(self):
-        """等单子收起来、奖励画面关掉、选好的清成 0：连着两眼都是，才算放完了。返回小屋这时候是哪种样子。"""
-        good = 0
+        """等单子收起来、看到「获得」、点空白处关掉、小屋回到平时的样子：连着两眼都是，才算放完了。
+        录像上单子一收起来，小屋会先露一下面（三分之一秒），再出「获得」：没见过「获得」的那几眼不算。"""
+        good, prized = 0, False
         for turn in range(4 * LOOKS):
             yield from self._look(WATCH)
-            words, shelf, prize = self._words(), self._shelf(), False
-            if self.since and "空白" in words.text:
-                prize, good = True, 0
-            elif words.asking or not shelf or shelf.page == RELEASE and shelf.count != 0:       # 单子还在上面的时候，底下那一屏认得出来也不算
-                good = 0
-            else:
-                good += 1
+            words, here = self._words(), self._here()
+            prize = self.since > 0 and ("获得" in words.text or "空白" in words.text)
+            prized |= prize
+            good = good + 1 if prized and not prize and not words.asking and here and here[0] == HOUSE else 0
             if good == 2:
-                return shelf.page
-            if prize and turn % 4 == 3:
-                yield from self._look(Step("点", "点空白处关掉奖励", _at(BLANK)))
-        why = "单子还停在那里" if FINAL in words.text else "小屋一直没有变样"
+                return
+            if prize and "空白" in words.text and turn % 4 == 3:
+                yield from self._look(Step("点", "点空白处关掉「获得」", _at(BLANK)))
+        why = "单子还停在那里" if FINAL in words.text else "「获得」关不掉" if prized else "一直没看到「获得」"
         raise _Stop(f"点了最后那个「确认」，{why}。软件没有再点，请你看一眼。" if self.since else STUCK, stay=True)

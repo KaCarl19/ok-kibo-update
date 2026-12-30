@@ -373,8 +373,11 @@ class Door(QObject, Orders):
 
     # Orders 要的那几下
     def _launch(self, what, *given, **order):
-        """在界面线程里开一趟，和用户自己点的是同一个函数。"""
+        """在界面线程里开一趟，和用户自己点的是同一个函数。用户现在玩外服的不开：AI 在那边只看不动。"""
+        from src.kibo import game_launcher, servers
         from src.ui import actions
+        if game_launcher.playing() in servers.NAMES:
+            return "abroad"
 
         ui = getattr(self.parent(), "_kibo_state", None)
 

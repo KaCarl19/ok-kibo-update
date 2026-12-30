@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import boss_territory, no_go, susu
+from src.kibo import boss_territory, caves, no_go, susu
 from src.kibo.boundary import inside
 from src.kibo.egg_tour import SPEED, TRANSFER_S
 from src.kibo.place_text import MAPS
@@ -196,8 +196,11 @@ def on_ground(region, x, y):
 
 
 def shut(region, allowed=None):
-    """这张图上哪里停不得。返回一个问法：(x, y) → 为什么停不得，能停是空串。allowed(a, b) 是飞的那边自己的规矩，见 way()。"""
-    scale, bosses, zones = METERS_PER_PIXEL[region], _grounds(region), no_go.zones(region, METERS_PER_PIXEL[region])
+    """这张图上哪里停不得。返回一个问法：(x, y) → 为什么停不得，能停是空串。allowed(a, b) 是飞的那边自己的规矩，见 way()。
+    它带着禁飞区的（flight_edge_check）照它那一批；没带、还没出发的照真实地形算：去一个地方总是贴着地形飞的。"""
+    scale, bosses = METERS_PER_PIXEL[region], _grounds(region)
+    if (zones := getattr(allowed, "areas", None)) is None:
+        zones = no_go.zones(region, scale, True)
 
     def why(x, y):
         if any(math.dist(at, (x, y)) * scale <= far + SPARE_M for at, far in bosses):
@@ -209,8 +212,18 @@ def shut(region, allowed=None):
     return why
 
 
+def den(goal):
+    """要去的是不是飞得进去的山洞里面。不是墙围着的洞，头顶上面也有地方，只写得出平面坐标的当在外面。"""
+    return caves.way_in(goal.region, *(goal.aim or (goal.x, goal.y)))
+
+
 def stops(goal, allowed=None):
-    """停得住的地方 [(x, y), …]，和为什么挪了地方（没挪是空串）。本来就行的只有它自己；不行的，是旁边最近的那一圈里能停的。"""
+    """停得住的地方 [(x, y), …]，和为什么挪了地方（没挪是空串）。本来就行的只有它自己；不行的，是旁边最近的那一圈里能停的。
+    飞得进去的洞里的，停在走廊上离它最近、离首领又不太近的那一点。"""
+    if (cave := den(goal)) is not None:
+        x, y, _ = cave.nodes[cave.nearest(goal.x, goal.y, rest=True)]
+        far = math.dist((x, y), (goal.x, goal.y)) * METERS_PER_PIXEL[goal.region]
+        return [(x, y)], f"停在{cave.name}里，离它 {far:.0f} 米" if far > 3. else ""
     closed = shut(goal.region, allowed)
     if not (why := closed(goal.x, goal.y)):
         return [(goal.x, goal.y)], ""

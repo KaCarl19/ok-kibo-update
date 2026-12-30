@@ -29,6 +29,8 @@ class MapState:
 
     mounted: bool | None = None
     fix_at: float | None = None  # 对应定位帧时间。查询同一帧时不变。
+    view: float | None = None  # 镜头朝哪边（度）。heading 是人脸朝哪边，站着、后退、刚转完镜头的时候两样不一样
+    view_at: float | None = None  # 上面那个是哪一刻的画面
 
     @property
     def located(self) -> bool:

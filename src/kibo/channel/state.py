@@ -123,9 +123,8 @@ class Atlas:
             areas = {}
         table = boss_territory.load(Path(__file__).resolve().parents[3] / "user_data" / "boss_territory.json")
 
-        @lru_cache(maxsize=4)
         def zones(region, scale):
-            return [(d.get("name") or "", no_go.Zone(d, scale)) for d in no_go.definitions(region)]
+            return [(d.get("name") or "", no_go.Zone(d, scale)) for d in no_go.definitions(region, True)]      # 地形晚一步才展开好，记着就一直是旧的
         return cls(susu.load().points, areas, zones, table)
 
     @staticmethod

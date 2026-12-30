@@ -28,11 +28,12 @@ from src.kibo.records import BEIJING, RecordBook, game_day
 
 USER = Path(__file__).resolve().parents[2] / "user_data"
 # user_data 里跟着号走的，另外还有 *_read/。截图（kibo_screenshots、catches）不挪：名字各不相同，只有各自的记录会指到它
-MINE = frozenset(("kibo_marks.json", "kibo_records.jsonl", "kibo_verified.jsonl", "eggs.json", "chests.json", "world_chests.json", "world_chests.json.bak", "map_sweep.json",
+MINE = frozenset(("kibo_marks.json", "kibo_records.jsonl", "kibo_verified.jsonl", "eggs.json", "outfit.json", "chests.json", "world_chests.json", "world_chests.json.bak", "map_sweep.json",
                   "battle_roster.json", "hunt_state.json", "capture_log.jsonl", "swept", "petbox", "growth", "home", "fights", "captures"))
 TIME, SHOWN = "%Y-%m-%d %H:%M:%S", 8       # 每趟的记录里只写编号的前几位
 COST = 2 ** 14                             # 算一次编号约 50 毫秒。号码只有十来位数字，算得快就能一个个试出来
 KNOWN, NEW = 2, 4                          # 连着几眼都是同一个号才算：见过的、没见过的
+AGAIN_LOOKS = 120                          # 半路重新登进去过的，最多再认这么多眼
 AWAY_S, GIVE_UP_S = 10, 60                 # 这么久没看到人在大世界，可能换过号（退出去再登一个，最快也要二十来秒），重新认；在大世界里这么久都认不出，就当没换
 MEET_S, FIRST_S = 8., 3.                   # 开跑之前最多等这么久；从没认出过号的，等短一点
 TRIES = 10                                 # 有文件被占着，试这么多回还不行就说一声
@@ -483,7 +484,7 @@ class Keeper:
         self.book, self.read, self.holders, self.run, self.tell, self.clash, self.clock = book, read, holders, run, tell, clash, clock
         self._turn = Lock()                 # 盯着的线程和开跑之前那一问，同时只有一边在认
         self._seen_at, self._busy = None, False         # 上一次看到人在大世界；刚才是不是在跑图
-        self._fails, self._error = 0, None
+        self._fails, self._error, self._again = 0, None, None        # _again：半路重新登进去过，正在重新认的（上一眼的号，连着几眼，看过几眼）
         self._doubt()
 
     def tick(self, here: bool, busy: bool = False) -> float:
@@ -494,6 +495,8 @@ class Keeper:
             now = self.clock()
             if busy and self.sure:
                 self._busy = True
+                if here and self._again is not None:
+                    self._look_again(self.read())
                 return 1.
             if self.sure:
                 if here:
@@ -551,9 +554,27 @@ class Keeper:
 
     def _doubt(self):
         """说不准还是不是那个号，重新认。从没认出过号的，没有别人可混，看到的照旧马上记。"""
+        self.proven, self._again = "", None
         self.sure, self._last, self._times, self._here_at = False, "", 0, None        # 上一眼看到的，连着几眼了；从什么时候起一直在大世界里
         for one in self.holders if self.book.now else ():
             one.hold()
+
+    def reentered(self) -> None:
+        """跑到一半又登进去了一回：记录照旧算开始时那个号的，proven 先收回，还是同一个号才还给它。"""
+        self.proven, self._again = "", ("", 0, 0)
+
+    def _look_again(self, uid):
+        """只认、不换：连着几眼都是开始时那个号，就又算认准了。是别的号、看了半天看不清的，这一趟都不算。"""
+        last, times, looks = self._again
+        times = 0 if not uid else times + 1 if uid == last else 1
+        self._again = uid, times, looks + 1
+        if times >= KNOWN:
+            self._again = None
+            with suppress(Busy, OSError):
+                one = self.book.id_of(uid)
+                self.proven = one if one == self.book.now else ""
+        elif looks >= AGAIN_LOOKS:
+            self._again = None
 
     def _look(self, uid, stay=False):
         """连着几眼都是同一个号才算。stay：正做着事，只认不换。"""
@@ -580,7 +601,7 @@ class Keeper:
         """认准了是 one，空的是当没换。"""
         done, how = self._do(lambda: self._change(one))
         if done:
-            self.sure, self._seen_at = True, self.clock()
+            self.sure, self._seen_at, self.proven = True, self.clock(), one
             if how in ("new", "back"):
                 self.tell(how)
 
@@ -631,10 +652,20 @@ def kept() -> Keeper | None:
 
 
 def entered(sleep=time.sleep) -> None:
-    """刚进大世界叫一声：可能是用另一个号登进去的，认准了再往下走。飞到一半掉线重开的不问，那一趟从头到尾算开始时的那个号。"""
+    """刚进大世界叫一声：可能是用另一个号登进去的，认准了再往下走。飞到一半掉线重开的不问，那一趟从头到尾算开始时的那个号；
+    只有动编队要它，再认准以前不许动（proven）。"""
     from src.kibo import swept
-    if _keeper is not None and swept.flying() is None:
+    if _keeper is None:
+        return
+    if swept.flying() is None:
         _keeper.meet(sleep, again=True)
+    else:
+        _keeper.reentered()
+
+
+def proven() -> str:
+    """这一回在画面上真认出来的是哪个号，返回记录里写的那几位。认不出来、当还是上次那个的，是空串：记记录可以将就，动他的编队不行。"""
+    return _keeper.proven[:SHOWN] if _keeper is not None and _keeper.sure else ""
 
 
 def meet(sleep=time.sleep) -> str:

@@ -1,6 +1,7 @@
 """仅在玩家主动开启并确认风险后接收本地 AI 命令。"""
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -14,8 +15,8 @@ import cv2
 import numpy as np
 from ok import BaseTask
 
-from src.kibo import account, ai_control as protocol, camera_rate, kicked
-from src.kibo.game_locale import LocaleOCR, observe_boxes
+from src.kibo import account, ai_control as protocol, camera_rate, kicked, server_trial, servers
+from src.kibo.game_locale import LocaleOCR, canonical, observe, observe_boxes
 from src.kibo.camera import FRAME_S, pieces, push_view
 from src.kibo.camera_pitch import view_of
 from src.kibo.run_recorder import keep_newest
@@ -28,6 +29,7 @@ PAID = "允许操作氪金内容"
 IDLE = "无命令自动结束(分钟)"
 DIR = "通道目录"
 AUTO = "程序打开时自动打开 AI 通道"
+ASK_S = 5.                                  # AI 通道隔几秒问一次开着的是哪个服
 logger = logging.getLogger(__name__)
 
 
@@ -87,10 +89,56 @@ def _met(lang):
     game_version.met(lang, exe if isinstance(exe, str) else "")
 
 
+def know_server(task, proof):
+    """开着的游戏是哪个服（game_launcher.running），写在任务上。确凿是外服的，马上照它读字、记下来，不等画面。
+    和上次问的不是一个服：游戏换过了，以前在画面上认出来的都不算，从头认。"""
+    before = vars(task).get("_server_proof")
+    if proof is None or before == proof:
+        return
+    if before is not None and before.lang != proof.lang:
+        vars(task).pop("_server_votes", None)
+        task._game_lang = task._screen_lang = None
+        if vars(task).get("_met_home"):                # 换走又换回国服的，再记一次「玩的是国服」
+            task._met_home = False
+    task._server_proof = proof
+    if proof.lang == servers.KO or proof.sure and proof.lang in servers.MADE:
+        observe(task, [])
+        use_digits(_digit_lang(task))
+        _met(proof.lang)
+
+
+def _digit_lang(task):
+    """读数字用哪个服的样板：文件确凿的听文件。他在设置里选错了服，字照他选的读，数字不能跟着错：国服的样板会把日服的 3 读成 8。"""
+    proof = vars(task).get("_server_proof")
+    return proof.lang if proof and proof.sure else vars(task).get("_game_lang")
+
+
+_digits = servers.CN
+
+
+def use_digits(lang):
+    """三种读数换成这个服的数字样板。整个软件一份，跑完换回 rest_digits 说的那个。没认出是哪个服的照国服。"""
+    global _digits
+    if (lang := lang or servers.CN) != _digits:
+        from src.kibo import nest_gauge, screen_marker, speed_gauge
+        for gauge in (speed_gauge, nest_gauge, screen_marker):
+            gauge.use_server(lang)
+        _digits = lang
+
+
+def rest_digits(opened=True):
+    """没有任务在认字的时候用哪个服的数字样板：地图、「帮我盯着」一直在读离多远。照开着的游戏的文件；没开、认不出的，照上回玩的。"""
+    from ok import og
+    from src.kibo import game_launcher, game_version
+    if getattr(getattr(og, "executor", None), "current_task", None) is None:
+        proof = game_launcher.here() if opened else None
+        use_digits(proof.lang if proof else game_version.server())
+
+
 def _lang_refusal(task):
     if getattr(task, "_game_lang", None) is None:
         return "还没从画面认出是不是国服，暂时 AI 操控只读"
-    return "当前游戏语言的付费画面识别还没验证，AI 操控只读"
+    return "你玩的是外服，这一样软件还不会做"
 
 
 def _map_context(frame, boxes, engine, deadline):
@@ -122,10 +170,63 @@ class AIControlMixin(LocaleOCR):
 
     def fix_texts(self, detected_boxes):
         result = super().fix_texts(detected_boxes)
-        if self._met_home is False and getattr(self, "_game_lang", None) == "zh-CN":
+        lang = getattr(self, "_game_lang", None)
+        if self._met_home is False and lang == "zh-CN":
             self._met_home = True
             _met("zh-CN")
+        use_digits(_digit_lang(self))
         return result
+
+    def _may_act(self):
+        """这会儿许不许按：空串能按，不然是为什么。国服照旧。外服只有正借着手做一件放开了的事（_lent_hands），几样都对得上才许；
+        外面的 AI、作业没有这件事，在外服只看不动。每按一下以前都问。"""
+        lang, job = getattr(self, "_game_lang", None), vars(self).get("_job")
+        if lang == "zh-CN":
+            return _lang_refusal(self) if server_trial.foreign(self) else ""         # 文件像外服的，不确凿也不按：国服自己的文件不会这么说
+        if lang not in servers.MADE or not job:
+            return _lang_refusal(self)
+        return server_trial.why(self, job)
+
+    def _ask_server(self):
+        """AI 通道开着的时候，隔几秒问一次开着的是哪个服：画面上看不出韩服，他也可能关掉换了一个服。只有通道自己问，跑图开跑时问过。"""
+        if (asked := vars(self).get("_server_asked")) is not None and time.monotonic() - asked >= ASK_S:
+            from src.kibo.game_launcher import here
+            self._server_asked = time.monotonic()
+            know_server(self, here())
+
+    def _foreign_check(self, op, a, boxes, frame):
+        """外服按下去以前看整屏：只许按 F 和 Esc，要按的那一行得整块认得，还不能有要花钱的字。不行就抛。"""
+        want, at = vars(self).get("_want") or ((), None)
+        if op != "key" or a["key"] not in ("f", "esc") or not want or a["key"] == "f" and at is None:
+            raise ValueError("外服只替你按捡东西的那一下，别的都不按")
+        why = protocol.foreign_stop(boxes, frame.shape[1::-1], self._game_lang, want=want, at=at)
+        if why == protocol.PAYING:
+            self._paying(boxes, frame)
+        if why:
+            self._stopped_by = frame
+            raise ValueError(why)
+
+    def _paying(self, boxes, frame):
+        """外服看到要花钱的字：松手，抛 Paying，由外面停整趟。"""
+        self._stopped_by, self.cache = frame, None
+        self._log_paid(boxes, frame)
+        self._release_all()
+        raise protocol.Paying(f"{protocol.PAYING}，已经停手，请你自己看一眼")
+
+    def _after_foreign(self):
+        """外服按完再看两眼整屏，返回画面上的字。"""
+        time.sleep(.15)
+        frame, until, looks, boxes = self._frame(), time.monotonic() + SETTLE, 0, ()
+        while True:
+            boxes = self._boxes(frame, fresh=True)
+            if protocol.foreign_paid(boxes, frame.shape[1::-1], self._game_lang):
+                self._paying(boxes, frame)
+            looks += bool(boxes)
+            if looks > 1 or not self.enabled or self.exit_is_set() or time.monotonic() >= until:
+                return boxes
+            time.sleep(.1)
+            newer = self._new_frame(.3)
+            frame = frame if newer is None else newer
 
     def _yield_control(self):
         """独立通道在耗时的取帧或识别期间也可能被要求让出。"""
@@ -587,6 +688,8 @@ class AIControlMixin(LocaleOCR):
             if "expires" in a:
                 return {"late": self._ai_child.call("click", x=a["x"] / w, y=a["y"] / h, expires=a["expires"], **binding).get("late", False)}
             self._ai_child.call("click", x=a["x"] / w, y=a["y"] / h, **binding)
+        elif op == "move":
+            self._ai_child.call("hover", x=a["x"] / w, y=a["y"] / h)
         elif op == "drag":
             answer = self._ai_child.call("drag", x1=a["x1"] / w, y1=a["y1"] / h, x2=a["x2"] / w, y2=a["y2"] / h,
                                          seconds=a.get("duration", .5), **binding)
@@ -655,7 +758,7 @@ class AIControlMixin(LocaleOCR):
     def _log_paid(self, boxes, frame):
         """因为付费的字停手时，记下是哪几块字、在画面哪里：认错了才查得出来。"""
         from src.kibo.channel import lost, pages
-        if words := lost.paid_words(pages.Look(pages.read(boxes, frame.shape[1], frame.shape[0]))):
+        if words := lost.paid_words(pages.Look(pages.read(boxes, frame.shape[1], frame.shape[0]), lang=getattr(self, "_game_lang", None) or "")):
             self.log_info(f"像付费画面，凭的是这几块字（字，横，竖）：{words}")
 
     def _sent_out(self, boxes, frame, look=None):
@@ -707,8 +810,11 @@ class AIControlMixin(LocaleOCR):
             frame = newer
 
     def _execute(self, op, a, cid, still=None):
-        """still(画面)：点之前最后看一眼，画面还是不是要点的那一张。不是，或者隔得太久，就不点，回执里写 late。"""
-        receipt = {}
+        """still(画面)：点之前最后看一眼，画面还是不是要点的那一张。不是，或者隔得太久，就不点，回执里写 late。
+        _went：这一下发出去没有。出错抛出去的，外面照它分「没按」和「按了，不知道怎么样」。"""
+        receipt, self._went = {}, False
+        if op in protocol.INPUT:
+            self._ask_server()
         proof = vars(self).get("_child_proof")
         strict = proof is not None
         preview = strict and proof.get("pan_preview_v1") is True
@@ -734,9 +840,9 @@ class AIControlMixin(LocaleOCR):
         if op in ("stop", "release_all"):
             self._release_all()
         elif op == "up":
-            if getattr(self, "_game_lang", None) != "zh-CN":
+            if why := self._may_act():
                 self._release_all()
-                raise ValueError(_lang_refusal(self))
+                raise ValueError(why)
             if a["key"] not in self.held:
                 raise ValueError("此键未被通道按下")
             self._release(a["key"])
@@ -754,8 +860,8 @@ class AIControlMixin(LocaleOCR):
                 raise ValueError("尚未定位：" + str(service.status))
             return "已定位", {k: getattr(state, k) for k in ("region", "x", "y", "heading", "m_per_px")}
         else:
-            if op in protocol.INPUT and getattr(self, "_game_lang", None) in ("ja", "zh-TW"):
-                raise ValueError(_lang_refusal(self))
+            if op in protocol.INPUT and getattr(self, "_game_lang", None) in servers.NAMES and (why := self._may_act()):
+                raise ValueError(why)
             if self._child_readonly:
                 if op not in ("shot", "ocr"):
                     raise ValueError("子会话 AI 通道仅支持读取画面和定位")
@@ -775,16 +881,18 @@ class AIControlMixin(LocaleOCR):
                 boxes = self._boxes(frame, fresh=strict)
                 observe_boxes(self, boxes)
                 self._sent_out(boxes, frame)
-            if getattr(self, "_game_lang", None) != "zh-CN":
-                raise ValueError(_lang_refusal(self))
+            if why := self._may_act():
+                raise ValueError(why)
             if self._ai_child is None and not self.hwnd.is_foreground():
                 self._front()
                 frame = self._frame()
                 boxes = self._boxes(frame, fresh=True)
                 self._sent_out(boxes, frame)
-                if getattr(self, "_game_lang", None) != "zh-CN":
-                    raise ValueError(_lang_refusal(self))
-            if not self.allow_paid:
+                if why := self._may_act():
+                    raise ValueError(why)
+            if foreign := self._game_lang != "zh-CN":           # 走到这里的外服，都是放开了的那件事
+                self._foreign_check(op, a, boxes, frame)
+            elif not self.allow_paid:
                 point = (a["x1"], a["y1"]) if op == "drag" else (a["x"], a["y"]) if "x" in a else None
                 try:
                     protocol.guard(op, a, boxes, w, point, h, known=not strict and self._known(boxes, frame))
@@ -823,10 +931,35 @@ class AIControlMixin(LocaleOCR):
             if self._ai_child is None and vars(self).get("_took_over") is True and op in ("key", "click", "drag", "down") and his_keys():
                 self._aways = vars(self).get("_aways", 0) + 1           # 算切走过一回：等他松开，这一件从头做
                 raise ValueError("你正按着 Alt、Ctrl 或 Win，没有按")
-            receipt = self._input(op, a) or {}
+            if foreign and vars(self).get("_counts"):
+                self._check_owner()             # 这时候才停的，没按，不算试过
+                try:
+                    server_trial.begin(self, self._game_lang, self._job)
+                except OSError as error:
+                    raise ValueError("这一个没记下来，没有按：看看硬盘满没满") from error
+            self._went = True
+            try:
+                receipt = self._input(op, a) or {}
+            except Exception as error:
+                self._went = getattr(error, "sent", True) is not False
+                if foreign:                     # 说不准发没发出去的，当用掉了
+                    server_trial.settle(self, self._went)
+                raise
+            if foreign:
+                server_trial.settle(self, not receipt.get("late"))
             if receipt.get("late"):
                 return "隔得太久了，画面可能已经换了，没有点", receipt
-            if strict or not self.allow_paid:
+            if foreign:
+                from ok.task.exceptions import CaptureBusyException, CaptureException
+                try:
+                    seen = self._after_foreign()
+                except protocol.Paying:
+                    raise
+                except (ValueError, CaptureException, CaptureBusyException) as error:
+                    raise ValueError(f"输入已执行，随后没看清画面：{error}") from error
+                if not seen:
+                    raise ValueError("输入已执行，随后未识别到文字")
+            elif strict or not self.allow_paid:
                 if strict:
                     boxes, review_stamp = self._review_menu(proof, binding)
                     hit = protocol.paid_screen(boxes)
@@ -1322,11 +1455,20 @@ class _Hands:
     def _rows(self, part):
         return self.task.executor.ocr_lib("default").ocr(part, cls=False)[0] or ()
 
+    def _named(self, text):
+        """外服的字换成国服的叫法。直接问识字引擎的，没经过 fix_texts。"""
+        lang = vars(self.task).get("_game_lang")
+        return canonical(text, lang) if lang in servers.NAMES else text
+
     def read(self, part):
-        return "".join(text for _, (text, _) in sorted(self._rows(part), key=lambda row: row[0][0][0]))
+        return "".join(self._named(text) for _, (text, _) in sorted(self._rows(part), key=lambda row: row[0][0][0]))
 
     def boxes(self, part):
-        return placed(self._rows(part))
+        found = placed(self._rows(part))
+        if vars(self.task).get("_game_lang") in servers.NAMES:
+            for box in found:
+                box.raw_name, box.name = box.name, self._named(box.name)
+        return found
 
     def key(self, name, hold=.05):
         self._do("key", key=name, duration=hold)
@@ -1340,6 +1482,9 @@ class _Hands:
 
     def pull(self, start, end, what=""):
         self._do("drag", x1=start[0], y1=start[1], x2=end[0], y2=end[1], duration=.8)
+
+    def hover(self, x, y):
+        self._do("move", x=x, y=y)
 
     def aside(self):
         for _ in range(2):                  # 助手一次最多挪 2000
@@ -1434,7 +1579,7 @@ class _Quick:
 
     def __enter__(self):
         from src.kibo.channel.work import Halted
-        if getattr(self.task, "_game_lang", None) != "zh-CN":
+        if getattr(self.task, "_game_lang", None) != "zh-CN" or server_trial.foreign(self.task):           # 快手不走 _execute，文件说的也要自己问
             raise Halted(f"{_lang_refusal(self.task)}，没有开打。")
         if self.own:
             self.client.open()
@@ -1532,6 +1677,14 @@ class _Quick:
             shot = self.shot(t, .3)
             frame, t = (frame, t) if shot is None else (shot.frame, shot.t)
 
+    @staticmethod
+    def _beside_the_tasks(boxes, frame):
+        """去掉大世界左边任务那一栏里的字。付费的页面、弹出来的框都不会只写在那一小块里。"""
+        from src.kibo.channel.scenes import TRACKER
+        (h, w), (left, top, right, bottom) = frame.shape[:2], TRACKER
+        inside = lambda box: left * w <= box.x + box.width / 2 <= right * w and top * h <= box.y + box.height / 2 <= bottom * h
+        return [box for box in boxes if not inside(box)]
+
     def _wrong(self, frame):
         """这张画面上的字哪里不对，返回 (给用户的话, 还用不用再看)。认不成就当看到了付费的字：这一道关不能悄悄没了。"""
         from src.kibo.channel.work import SignedOut
@@ -1546,9 +1699,11 @@ class _Quick:
                 self.out = out
                 return str(out), True
             hit = protocol.paid_screen(boxes)
+            if hit and not self.tilt and self.screen(frame):          # 只管打斗（自动星结的 screen 是另一套把关）。战斗界面还在：左边那一栏任务写什么都有（「进行1次元素微粒转化」让狐狸尾巴挡住半截，认成了「2元」，整趟停下：20261229_192440 第 10 场），不看它
+                hit = protocol.paid_screen(self._beside_the_tasks(boxes, frame))
             if hit and not self.task._known(boxes, frame):
                 return f"画面上出现了「{hit}」，已经停手，什么都没点。", not self.screen(frame)
-            if self.task._game_lang != "zh-CN":
+            if self.task._game_lang != "zh-CN" or server_trial.foreign(self.task):
                 return f"{_lang_refusal(self.task)}，已经停手。", True
             if not boxes and self.screen(frame):            # 闪白、过场里本来就没有字
                 return "画面上一个字都认不出来，没法确认有没有付费画面，已经停手。", False
@@ -1681,7 +1836,7 @@ class AIControlTask(AIControlMixin, BaseTask):
                                         AUTO: "程序每次打开时，先把后台桌面里的游戏带进大世界，再打开 AI 通道；开始跑图等其他任务时自动让出，任务结束后再打开。"})
 
     def run_errand(self, name, **options):
-        """用户在界面上交代一件作业，马上返回：空串是收下了，risk 没勾风险，busy 在忙别的。不认得的抛 ValueError。
+        """用户在界面上交代一件作业，马上返回：空串是收下了，risk 没勾风险，busy 在忙别的，abroad 玩的是外服、做不了。不认得的抛 ValueError。
         通道开着就在里面做；没开就为这一件开起来，不收外面的命令，做完就关。
         号被退出来以后，用户亲手交代的，就算他又点了开始（kicked.py）。软件自己、外面的 AI 交代的，一律走 offer_errand。"""
         return self._take(name, options, kicked.go_on)
@@ -1697,6 +1852,8 @@ class AIControlTask(AIControlMixin, BaseTask):
             return "risk"
         if self.errand is not None and self.errand.report is None or self._yield_control():
             return "busy"
+        if name != "world" and self._only_home():
+            return "abroad"
         errand = Errand(name, work.KINDS[name].title, options)
         agreed(lambda: errand.report is None or errand.report.text)         # 放行只管这一件。要赶在开始做之前：另一条线马上就去进游戏了
         self.errand, self._errand_alone = errand, not self.enabled
@@ -1704,6 +1861,12 @@ class AIControlTask(AIControlMixin, BaseTask):
             self._paused = False                # 上一件按过「暂停」的，框架不会清。留着的话，战斗一开打就停
             self.start()
         return ""
+
+    @staticmethod
+    def _only_home():
+        """作业（看家园、换奇波、整理仓库、放生这些）外服一样都不做：进去了每按一下也会被 _may_act 拦下，不白开一趟。看的是现在开着的，没开着的看上回玩的。"""
+        from src.kibo.game_launcher import playing
+        return playing() in servers.NAMES
 
     def world_first(self):
         """游戏还没开，用户就点开了通道：先把游戏带进大世界，再收外面的命令。"""
@@ -1786,8 +1949,9 @@ class AIControlTask(AIControlMixin, BaseTask):
 
     def _serve_channel(self, alone=False):
         """alone：只为做一件交代下来的作业，不开文件通道，做完就收。"""
-        self._game_lang, self._met_home = None, False
+        self._game_lang, self._met_home, self._server_proof = None, False, None
         vars(self).pop("_server_votes", None)
+        from src.kibo import game_version
         from src.kibo.map_service import uses_child_session
         limit = protocol.number(self.config.get(IDLE), .01, 525600) * 60
         if self.config.get(AUTO) is True:
@@ -1802,6 +1966,8 @@ class AIControlTask(AIControlMixin, BaseTask):
                 self.log_info(f"子会话模式：AI 通道键鼠走子会话输入助手（会话 {info.get('session')}）")
             if not self.enabled or self.exit_is_set() or self.config.get(RISK) is not True or self._yield_control():
                 return
+            self._server_asked = -math.inf
+            self._ask_server()
             if alone:
                 self.held, self.cache, self.allow_paid, self._ai_last = set(), None, False, time.monotonic()
             else:
@@ -1817,6 +1983,7 @@ class AIControlTask(AIControlMixin, BaseTask):
                 if self._yield_control():
                     self.log_info("其他任务开始，AI 通道先让出，任务结束后自动再打开")
                     break
+                self._ask_server()              # 没人发命令也问：通道一直开着的，地图也照这个服的数字读
                 if self._ai_child is not None and self._ai_child.lost and not self._take_back():
                     break
                 if self._do_errand():
@@ -1838,6 +2005,8 @@ class AIControlTask(AIControlMixin, BaseTask):
                 if op is None:
                     time.sleep(.08)
         finally:
+            self._server_asked = None
+            use_digits(game_version.server())
             try:
                 if opened and alone:
                     self._release_all()

@@ -23,6 +23,7 @@ NO_WINDOW = 0x08000000
 BELOW_NORMAL = 0x00004000
 RECORDED, DESIGNED = "full", "designed"     # 随包的两套整图路线：主人手飞录制的；自动排好的，要有真实地形才飞得准
 REPLAY = re.compile(r'"replay"\s*:\s*true')
+SEGMENTS = "segments.json"                  # 随包那套每张图一共几段
 HALF = "收到一半"                            # 跟在标记后面：正把用户的那套收起来，还没收完
 
 
@@ -45,8 +46,17 @@ def _blind(text):
 
 
 def shipped(root, kind, region):
-    """随包的一套。升级时旧版的分段文件万一没被删掉（旧版弗利斯 22 段、新版 5 段），只认照着线飞的那几段，不混用。"""
-    files = sorted((Path(root) / "assets" / "routes" / kind).glob(f"full-{region}-*.json"))
+    """随包的一套。盖着装、升级时旧版多出来的分段文件不会被删掉（旧版弗利斯 22 段、新版 5 段），不混用：只认照着线飞的那几段；
+    同一个文件夹的 segments.json 写着这张图一共几段的，后面的都是旧版剩下的（1.2.5 新芽 9 段、1.2.6 是 5 段）。"""
+    folder = Path(root) / "assets" / "routes" / kind
+    files = sorted(folder.glob(f"full-{region}-*.json"))
+    try:
+        whole = json.loads(_text(folder / SEGMENTS) or "{}").get(region)
+    except (ValueError, AttributeError):
+        whole = None
+    if type(whole) is int and whole > 0:
+        ours = {f"full-{region}-{k:02d}.json" for k in range(1, whole + 1)}
+        files = [f for f in files if f.name in ours]
     return [f for f in files if replayed(f)] or files
 
 

@@ -4,8 +4,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QMessageBox
 
-from src.kibo import consent, data_pack, egg_sightings, game_version
-from src.kibo.game_locale import SERVERS
+from src.kibo import consent, data_pack, egg_sightings, server_trial, servers, side_way
+from src.kibo.game_launcher import playing
 from src.kibo.place_text import MAPS
 from src.kibo.run_index import BOTH
 from src.ui import actions
@@ -28,14 +28,18 @@ REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说
 NOWHERE = ("现在还不知道哪里有蛋。\n\n先跑一趟图：路过蛋巢时，软件会认出里面有没有蛋，画在大地图上。跑完再点「去捡蛋」，它就一个一个飞过去捡。\n\n"
            "大部分蛋巢每周三凌晨 4 点换一批蛋。")
 ELSEWHERE = "{here}现在没有要去捡的，{there}蛋巢有蛋。\n\n先把地图换过去，再点「去捡蛋」。"
-ABROAD = "\n\n你上回玩的是{server}，那边现在还不能捡蛋，要在国服捡。"
+NOT_KEPT = "没存下来，这次先不去。请再点一次。"
+ABROAD = "你上回玩的是{server}，那边现在还不能捡蛋，要在国服捡。"
 WAIT = "游戏资料正在准备，等十来秒再点。"
 
 
 def first_words(where: str, count: int) -> str:
-    """第一次去捡之前说清楚的那段话，「每天刷新」那一页也用。count 是 0：要先跑图，还不知道有几处。"""
+    """第一次去捡之前说清楚的那段话，「每天刷新」那一页也用。count 是 0：要先跑图，还不知道有几处。不还手的外服不说几处、几分钟：头一回只先试一个。"""
+    far = t("daily.far_egg" if side_way.able() else "daily.far_egg_up")
+    if not actions.fights():
+        return t("daily.first_egg_do", beset=t("daily.beset_leave"), far=far)
     ahead = t("daily.first_egg", where=where, n=count, min=max(1, round(count * MINUTES))) if count else t("daily.first_egg_later")
-    return ahead + "\n\n" + t("daily.first_egg_do")
+    return ahead + "\n\n" + t("daily.first_egg_do", beset=t("daily.beset_hit"), far=far)
 
 
 class EggLayer:
@@ -113,14 +117,29 @@ class EggGo(Button):
         counts = {region: count for region, count in counts.items() if count}
         if not counts:
             return self.tell(self.nowhere())
+        if away := self.away():
+            return self.tell(away)
         name, count = BOTH if len(counts) > 1 else MAPS.get(*counts, ""), sum(counts.values())
         says = "和".join(MAPS[region] for region in counts)
+        if doubt := actions.doubt(servers.EGG):             # 先试过一个了，还没说做对没有
+            ok = self.judge(doubt[0])
+            if ok is None:
+                return
+            if not actions.judged(servers.EGG, ok, doubt[1]):
+                return self.tell(NOT_KEPT)
+            if not ok:
+                return self.tell(t("daily.wrong", server=servers.NAMES[doubt[1]]))
+        if who := actions.newcomer(servers.EGG):            # 这个外服还没人试过
+            if not self.ask(actions.new_words(servers.EGG)):
+                return
+            if not actions.nod(*who):
+                return self.tell(NOT_KEPT)
         if not consent.given(*actions.PICKING):
             if not self.ask(first_words(says, count)):
                 return
             if not consent.agree(*actions.PICKING):
-                return self.tell("没存下来，这次先不去。请再点一次。")
-            consent.agree(*actions.CLEARING)    # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
+                return self.tell(NOT_KEPT)
+            actions.fights() and consent.agree(*actions.CLEARING)    # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
         self.off(name)
 
     def off(self, name, ask=True):
@@ -128,20 +147,37 @@ class EggGo(Button):
         if refused == "tested":
             from src.ui.line_layer import check_first
             return check_first(self, lambda: self.off(name, ask=False))
-        self.tell(*(REFUSED.get(refused, REFUSED["none"]) if refused else (GO, "")))
+        self.tell(*((self.away() or REFUSED["none"][0], "") if refused == "abroad" else REFUSED.get(refused, REFUSED["none"]) if refused else (GO, "")))
+
+    def away(self):
+        """玩的是还不能捡蛋的外服，说一句。能捡的、国服是空的。"""
+        lang = playing()
+        if lang not in servers.NAMES or not actions.shut(servers.EGG):
+            return ""
+        return t("daily.wrong", server=servers.NAMES[lang]) if server_trial.wrong(lang, servers.EGG) else ABROAD.format(server=servers.NAMES[lang])
 
     def nowhere(self):
         """没有可捡的，为什么：没有资料；蛋在别的图上；还没看到过。"""
         data = data_pack.state()
         if data.kind == "none":
             return data.words
-        abroad = ABROAD.format(server=SERVERS.get(game_version.server(), "外服")) if data.kind == "abroad" else ""
+        abroad = "\n\n" + self.away() if self.away() else ""
         here = self.layer.canvas.region
         there = [f"{name}有 {count} 处" for region, name in MAPS.items() if region != here and (count := len(egg_sightings.todo(region)))]
         return (ELSEWHERE.format(here=MAPS.get(here, "这张图"), there="、".join(there)) if there else REFUSED["far"][0] if any(egg_sightings.there(region) for region in MAPS) else NOWHERE) + abroad
 
     def ask(self, text):
         return QMessageBox.question(self, "去捡蛋", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
+    def judge(self, text):
+        """先试的那一个做对了没有：真、假；没答是 None。"""
+        box = QMessageBox(QMessageBox.Question, "去捡蛋", text, QMessageBox.NoButton, self)
+        yes, no = box.addButton(t("new.right"), QMessageBox.YesRole), box.addButton(t("new.wrong"), QMessageBox.NoRole)
+        later = box.addButton(t("new.later"), QMessageBox.RejectRole)
+        box.setDefaultButton(later)
+        box.setEscapeButton(later)
+        box.exec()
+        return {yes: True, no: False}.get(box.clickedButton())
 
     def tell(self, text, door=""):
         """开始了不用弹窗，状态条马上就会说；没开始成才说一声，能带他去的带他去。"""

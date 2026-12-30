@@ -3,7 +3,7 @@ import json
 import math
 from dataclasses import dataclass
 
-from src.kibo import no_go
+from src.kibo import caves, no_go
 
 K_FORWARD = 1.0
 FIXED_HEIGHT_M = 30
@@ -75,7 +75,7 @@ class Coverage:
     def __init__(self, targets, ground_at=None, region=""):
         targets, self.ground_at, self.region = list(targets), ground_at, region
         self.targets = {p.id: (p.x, p.y) for p in targets}
-        self.shut = {key: k for key, at in self.targets.items() if (k := no_go.pocket(region, *at))}      # 在哪一块围墙里，不在的不记
+        self.shut = {p.id: k for p in targets if (k := caves.room(region, p.x, p.y, getattr(p, "z", None)))}      # 在哪一块围墙、山洞里，不在的不记
         self.estimate = None if getattr(self, "_child", False) else self._twin()
         self.scanned = set()
         self.segment_scanned = set()
@@ -176,10 +176,10 @@ class Coverage:
             self.carried.observe(now, xy, scale, self.carried_height if estimated is None else None)
 
         self.ground_at = self.ground_at or ground_at
-        self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * sigma))
+        self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * sigma), z)
         if self.near is None:
             self.near = self._twin()
-        self.near._observe(now, xy, scale, 0., 100, 0, lambda key: self._apart(key, z, 0.))
+        self.near._observe(now, xy, scale, 0., 100, 0, lambda key: self._apart(key, z, 0.), z)
 
     def _apart(self, key, z, spare):
         """高度 z 和这个目标脚下差多少米，加上误差余量；不知道它脚下多高是 None。"""
@@ -203,7 +203,8 @@ class Coverage:
             if book is not None:
                 book.since.clear()
 
-    def _observe(self, now, xy, scale, height, radius, error, bound_at=None):
+    def _observe(self, now, xy, scale, height, radius, error, bound_at=None, z=None):
+        """z：角色的绝对高度，知道才给。山洞上面也飞得了人，不知道多高的不算在洞里。"""
         if self.previous is None or not 0 <= now-self.previous <= 1.5:
             self.since.clear()
         self.previous = now
@@ -220,7 +221,7 @@ class Coverage:
                 self.since.pop(key, None)
                 continue
             if key in self.shut:
-                here = no_go.pocket(self.region, *xy) if here is None else here
+                here = caves.room(self.region, *xy, z) if here is None else here
                 if no_go.hidden(self.shut[key], here):
                     self.since.pop(key, None)
                     continue
@@ -232,7 +233,7 @@ class Coverage:
                 self.scanned.add(key)
 
     def behind(self, key, xy):
-        """站在 xy 看这一处，隔着空气墙。"""
+        """站在 xy 看这一处，隔着空气墙、洞顶。"""
         return key in self.shut and bool(no_go.hidden(self.shut[key], no_go.pocket(self.region, *xy)))
 
     def near_left(self, xy, scale, reach):

@@ -78,6 +78,7 @@ AIM_M = 14.              # 照挑好的走法飞时，朝着这么远处的那�
 SIDE_NEAR_M = 12.        # 离航点这么近就先过点，不再绕
 SIDE_TELL_M = 8.         # 偏出这么多才在日志里说一声
 TALL_M = 20.             # 顶住的东西比人高出这么多：先退开从旁边绕，不原地爬
+VIEW_DEAD_DEG = 5.         # 刚转过弯、照量出来的镜头方向飞：偏不到这么多不转
 FACE_DEG = 8.            # 起飞时镜头和目标差这么多就先转正再走
 HOLD_MAX_S = 4.          # 边飞边升降一次最多连着按这么久，之后回到主循环做别的检查
 HOLD_LOST_S = 1.2        # 按着的时候定位丢了这么久就松键
@@ -371,6 +372,20 @@ class ExactFollow:
             self.exact_record(**fields)
 
     # ---- 定高度 ----
+
+    def exact_begin(self, route, x, y):
+        """不走主循环、自己一步一步飞的（cave_hands）：人刚从地上骑起来，高度从脚下定准。这张图没有真实地面返回假。"""
+        self.owner_route, self.owner_replay, self.last_route_position = route, True, (route.region, x, y)
+        self._exact_reset()
+        self.owner_alt = self._exact_kept = None
+        self._owner_landed = self.takeoff_pending = False
+        if self.flight:
+            self.flight.teleport_pending = self.flight.retry_transfer = False
+        ground = self._exact()
+        if ground is None:
+            return False
+        self._exact_anchor(ground, x, y)
+        return self._exact_book().value is not None
 
     def _exact_anchor(self, ground, x, y, landed=None):
         """站在地上（传送落地、重新骑乘）：用脚下的地面；传送点附近有自带的落地高度，用它认准是哪一层。
@@ -1000,6 +1015,9 @@ class ExactFollow:
         刚转过弯只有小地图箭头可看，它有六七度的跳动，按原来的办法转。"""
         from src.kibo.route import angle_diff, cruise_turn
         track = None if self.direction.stale else self.direction.track
+        if track is None and (view := self.direction.view) is not None:          # 刚转过弯：箭头是坐骑的身子，要一两秒才跟过来，照它就一遍遍补着转，兜个大圈（12-29 实机第 6、12 程）。镜头朝哪边是量出来的，差多少一次转够
+            self._exact_course, diff = view, angle_diff(aim, view)
+            return diff if abs(diff) > VIEW_DEAD_DEG else 0.
         self._exact_course = track if track is not None else heading
         if track is not None:
             diff = angle_diff(aim, track)
@@ -1009,6 +1027,7 @@ class ExactFollow:
     def exact_face(self, state, target):
         """起飞前先把镜头转向目标：一按前进就朝着算好的方向走，不会先兜一个弯。"""
         from src.kibo.route import angle_diff, bearing
+        self.direction.glance(self.clock(), state)
         heading = self.direction.correct(state.heading)
         if heading is None or self._exact() is None or math.dist((state.x, state.y), target) < 1e-6:
             return

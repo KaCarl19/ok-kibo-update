@@ -34,6 +34,7 @@ from src.kibo.records import BEIJING
 logger = logging.getLogger(__name__)
 USER = Path(__file__).resolve().parents[3] / "user_data"
 HOME_FILE, GROWTH_FILE = USER / "home" / "now.json", USER / "growth" / "now.json"
+CREW_FILE = USER / "home" / "crew.json"                 # 家园中枢里该换谁，和 now.json 是两份
 TIER_FILE = USER / "tier_read" / "now.json"             # 名字以 _read 结尾的文件夹跟着游戏号走
 SHOTS, TERRITORY = USER / "errand_shots", USER / "boss_territory.json"
 GLANCES = 20            # 做完一步以后最多看这么多眼，每眼隔 STEP 秒
@@ -65,6 +66,7 @@ class Hands(Protocol):
     def key(self, name: str, hold: float = .05) -> None: ...
     def spot(self, x: float, y: float, what: str = "", still=None) -> bool | None: ...      # still(画面) 是点之前的最后一眼，说假的就不点，返回 False
     def pull(self, start, end, what: str = "") -> None: ... # 按住从 start 拖到 end
+    def hover(self, x: float, y: float) -> None: ...        # 鼠标停过去，不点
     def aside(self) -> None: ...                            # 鼠标挪到右下角：停在格子上，那一格会放大，认不出来。只在有鼠标箭头的页面用，在大世界里会转视角
     def open(self) -> None: ...                             # 游戏没开、停在标题页、正在加载：带进大世界，进去了才返回
     def release(self) -> None: ...
@@ -419,8 +421,8 @@ def difficulty_set(hands, level, region=""):
 
 # ---- 家园 ----
 
-def home_read(hands, boxes=20):
-    """进家园，把中枢、小屋和每座建筑看一遍，存下来，再回到大世界。只翻页、点开看，不派、不收、不改。"""
+def _home_data():
+    """看家园要的资料，小图也核一下有没有。"""
     from src.kibo.home import read
     from src.kibo.home.data import NoHomeData, load
     missing = "能用的家园资料"
@@ -431,9 +433,15 @@ def home_read(hands, boxes=20):
     except NoHomeData as error:                 # 看不懂就别白跑一趟。原话里写着脚本名，是说给开发的人听的
         logger.info("看不了家园：%s", error)
         raise Halted(f"这台电脑上没有{missing}，去了也看不懂，没有动游戏。") from error
+    return data
+
+
+def _walk_home(hands, boxes, inside=True):
+    """进家园照 read.plan_walk 看一遍，返回看到的。名单怎么都打不开的，crews 是空的。"""
+    from src.kibo.home import read
     go(hands, "home")
     seen, missed = read.Seen(read.page(hands.picture(), hands.read)), Counter()
-    while steps := read.plan_walk(seen, int(boxes)):
+    while steps := read.plan_walk(seen, int(boxes), inside):
         step = steps[0]
         hands.say(step.note)
         if not _home_step(hands, seen, step):
@@ -443,6 +451,14 @@ def home_read(hands, boxes=20):
             missed[step] += 1
             if missed[step] > 1:
                 raise Halted(f"看家园时「{step.note}」试了两次都没成，先停下了。请自己回到大世界，再点一次。")
+    return seen
+
+
+def home_read(hands, boxes=20):
+    """进家园，把中枢、小屋和每座建筑看一遍，存下来，再回到大世界。只翻页、点开看，不派、不收、不改。"""
+    from src.kibo.home import read
+    data = _home_data()
+    seen = _walk_home(hands, boxes)
     if not seen.crews:                          # 谁在干活、谁闲着都不知道，看得再多也没用，存下来还会把上次好好的一份冲掉
         go(hands, "world")
         return Report(False, "家园里的奇波名单没打开，这次看到的没有存，上次的还在。请再点一次。")
@@ -515,10 +531,23 @@ def _home_step(hands, seen, step):
     return False
 
 
-def saved_home(path=None):
-    """上次看到的家园现状，照存的样子给（写法见 docs/spec/home.md，用 home.model.read_home 读）。没看过、文件坏了是 None。"""
+def _saved_crew(path):
+    from src.kibo.home import crew
     try:
-        return json.loads(Path(path or HOME_FILE).read_text(encoding="utf-8"))["home"]
+        saved = crew.load(path)
+    except crew.Broken:
+        logger.warning("上次看到的家园中枢读不出来，要重新看一遍", exc_info=True)
+        saved = None
+    return {"crew": saved and asdict(saved), "hole": crew.hole(saved, path.with_name(crew.MOVES.name)) if saved else ""}
+
+
+def saved_home(path=None):
+    """上次看到的家园现状，照存的样子给（写法见 docs/spec/home.md，用 home.model.read_home 读），多带上什么时候看的 at、没看清的 missing，
+    和旁边 crew.json 那一份：中枢里该换谁 crew（没看过、读不出来是 None）、上一回撤了一只没补上的 hole。没看过、文件坏了是 None。"""
+    path = Path(path or HOME_FILE)
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        return saved["home"] | {"at": saved.get("at"), "missing": saved.get("missing")} | _saved_crew(path.with_name(CREW_FILE.name))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError):
@@ -526,9 +555,35 @@ def saved_home(path=None):
         return None
 
 
-def home_dispatch(hands, ticket=""):
-    """照用户点过头的清单，把奇波换到家园的岗位上，再回到大世界。先做哪一步、看到什么算到了，都在 home/dispatch.py，这里只管动手。
-    会改家园的只有派驻页上的「精确派驻」那一下。ticket 是那张清单的凭证，只有界面给得出，用一次就作废。"""
+def _carry(hands, walk, say, tail=False):
+    """照 dispatch.Walk 那种一步一步的生成器动手，每步把新的一眼送回去。tail：随时可能被叫停，换到哪了每一步都先留好。"""
+    steps = walk.steps()
+    step = next(steps, None)
+    while step is not None:
+        if tail:
+            hands.tail(walk.told())
+        if step.note:
+            hands.say(say(step.note))
+        if step.act == "按键":
+            hands.key(step.key)
+        elif step.act == "拖":
+            hands.pull(step.at, step.to, step.note)
+        elif step.act == "让开":
+            hands.aside()
+        elif step.act == "停着":
+            hands.hover(*step.at)
+        elif step.act != "看":                  # 点，和各自那几下会改家园的
+            hands.spot(*step.at, step.note)
+        hands.sleep(STEP)
+        frame = hands.picture()
+        try:
+            step = steps.send((frame, hands.fresh))
+        except StopIteration:
+            step = None
+
+
+def _nodded(ticket):
+    """家园里要动手的，开头都一样：点过头没有、小图在不在、凭证换清单。"""
     from src.kibo import consent
     from src.kibo.home import dispatch, read
     from src.kibo.home.data import NoHomeData
@@ -536,40 +591,128 @@ def home_dispatch(hands, ticket=""):
         raise Halted("让软件派驻奇波，第一次要你先在「仓库家园」里点头，没有动游戏。")
     try:
         read.load_icons()
-        card = dispatch.redeem(ticket)
+        return dispatch.redeem(ticket)
     except NoHomeData as error:
         logger.info("派不了家园：%s", error)
         raise Halted("这台电脑上没有认家园用的小图，去了也看不懂，没有动游戏。") from error
     except dispatch.Refused as refusal:
         raise Halted(str(refusal)) from refusal
+
+
+def _into_home(hands):
+    """拿着清单进家园。游戏刚开起来的，进去了才认得准是哪个号；画面太小的，奇波认不出。"""
     who = account.at().tag
     go(hands, "home")
-    if account.at().tag != who:                     # 游戏刚开起来的，进去了才认得准是哪个号
+    if account.at().tag != who:
         raise Halted("现在开着的是另一个游戏号，这张清单不是它的，一处都没换。请重新看一遍家园。")
+    _big_enough(hands)
+
+
+def _big_enough(hands):
+    from src.kibo.home import dispatch
     if (high := hands.picture().shape[0]) < dispatch.LEAST:
-        raise Halted(f"游戏画面只有 {high} 高，派驻页上的奇波太小，认不出，一处都没换。请把游戏画面调到 1920×1080 或更大，再试一次。")
-    walk = dispatch.Walk(card, hands.read, may=lambda: consent.given(*dispatch.FIRST))
-    steps = walk.steps()
-    step = next(steps)
+        raise Halted(f"游戏画面只有 {high} 高，家园里的奇波太小，认不出，一处都没换。请把游戏画面调到 1920×1080 或更大，再试一次。")
+
+
+def _kept(root=None):
+    """仓库里标了「别动」的是哪几种（crew.kept）。root 是 user_data，界面用自己的那一份。"""
+    from src.kibo.home import crew
+    from src.kibo.petbox import store
     try:
-        while step is not None:
-            hands.tail(walk.told())                 # 用户随时可能点停止，换到哪了要先留好
-            if step.note:
-                hands.say(f"第 {walk.nth} 处，共 {len(card.moves)} 处：{step.note}" if walk.nth else step.note)
-            if step.act == "按键":
-                hands.key(step.key)
-            elif step.act == "拖":
-                hands.pull(step.at, step.to, step.note)
-            elif step.act == "让开":
-                hands.aside()
-            elif step.act in ("点", dispatch.PUT):
-                hands.spot(*step.at, step.note)
-            hands.sleep(STEP)
-            frame = hands.picture()
-            try:
-                step = steps.send((frame, hands.fresh))
-            except StopIteration:
-                step = None
+        if not (path := Path(root or HOME_FILE.parents[1]) / "petbox" / store.PATH.name).exists():
+            return []
+        with closing(store.Store(path)) as book:
+            return crew.kept(book.snapshot().pets)
+    except (OSError, ValueError, KeyError, TypeError, store.StoreError, sqlite3.Error) as error:
+        raise Halted("仓库的清单打不开，不知道你标过哪些「别动」，家园里的没有动。请先看一遍奇波仓库。") from error
+
+
+def unsettle(species, root=None):
+    """要换进家园的是这几种：仓库里、上次看到的家园里，记着它们闲着的都改成没看清，再看一遍家园才重新知道。
+    放生靠「在做什么」挡正用着的，刚换进去的不能还当它闲着。两边认不出是同一只，所以整种都改；没认出种类的也算。"""
+    from src.kibo.home.read import UNSURE
+    from src.kibo.petbox import store
+    root, species = Path(root or HOME_FILE.parents[1]), set(species)
+    try:
+        if (path := root / "home" / HOME_FILE.name).exists():
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            seats = [[*at, kind, UNSURE if not busy and (kind is None or kind in species) else busy] for *at, kind, busy in saved["home"].get("seats", ())]
+            keep(path, saved | {"home": saved["home"] | {"seats": seats}})
+        if (path := root / "petbox" / store.PATH.name).exists():
+            with closing(store.Store(path)) as book:
+                book.lend("duty", {(pet.box, pet.slot): (None, 0.) for pet in book.pets() if pet.here and "idle" in pet.cell("duty").voices
+                                   and (not (kinds := pet.cell("species").voices) or species.intersection(kinds))}, datetime.now().timestamp())
+    except (OSError, ValueError, KeyError, TypeError, store.StoreError, sqlite3.Error) as error:
+        raise Halted("没能在仓库的清单里记下要换谁，怕以后把刚换进家园的当成闲着的，一只都没换。请关掉软件重开，再试一次。") from error
+
+
+def home_crew(hands, whole=False):
+    """看家园中枢里该换谁：中枢里有谁、每样活要几只、按工种筛出来的前几只，比到谁就停鼠标看谁的天赋。只看，不换。
+    whole：先照老样子把 20 间小屋和每座建筑也翻一遍，仓库要靠它知道谁在忙。"""
+    from src.kibo.home import crew, dispatch
+    data = _home_data()
+    if whole:
+        first = home_read(hands)
+        if not first.ok:
+            return first
+    go(hands, "home")
+    _big_enough(hands)
+    kept = _kept()                              # 进了游戏才认得准是哪个号，仓库的清单跟着号走
+    seen = _walk_home(hands, 0, inside=False)
+    try:
+        saved = crew.gather(seen, data, stamp(), kept)
+    except dispatch.Refused as refusal:
+        go(hands, "world")
+        return Report(False, f"{refusal}上次的还在。")
+    walk = crew.Look(saved, data, hands.read, hands.boxes)
+    _carry(hands, walk, lambda note: note)
+    if walk.end or not saved.lists:
+        if not walk.stay:
+            go(hands, "world")
+        return Report(False, f"{walk.end or '按工种筛的名单一样都没看成。'}这次看到的没有存，上次的还在。")
+    keep(CREW_FILE, asdict(saved))
+    go(hands, "world")
+    swaps, notes = crew.choose(saved, data)
+    return Report(True, f"家园中枢看完了：{f'有 {len(swaps)} 只值得换' if swaps else '现在这样就挺好，不用换'}。", asdict(saved), tuple(notes))
+
+
+def home_swap(hands, ticket=""):
+    """照用户点过头的清单，在家园中枢里撤一只、补一只，再回到大世界。先做哪一步、看到什么算成，都在 home/crew.py。"""
+    from src.kibo import consent
+    from src.kibo.home import crew, dispatch
+    card, data = _nodded(ticket), _home_data()
+    _into_home(hands)
+    kept = _kept()                              # 看完家园以后才标的，清单上还没有
+    if marked := next((one.name for swap in card.moves for one in (swap.out, swap.into) if one.species in kept), ""):
+        raise Halted(f"你在仓库里给{marked}标了「别动」，这张清单不能用了，一只都没换。请重新看一遍，再照新的清单换。")
+    unsettle(swap.into.species for swap in card.moves)             # 要赶在动手以前：半路断电也不会漏
+    walk = crew.Swaps(card, data, hands.read, may=lambda: consent.given(*dispatch.FIRST))
+    try:
+        _carry(hands, walk, lambda note: f"第 {walk.nth} 只，共 {len(card.moves)} 只：{note}" if walk.nth else note, tail=True)
+    finally:
+        try:
+            if any(row["state"] == dispatch.DONE for row in walk.book.rows) and (saved := crew.load(CREW_FILE)):
+                keep(CREW_FILE, asdict(crew.moved(saved, walk.book.rows)))
+        except (OSError, crew.Broken):
+            logger.warning("换好的几只没记进上次看到的家园中枢", exc_info=True)
+    hands.tail(walk.text())
+    if not walk.stay:
+        go(hands, "world")
+    hands.tail("")
+    kept = tuple(f"{row['building']}：{row['why']}" for row in walk.book.rows if row["state"] == dispatch.KEPT)
+    return Report(not walk.end and len(kept) < len(card.moves), walk.text(), walk.book.rows, kept)
+
+
+def home_dispatch(hands, ticket=""):
+    """照用户点过头的清单，把奇波换到家园的岗位上，再回到大世界。先做哪一步、看到什么算到了，都在 home/dispatch.py，这里只管动手。
+    会改家园的只有派驻页上的「精确派驻」那一下。ticket 是那张清单的凭证，只有界面给得出，用一次就作废。"""
+    from src.kibo import consent
+    from src.kibo.home import dispatch
+    card = _nodded(ticket)
+    _into_home(hands)
+    walk = dispatch.Walk(card, hands.read, may=lambda: consent.given(*dispatch.FIRST))
+    try:
+        _carry(hands, walk, lambda note: f"第 {walk.nth} 处，共 {len(card.moves)} 处：{note}" if walk.nth else note, tail=True)
     finally:
         _home_moved(walk.book.rows)
     hands.tail(walk.text())
@@ -953,7 +1096,7 @@ def warehouse_do(hands, ticket=""):
     from src.kibo import nod
     from src.kibo.petbox import data as pets
     from src.kibo.petbox import hands as moves
-    from src.kibo.petbox import plan, read, store
+    from src.kibo.petbox import plan, read, rules, store
     facts = pets.load()
     if not facts.version or read.load_icons() is None:
         raise Halted("这台电脑上没有认奇波用的资料或者小图，去了也看不懂，没有动游戏。")
@@ -966,7 +1109,7 @@ def warehouse_do(hands, ticket=""):
     release, who, rows, open_box = sheet.op == "release", account.at().tag, (), partial(store.Store, facts=facts)
     if release:
         with closing(open_box()) as box:            # 进游戏之前就关上：这个文件开着，换了游戏号就挪不走
-            problems = plan.accept(sheet, approval, box, nod.genuine)
+            problems = plan.accept(sheet, approval, box, nod.genuine, needs=plan.home_first(saved_home(), box.snapshot()))
         if problems:
             raise Halted(f"这批没有放，也没有动游戏：{moves.rooms('；'.join(problems))}。")
     try:
@@ -1157,7 +1300,9 @@ KINDS = {
     "difficulty_read": Kind("看世界等级", difficulty_read, 1, ("region",)),
     "difficulty_set": Kind("换世界等级", difficulty_set, 1, ("level", "region"), changes=True),
     "home_read": Kind("看一遍家园", home_read, 8, ("boxes",)),
+    "home_crew": Kind("看家园中枢该换谁", home_crew, 5, ("whole",)),
     "home_dispatch": Kind("照清单派驻家园", home_dispatch, 4, ("ticket",), changes=True),
+    "home_swap": Kind("照清单换家园中枢里的奇波", home_swap, 4, ("ticket",), changes=True),
     "roster_read": Kind("看一遍角色和背包", roster_read, 8, ("heroes", "bag")),
     "warehouse_read": Kind("看一遍奇波仓库", warehouse_read, 3, ("details",)),
     "warehouse_do": Kind("照清单整理仓库", warehouse_do, 5, ("ticket",), changes=True),

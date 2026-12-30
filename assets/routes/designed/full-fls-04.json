@@ -5,36 +5,141 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 1690.8,
-      "y": 5806.5,
+      "x": 4312.3,
+      "y": 4102.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1516.0,
-      "y": 6415.0,
+      "x": 4207.4,
+      "y": 3630.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1297.6,
-      "y": 6592.9,
+      "x": 3683.1,
+      "y": 3919.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1286.3,
-      "y": 6566.7,
+      "x": 3486.9,
+      "y": 4380.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1360.0,
-      "y": 6548.1,
+      "x": 3420.1,
+      "y": 4396.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3177.7,
+      "y": 4368.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2806.7,
+      "y": 4373.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2634.5,
+      "y": 4600.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2503.5,
+      "y": 4495.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2267.5,
+      "y": 4495.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2005.4,
+      "y": 4810.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1935.3,
+      "y": 4734.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1717.0,
+      "y": 4784.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1507.3,
+      "y": 5098.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1362.5,
+      "y": 5019.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1061.7,
+      "y": 4889.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1041.0,
+      "y": 4870.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1078.7,
+      "y": 5024.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1091.3,
+      "y": 5125.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1011.8,
+      "y": 5445.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -43,7 +148,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "花林幽境·简易节点",
+    "station": "贡多洛镇·简易节点",
     "data_version": "35614636"
   }
 }

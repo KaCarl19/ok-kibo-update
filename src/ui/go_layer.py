@@ -32,6 +32,7 @@ REFUSED = {                   # actions.go_to 没开始成的原因 → 说什�
     "update": ("正在更新软件，更新好再去。", ""),
     "owner": ("别的程序正在操作 ok-kibo，先断开它才能去。", ""),
     "admin": ("游戏是用管理员身份开的，软件不是，飞不了。用管理员身份重开软件，再回来点「去这里」。", "admin"),
+    "abroad": ("你玩的这个服，这一样还没做好。", ""),
     "none": ("软件还没准备好，等几秒再点。", "")}
 PIN, DULL = "#E5484D", "#7C8794"                 # 能去的、去不了的。底图不跟主题，颜色也不跟
 WIDE, EDGE = 440, 12                             # 这一条多宽、离边多远
@@ -185,9 +186,10 @@ class GoBar(Card):
         return self.canvas.region in goto.REGIONS and not self.canvas.public and self.readable()
 
     def readable(self) -> bool:
-        """没在画线、预览、看立体地图。"""
+        """没在画线、预览、看老的那种立体图（那上面点不出是哪里）。"""
         canvas = self.canvas
-        return not (canvas.drawing or canvas.previewing or canvas.relief is not None and canvas.relief.isVisible())
+        old = canvas.relief is not None and canvas.relief.isVisible() and getattr(canvas.relief, "live", False) is not True
+        return not (canvas.drawing or canvas.previewing or old)
 
     def _here(self):
         now = self.canvas.service.state()

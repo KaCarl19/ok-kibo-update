@@ -30,7 +30,7 @@ import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from src.kibo import account, catch_skips, chest_book, child_apps, day_plan, kicked, pads, place_text, run_index, run_summary, standing, tested
+from src.kibo import account, catch_skips, chest_book, child_apps, day_plan, kicked, pads, place_text, run_index, run_summary, server_trial, servers, standing, tested
 from src.kibo.game_launcher import ASKS, ENTER
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import HELP, classify, pc_kind, plain
@@ -353,7 +353,7 @@ def _reach(f: Facts) -> str:
 # ---- 每天刷新：还剩什么 ----
 def why_not(f: Facts, kind: str, name: str = BOTH) -> str:
     """这一样现在为什么做不了，day_plan.barred 里的一种，空的是能做。name 是做哪张图：两张里有一张能用就算能做。"""
-    return day_plan.barred(kind, ground=not set(day_plan.maps_of(name)) <= set(f.bare), abroad=bool(f.server), ready=chest_book.READY)
+    return day_plan.barred(kind, ground=not set(day_plan.maps_of(name)) <= set(f.bare), lang=lang_of(f.server), ready=chest_book.READY, may=actions.gate)
 
 
 def day_left(f: Facts, name: str):
@@ -414,8 +414,10 @@ def far_words(f: Facts, name: str) -> str:
 def barred_words(f: Facts, kind: str, name: str) -> str:
     """做不了的那一样，为什么。能做的是空的；两张图里缺一张地形的，也写明是哪一张。"""
     why, bare = why_not(f, kind, name), [region for region in day_plan.maps_of(name) if region in f.bare]
+    if why == "abroad" and server_trial.wrong(lang_of(f.server), kind):
+        return t("daily.wrong", server=f.server)
     if why == "abroad":
-        return t("daily.abroad", server=f.server)
+        return only(lang_of(f.server))
     if kind != day_plan.RUN and bare:
         return t("daily.no_ground", map="、".join(MAPS[region] for region in bare), names=t(f"daily.{kind}"))
     return ""
@@ -643,22 +645,34 @@ def _then(f: Facts, view: View) -> View:
                    try_key=("ok" if f.key_tried == f.hotkey else "ask") if works else "busy" if desk else "")
 
 
-def _lang(server: str) -> str:
-    return next((lang for lang, name in tested.SERVERS.items() if name == server), "zh-CN")
+def lang_of(server: str) -> str:
+    """Facts.server 写的是叫法，换成编号。空的是国服。"""
+    return next((lang for lang, name in servers.NAMES.items() if name == server), "zh-CN")
+
+
+def able(lang: str) -> str:
+    """这个外服现在能做哪几样：「跑图、捡蛋」。"""
+    return "、".join(name for job, name in servers.JOBS.items() if actions.gate(lang, job) != servers.SHUT and (job != servers.CHEST or chest_book.READY))
+
+
+def only(lang: str) -> str:
+    """这个外服现在只能做哪几样，说给他听的那句。"""
+    return t("daily.abroad", server=servers.NAMES.get(lang, ""), jobs=able(lang)) if lang != servers.KO else f"{servers.NOT_MADE}。"
 
 
 def set_words(server: str = "") -> tuple:
-    """第 2 步那张单子旁边的三句：那两页在哪、坐骑那一样为什么要改、顺手还能改什么。日服写日文原名，和单子上的对得上；没有原名的那几样不提。"""
-    if _lang(server) != "ja":
+    """第 2 步那张单子旁边的三句：那两页在哪、坐骑那一样为什么要改、顺手还能改什么。外服写那个服自己的写法，和单子上的对得上；没有的那几样不提。"""
+    lang = lang_of(server)
+    if lang not in tested.LOCAL:
         return t("first.game_where"), t("first.game_ride_note"), t("first.game_more")
-    (first, *_), (last, *_), *_ = tested.sheet("ja")
-    more = [tested.JAPANESE[name] for name in ("移动方向视角辅助", "野外BOSS登场演出", "奇波对决邀请")]
+    (first, *_), (last, *_), *_ = tested.sheet(lang)
+    more = [tested.LOCAL[lang][name] for name in ("移动方向视角辅助", "野外BOSS登场演出", "奇波对决邀请")]
     return t("first.game_where_ja", first=first, last=last), t("first.game_ride_ja"), t("first.game_more_ja", tab=more[0][0], want=more[0][2], names="、".join(name for _tab, name, _want in more))
 
 
 def to_set(server: str = "") -> tuple:
-    """第 2 步要他自己弄好的三样，一样一句。和点开始时请他对的是同一张单子（tested.sheet），日服写日文原名。server 是哪个服的叫法，同 Facts.server。"""
-    lang = _lang(server)
+    """第 2 步要他自己弄好的三样，一样一句。和点开始时请他对的是同一张单子（tested.sheet），外服写那个服自己的写法。server 是哪个服的叫法，同 Facts.server。"""
+    lang = lang_of(server)
     return tuple(t("tested.set_to" if want.isdigit() else "tested.set_in", tab=tab, name=name, want=want) for tab, name, want, _bad in tested.sheet(lang))
 
 

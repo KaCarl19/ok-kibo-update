@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 DEFAULT_M = 60.   # 与规划时的首领禁飞半径一致
+ABROAD_M = 120.   # 外服去捡东西时，没学到半径的按这么远绕：领地提示会读漏，学不到
 MARGIN_M = 15.    # 实测的领地边界外再多留的距离
 MAX_M = 250.      # 超过这么远还说「进入领地」多半是认错首领，不记
 _PROMPT = re.compile(r"已进入(.{1,12}?)的领地")

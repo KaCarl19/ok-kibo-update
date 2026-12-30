@@ -410,12 +410,12 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
     from src.kibo.map_service import APMAP_DIR  # noqa: F401  初始化定位模块搜索路径
     from bsm.calibrate import detect_minimap
     from bsm.mount import detect_mount_state
-    from src.kibo import account, game_launcher as launch, game_locale, helpers_alive, kicked, launcher_off
+    from src.kibo import account, game_launcher as launch, game_version, helpers_alive, kicked, launcher_off, servers
     from src.kibo.camera_agent import ChildInputError
     from src.kibo.channel import lost, scenes
     from src.kibo.channel.navigate import Navigator, Options, Tools
     from src.kibo.channel.pages import paying, recognise, signed_out
-    from src.tasks.AIControlTask import look_at
+    from src.tasks.AIControlTask import know_server, look_at
     if said := kicked.why():
         raise launch.SignedOut(said)
     puzzled = [kicked.UNSEEN] if midway else []                 # 助手断了从头再走的几遍，共用这一份
@@ -433,9 +433,9 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
         return getattr(task, "_game_lang", None)
 
     def placed(frame, boxes):
-        """还没认出是哪个服的（黑屏、加载）照国服的开法走，和以前一样；认出是外服的，下面当场交还用户。"""
-        look = look_at(task, frame, boxes)
-        return look if look.lang else replace(look, lang="zh-CN")
+        """画面上还没认出是哪个服的（黑屏、加载）：文件确凿是外服的照它读，不然照国服的开法走，和以前一样；认出是外服的，下面当场交还用户。"""
+        look, home = look_at(task, frame, boxes), asked[0]
+        return look if look.lang else replace(look, lang=home.lang if home is not None and home.sure and home.lang in servers.MADE else servers.CN)
 
     def read_text(frame):
         h, w = frame.shape[:2]
@@ -444,11 +444,25 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
         return boxes or ()
 
     claiming = {}                       # 领月卡的那一屏从什么时候起
+    asked = [None, float("-inf")]       # 开着的游戏，文件说是哪个服；什么时候看的
+    odd = [0]                           # 文件认不出的：连着几眼，原来的字像外服
 
     def inspect(frame):
+        if launch.time.monotonic() - asked[1] >= 5.:        # 翻一遍所有的进程要十来毫秒，不用每一眼都翻
+            asked[:] = launch.running(session), launch.time.monotonic()
+            know_server(task, asked[0])
         boxes, circle = read_text(frame), detect_minimap(frame) is not None
         world = circle and (detect_mount_state(frame) is not None or launch.world_text([b.name for b in boxes]))
-        state, box = launch.decision(boxes, world, close_monthly=monthly and language() == "zh-CN", lang=language(), size=frame.shape[:2])
+        home = asked[0] is not None and asked[0].lang == servers.CN       # 文件说是国服的，有一块字读岔了也不疑心
+        raw = [] if home else launch.raw_texts(boxes)
+        state, box = launch.decision(boxes, world, close_monthly=monthly and language() == "zh-CN", lang=language(), size=frame.shape[:2], raw=raw)
+        # 外服的，除了已经在大世界、家园，什么都不点。还没认出来的（黑屏、加载）照国服流程走，真要点的时候画面上还得认出是国服
+        looks = launch.refusal(screen=launch.looks_abroad(raw))
+        odd[0] = odd[0] + 1 if looks else 0
+        sure = launch.refusal(asked[0], game_version.chosen(), language(), opened=True)
+        abroad = sure or looks
+        if not abroad and state == "点击" and not home and language() != servers.CN:
+            abroad = launch.refusal(servers.Proof(None, "", False), opened=True)
         if state != "等待" or not launch.daily_claim(boxes):
             claiming.clear()
         elif launch.time.monotonic() - claiming.setdefault("since", launch.time.monotonic()) > CLAIM_S:
@@ -458,10 +472,13 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
         if state not in ("就绪", "点击"):                    # 号被退出来的，哪个服都要说得出
             last[:] = frame, placed(frame, boxes)
             if out := signed_out(last[1]):
-                hands_off = paying(last[1]) or language() in game_locale.SERVERS
+                hands_off = paying(last[1]) or abroad
                 return launch.OUT, replace(out, at=()) if hands_off else out          # 不给位置，就不会去点 ×
-        if language() in game_locale.SERVERS and state not in ("就绪", "家园"):  # 还没认出语言（黑屏、加载）时照国服流程走
-            raise launch.LaunchPaused("请手动把游戏开到大世界后再开始跑图")
+        korean = servers.KO in (asked[0] and asked[0].lang, language())            # 韩服软件没有做，已经在大世界的也停
+        if abroad and (korean or state not in ("就绪", "家园")):
+            if looks and not sure and odd[0] < launch.ABROAD_LOOKS:     # 只有这一眼像：不点，再看看
+                return "等待", None
+            raise launch.LaunchPaused(abroad)
         if state == "点击" and getattr(box, "name", "").strip(" ·•∙.。・-—") in launch.ENTRY_WORDS:
             if not entry:
                 raise launch.LaunchPaused("已关闭自动进入大世界，请手动点击「开始旅程」后重新开始")
@@ -481,8 +498,8 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
         client.call(cmd, **args)
 
     def press_launcher(x, y, *, window):
-        if language() in game_locale.SERVERS:
-            raise launch.LaunchPaused("请手动把游戏开到大世界后再开始跑图")
+        if why := launch.refusal(screen=language()):
+            raise launch.LaunchPaused(why)
         alive()
         if opening is not None:
             opening()

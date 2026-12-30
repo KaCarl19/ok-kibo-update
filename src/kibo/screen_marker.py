@@ -11,8 +11,9 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-from . import game_version
+from . import server_digits
 from .look_down import RIM
+from .servers import CN, NAMES
 
 OVAL = 1.04
 REFERENCE_H = 1080
@@ -20,7 +21,9 @@ ICON = Path(__file__).resolve().parents[2] / "assets/images/special_kibo_screen.
 CORE = 14, 28, 22, 46               # 图标正中从肚子到脚下的一条，紫、青、白、黄、橙一层层的：先拿它在整张画面上找，再拿整个图标细比
 DIGITS = ICON.with_name("special_kibo_digits.png")         # 米数的十个数字，实拍取的平均，一格 13 宽、18 高，「1」只有 8 宽
 SIZES = (1., .68, (23, 30), (-24, 17)), (.8, .76, (20, 24), (-17, 26))        # 画多大；几分像才算；中心离左上角多远；十位数那一格离中心多远。近处原大，远处小两成。原大的假的最多 0.58，小的最多 0.70
+SHIFT = 1                               # 外服的米数上下多找一个像素：字体不同，一行字摆的高低会差一点
 NEXT, CLEAR, AHEAD = 11, .6, .08         # 个位在十位右边多远；一格几分像才算这个数字，要比第二像的高出多少
+SURE = .75                              # 和国服同样的字的外服要这么像：照国服那样认，11 有时读成 41，那种最多 0.7 分像
 
 
 class Seen(NamedTuple):
@@ -98,26 +101,40 @@ def look(frame, minimap_circle=None):
     return [seen._replace(metres=_metres(whole, seen)) for seen in found]
 
 
+_set = CN, 0, CLEAR, AHEAD               # 现在用哪一套数字：(哪个服, 上下多找几个像素, 几分像才算, 比第二像的多几分)。没有的是 None
+
+
+def use_server(lang):
+    """玩的是哪个服。没有样板的，标记照认，米数一律读不出来。None 当国服。"""
+    global _set
+    found = server_digits.load(lang, server_digits.MARK)
+    _set = (CN, 0, SURE if lang in NAMES else CLEAR, AHEAD) if found == CN else found and (lang, SHIFT, *map(float, found["match"]))
+
+
 @cache
-def _digits():
+def _digits(lang=CN):
+    if lang != CN:
+        found = server_digits.load(lang, server_digits.MARK)
+        return [glyph[:, :round(wide)].astype(np.uint8) for glyph, wide in zip(found["glyphs"], found["ratios"])]
     sheet = cv2.imdecode(np.fromfile(DIGITS, np.uint8), cv2.IMREAD_GRAYSCALE)
     return [sheet[:, 13 * n:13 * n + (8 if n == 1 else 13)] for n in range(10)]
 
 
 def _metres(frame, seen):
     """十位、个位各在图标底下固定的一格里，一格一格比。底色亮的时候，照笔画切开来认会丢掉一位：15 读成 1，17 读成 10。
-    十米以内游戏不画这个标记，所以只有两位数。日服的字不一样，不读。"""
-    if game_version.odd_digits():
+    十米以内游戏不画这个标记，所以只有两位数。"""
+    number, known = 0, _set
+    if known is None:
         return None
-    number = 0
-    for n in range(2) if DIGITS.exists() else ():
+    lang, shift, sure, ahead = known
+    for n in range(2) if lang != CN or DIGITS.exists() else ():
         x, y = seen.x + seen.text[0] + n * NEXT, seen.y + seen.text[1]
-        cell = frame[max(0, y - 2):y + 20, max(0, x - 2):x + 15].min(axis=2)
-        if cell.shape != (22, 17) or cell.std() < 4:
+        cell = frame[max(0, y - 2 - shift):y + 20 + shift, max(0, x - 2):x + 15].min(axis=2)
+        if cell.shape != (22 + 2 * shift, 17) or cell.std() < 4:
             return None
         # 只许左右挪四个像素：「1」窄，挪远了会套在「4」的那一竖上
-        rows = sorted(((float(cv2.matchTemplate(cell[:, :digit.shape[1] + 4], digit, cv2.TM_CCOEFF_NORMED).max()), d) for d, digit in enumerate(_digits())), reverse=True)
-        if rows[0][0] < CLEAR or rows[0][0] - rows[1][0] < AHEAD:
+        rows = sorted(((float(cv2.matchTemplate(cell[:, :digit.shape[1] + 4], digit, cv2.TM_CCOEFF_NORMED).max()), d) for d, digit in enumerate(_digits(lang))), reverse=True)
+        if rows[0][0] < sure or rows[0][0] - rows[1][0] < ahead:
             return None
         number = 10 * number + rows[0][1]
     return number if number >= 10 else None

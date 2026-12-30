@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
@@ -47,7 +47,7 @@ BANDS = ((1, 20), (21, 40), (41, 60), (61, 80), (81, 999))       # 按等级挑�
 HANDS = ("lock", "release")            # 照着自己做的两张单子
 DO = "warehouse_do"                    # 照单子上锁、放生的那件作业
 SECONDS_LOCK, SECONDS_LET = 12, 30     # 一只大约几秒，都是估的，没有实测
-SEND = "home_dispatch"                 # 照单子派驻家园的那件作业
+SEND, SWAP = "home_dispatch", "home_swap"                 # 照单子派驻家园的两件作业：一座一座精确派驻（旧），在家园中枢里撤一只补一只（现在用的）
 LOCK_ON, SEND_ON = True, False         # 软件自己动手锁（放）、派驻的入口露不露，各开各的。锁：主人 2026-12-25「要一起放」，主号上锁过三只又解开。派驻没在真游戏里试过，先不给。放生另外还要 petbox.hands.PROVEN
 LOCK_FEW = 10                          # 上锁单一摊开先勾几只：一两分钟一批，锁错了也好找。要多锁的点「全勾上」
 FIRST = {rules.CHECK: lambda one: (len(one.dim), one.spot), rules.RELEASE: lambda one: (one.grade, one.aptitude, one.level, one.pet)}      # 软件排的先后，别的按在哪排
@@ -97,7 +97,8 @@ class Box:
     sheets: dict = field(default_factory=dict)       # lock、release → 单子上是哪几只
     note: str = ""                     # 放生单子为什么是空的；不空的时候，是放之前要留意什么
     rare: str = ""                     # 特殊的有几只、各是哪种，一句话
-    left: int = 0                      # 也能放、今天排不上的有几只
+    left: int = 0                      # 也能放、这张单子排不上的有几只
+    most: int = 0                      # 连这张在内，今天一共还能放几只
     today: int = 0                     # 今天已经放了几只
     settings: dict = field(default_factory=dict)
     blind: tuple = ()                  # 一只都没看清过的是哪几样
@@ -139,10 +140,10 @@ def look_in(path, root=None, writes=(), *, ticked=None, now=None) -> Box:
     facts = pets.load(root)
     unsaved = bool(writes) and not _write(path, facts, writes)
     stamp = changed_at(path)                           # 先记时间再读。读的时候文件又变了，下一拍就看得出来
-    return replace(_sorted_box(path, facts, ticked or {}, now), icons=any(root.glob("*/petbox_icons.npz")), unsaved=unsaved, stamp=stamp)
+    return replace(_sorted_box(path, facts, ticked or {}, now, root), icons=any(root.glob("*/petbox_icons.npz")), unsaved=unsaved, stamp=stamp)
 
 
-def _sorted_box(path, facts, ticked, now) -> Box:
+def _sorted_box(path, facts, ticked, now, root) -> Box:
     try:
         got = _peek(path, facts, lambda book: (book.snapshot(now), book.settings()))
     except store.StoreError:
@@ -160,14 +161,22 @@ def _sorted_box(path, facts, ticked, now) -> Box:
     here = {pet.id for pet in snap.pets}
     gone = sum(pet not in here and store.game_day(at) == store.game_day(now) for pet, at in ticked.items())
     snap = replace(snap, released=snap.released + gone, pets=_Easy(snap.pets))
-    sorted_out = _Easy(rules.sort_out(snap, facts, settings, now=now))
-    rows, made = tuple(_kibo(one, facts) for one in sorted_out), sheets.draw_up(sorted_out, snap, facts, settings, now, HANDS)
+    needs = _home_first(path, root, snap, now)
+    sorted_out = _Easy(rules.sort_out(snap, facts, settings, needs, now))
+    rows, made = tuple(_kibo(one, facts) for one in sorted_out), sheets.draw_up(sorted_out, snap, facts, settings, now, HANDS, needs)
     return Box("ready", rows, dict(Counter(one.group for one in rows)), _kinds(rows), tuple(sorted(snap.boxes.items())), max(snap.boxes.values()),
                lost=tuple((pet.id, _name(pet, facts), rooms(pet.where)) for pet in snap.lost),
                sheets={op: tuple(item.pet for item in made[op].items) for op in HANDS}, note=rooms(made["release"].note), left=made["release"].left,
+               most=sheets.today(made["release"], snap, settings),
                plans={op: made[op] for op in HANDS}, past=_past(path),
                today=snap.released, settings=settings, shown=snap.shown, rare=store.rare(snap.pets),
                blind=tuple(rule.label for name, rule in store.FIELDS.items() if name not in rules.MAYBE and snap.pets and not any(pet.cell(name).clear for pet in snap.pets)))
+
+
+def _home_first(path, root, snap, now) -> rules.Needs:
+    """家园换好了没有，哪几只先留着：没换好就出不了放生的单子。「家园分工」劝换谁，这里就等换了谁。"""
+    from src.kibo.channel import work
+    return sheets.home_first(work.saved_home(path.parents[1] / "home" / HomeworkPanel.PATH.name), snap, root, now)
 
 
 def _past(path) -> str:
@@ -298,6 +307,7 @@ class Work:
     plans: object = field(default=None, compare=False)     # 一处都没勾掉时排出来的，assign.Plans
     past: str = ""                     # 软件上一回换到哪了，没换过是空的
     back: object = None                # 上一回换过的怎么换回去，也是 dispatch.Offer
+    hole: str = ""                     # 上一回撤了一只没见到补上：空着谁的位置，要他自己补
 
 
 SPOT = r"(?:第 \d+ 间小屋第 \d+ 行第 \d+ 只|中枢第 \d+ 只)"
@@ -371,11 +381,67 @@ def sheet(card, went=()) -> tuple:
             words, ink = ends[end["state"]]
             lines = [*reversed(lines), (t(words, why=end["why"]), "small", ink)]
         found.append(Place(f"move:{i}", move.building, tuple(lines), mark=OK if end["state"] in (dispatch.DONE, dispatch.THERE) else str(i + 1)))
+    return (*found, *_left_to_him(card))
+
+
+def _left_to_him(card):
+    """单子上要他自己来的几条，跟在最后。"""
     for i, text in enumerate(card.left):
         place, _, what = text.partition("：")
         what = "。".join(part for part in what.split("。") if "%" not in part)       # 那边写着「用时一共减少 7%」，这里不写百分比
-        found.append(Place(f"left:{i}", place, ((t("homework.s_own"), "small", "warn"), (what, "note", "text2")), mark=""))
-    return tuple(found)
+        yield Place(f"left:{i}", place, ((t("homework.s_own"), "small", "warn"), (what, "note", "text2")), mark="")
+
+
+def line_up(path, root=None, skip=()) -> Work:
+    """读上次看到的家园中枢，排该换谁。在后台叫。skip 是用户勾掉的那几条。"""
+    from src.kibo.channel import work
+    from src.kibo.home import crew, data as homes, dispatch, read
+    root, skip = Path(homes.ROOT if root is None else root), set(skip)
+    icons, moves = any(root.glob(f"*/{read.ICONS}")), Path(path).with_name(crew.MOVES.name)
+    try:
+        data = homes.load(lambda: homes.from_file(root))
+        saved = crew.load(path)
+        if saved is None:
+            return Work("never", icons=icons)
+        with suppress(store.StoreError, sqlite3.Error, OSError, ValueError):       # 看完家园以后才标「别动」的也算。读不出来就照看的时候那一份。只看不写：动了清单的时间，两块都要重读
+            saved.kept = _peek(Path(path).parents[1] / "petbox" / store.PATH.name, pets.NOTHING, lambda book: crew.kept(book.snapshot().pets)) or []
+        swaps, notes = crew.choose(saved, data, skip)
+        crossed = [next((one for one in crew.choose(saved, data, skip - {id})[0] if one.id == id), None) for id in sorted(skip)]        # 勾掉的写着勾回来会换谁
+    except homes.NoHomeData:
+        logger.info("这台电脑上没有家园资料", exc_info=True)
+        return Work("nodata", icons=icons)
+    except (crew.Broken, LookupError, TypeError, StopIteration):
+        logger.warning("上次看到的家园中枢对不上", exc_info=True)
+        return Work("broken", icons=icons)
+    rows = [_swap(one) for one in swaps] + [_swap(one, on=False) for one in crossed if one]
+    todo = tuple(place for one in swaps for place in (
+        Place(f"out:{one.id}", t("homework.c_out", name=one.out.name), ((t("homework.c_out_at", where=one.out.id, who=_job(one, one.out)), "note", "text2"),), on=False),
+        Place(f"in:{one.id}", t("homework.c_in", name=one.into.name), ((t("homework.c_in_at", job=one.labor_name, who=_job(one, one.into)), "note", "text2"),), on=False)))
+    way = Way(len(swaps), tuple(rows), todo, "", 1., dispatch.Offer(tuple(swaps)))
+    houses = sum(data.buildings[key].kind not in ("耕作", "牧场") for key, *_ in saved.places)
+    hole = crew.hole(saved, moves)
+    return Work("ready", saved.at, houses, saved.used, ways={"small": way, "best": way}, missing=tuple(notes), guesses=(t("homework.c_guess"), t("homework.c_guess_talent")),
+                icons=icons, past=crew.story(moves), back=crew.undo(moves, hole), hole=hole)
+
+
+def _job(swap, one) -> str:
+    return t("homework.job", job=swap.labor_name, score=one.at(swap.labor)[0])
+
+
+def _swap(one, on=True, mark=None, end=()) -> Place:
+    return Place(one.id, one.building, ((one.why, "small", "text" if on else "text2"), *end), on=on, mark=mark)
+
+
+def swap_sheet(card, went=()) -> tuple:
+    """在中枢里换的那一张，一只一条，照先后编了号。went 是做完以后每一只怎么样了。"""
+    from src.kibo.home import dispatch
+    ends = {dispatch.DONE: ("homework.s_done", "good"), dispatch.KEPT: ("homework.s_kept", "warn"), dispatch.HOT: ("homework.c_hot", "warn"), dispatch.WAIT: ("homework.s_wait", "text2")}
+    found = []
+    for i, move in enumerate(card.moves):
+        end = went[i] if went else None
+        words, ink = ends[end["state"]] if end else ("", "")
+        found.append(_swap(move, mark=OK if end and end["state"] == dispatch.DONE else str(i + 1), end=((t(words, why=end["why"]), "small", ink),) if end else ()))
+    return (*found, *_left_to_him(card))
 
 
 def _where(post, home) -> str:
@@ -761,12 +827,14 @@ class Reading(Setting):
     MORE = ()                          # 这一块还会交代的别的作业
     ASKS = ("ask",)                    # 摊着这几张的时候，随时要看现在能不能开始
     PATH = ROOT = None                 # 看到的东西存在哪、资料包在哪。资料包不写就是老地方
+    NEAR = ()                          # 还照着哪几份别处写的来算，写的是在存档文件夹里的哪儿。它们变了也要重读
     ROW = 56                           # 列表再矮也留这么高
 
     def __init__(self):
         super().__init__()
         self.behind, self.view, self.data = Behind(), "", None
         self.reading, self.stamp, self._drawn, self.refused = False, None, None, ""
+        self.near = None                                       # 手上这份是 NEAR 那几份哪个时候的
         self.hunting = False                                   # 用户点了「再找一次」，正在重新找资料
         self.settled = actions.Settled()                       # 「停止」刚冒出来、「开始看」刚摊开的那一会儿，点了不算
         self.line, self.again = Text(face="small", ink="text2"), small(t("box.again"), lambda: self.turn("ask"))
@@ -906,7 +974,7 @@ class Reading(Setting):
 
     @staticmethod
     def _refusal(why: str) -> str:
-        return {"": "", "risk": t("first.risk_wait"), "busy": t("box.busy_other")}.get(why, t("box.not_yet"))
+        return {"": "", "risk": t("first.risk_wait"), "busy": t("box.busy_other"), "abroad": actions.abroad_words()}.get(why, t("box.not_yet"))
 
     def _stop(self) -> None:
         if self.settled:
@@ -943,7 +1011,11 @@ class Reading(Setting):
     def state(self) -> str:
         return self.data.state if self.data is not None else "reading"
 
+    def _near(self) -> tuple:
+        return tuple(changed_at(Path(self.PATH).parents[1] / name) for name in self.NEAR)
+
     def load(self) -> None:
+        self.near = self._near()                               # 先记时间再读，和 stamp 一样
         self.stamp, self.hunting = changed_at(self.PATH), False        # 排着队的那次重装会被这次顶掉，别还写着「正在找」
         self.behind.run(self.job, self.loaded)
 
@@ -957,7 +1029,7 @@ class Reading(Setting):
         if self.state != "nodata":
             self.load()
             return
-        self.hunting, self.stamp = True, changed_at(self.PATH)
+        self.hunting, self.stamp, self.near = True, changed_at(self.PATH), self._near()
         self.behind.run(lambda: hunted(self.job()), self._hunted)
         self.sync()
 
@@ -984,7 +1056,7 @@ class Reading(Setting):
         self.reading = going_on
         if going_on and self.view == "ask":
             self.view = ""
-        changed = not going_on and not self.behind.busy and changed_at(self.PATH) != self.stamp       # 正在看的时候不读，会一直重读；正在存的时候，那是自己改的
+        changed = not going_on and not self.behind.busy and (changed_at(self.PATH) != self.stamp or self._near() != self.near)       # 正在看的时候不读，会一直重读；正在存的时候，那是自己改的
         if was and not going_on or changed:
             self.load()
         shown = self.seen(errand)
@@ -1082,6 +1154,7 @@ class BoxesPanel(Reading):
     ERRAND, NAME, WHAT, TIME = "warehouse_read", "box.title", "box.ask_what", "box.time_guess"
     MORE, ASKS = (DO,), ("ask", "do", "nod")
     PATH = store.PATH
+    NEAR = "home/now.json", "home/crew.json", "home/crew_moves.json"         # 放生拦不拦、留谁照家园那边的说法（plan.home_first），文件名和 work.py、crew.py 的一样，测试会对
 
     def __init__(self):
         self.each = flip(lambda _on: self.sync())
@@ -1446,7 +1519,7 @@ class BoxesPanel(Reading):
         if not isValid(self) or self.agreed is None or self.sent is not None:
             return
         task, self.refused = find("AIControlTask"), self._cannot()
-        if (self.behind.busy or changed_at(self.PATH) != self.stamp or not self._allowed(self.op)
+        if (self.behind.busy or changed_at(self.PATH) != self.stamp or self._near() != self.near or not self._allowed(self.op)
                 or self._card().digest != self.agreed.digest):
             self._changed()
         elif not self.refused and not consent.risk(task):
@@ -1694,7 +1767,9 @@ class BoxesPanel(Reading):
             return t("box.n_release_blind", names="、".join(box.blind), n=len(box.blind)) + busy if box.blind else t("box.n_release_none")
         if not (today := len(box.sheets["release"])):
             return t("box.n_release_hold", why=box.note)
-        return (t("box.n_release_left", n=today, k=box.left) if box.left else t("box.n_release")) + (box.note + "。" if box.note else "")
+        more, later = box.most - today, today + box.left - box.most
+        rest = (t("box.n_release_more", n=more) if more else "") + (t("box.n_release_later", n=later) if later else "")
+        return (t("box.n_release_left", n=today) + rest if rest else t("box.n_release")) + (box.note + "。" if box.note else "")
 
 
 # ---- 家园分工 ----
@@ -1702,7 +1777,11 @@ class HomeworkPanel(Reading):
     """家园分工：两套摆法并排，选一套，逐条写着换谁、在哪、多多少。不要的勾掉，马上重排；照着自己摆的单子，做一步勾一步。
     让软件照单子派是试验，收在最下面一行：先摊开单子（send），点「照这个派」才动，第一次再说清楚一遍（nod）；做完写每一处怎么样了，能换回去。"""
     ERRAND, NAME, WHAT = "home_read", "homework.title", "homework.ask_what"
+    SEND = SEND
     MORE, ASKS = (SEND,), ("ask", "send", "nod")
+    HAND = "by_hand.json"              # 照着自己摆做到哪了，存在看到的家园旁边
+    NEVER, WHERE, FIRST, BEST = "homework.never_note", "homework.h_where", "homework.s_first", "homework.best_now"        # 两条路说法不一样的几句
+    sheet = staticmethod(sheet)
     PATH = store.PATH.parents[1] / "home" / "now.json"         # 和 channel/work.py 的 HOME_FILE 是同一个，测试会对
     ROW = 88                           # 一整条四行，露得出三行
 
@@ -1717,7 +1796,7 @@ class HomeworkPanel(Reading):
         for button, way in ((self.few, "small"), (self.most, "best")):
             button.clicked.connect(lambda _=False, way=way: self._pick_way(way))
             ways.addWidget(button, 1)
-        self.total, self.stray, self.where = Text(face="small"), Text(face="small", ink="text2"), Text(t("homework.h_where"), "small", "text2")
+        self.total, self.stray, self.where = Text(face="small"), Text(face="small", ink="text2"), Text(t(self.WHERE), "small", "text2")
         self.missing, self.guesses, self.unsure = Text(face="small", ink="text2"), Text(face="small", ink="text2"), QWidget()
         column = QVBoxLayout(self.unsure)
         column.setContentsMargins(0, 0, 0, 0)
@@ -1734,7 +1813,7 @@ class HomeworkPanel(Reading):
                   (self.hand, self.tick_all, self.first, self.retry, self.no, self.go, self.send, self.undo, self.shut, self.trial, self.doubts))
 
     def recall(self) -> None:
-        self.file = JsonFile(Path(self.PATH).with_name("by_hand.json"), 1)
+        self.file = JsonFile(Path(self.PATH).with_name(self.HAND), 1)
         saved = self.file.load()
         words = lambda key: {str(one) for one in saved[key]} if isinstance(saved.get(key), list) else set()
         self.at, self.way = str(saved.get("at") or ""), "best" if saved.get("way") == "best" else "small"      # at：下面几样说的是哪一次看到的家园
@@ -1752,7 +1831,8 @@ class HomeworkPanel(Reading):
     def loaded(self, got) -> None:
         if self.behind.next is not None:
             return
-        moved = self._read not in (None, self.stamp)
+        moved = self._read not in (None, self.stamp) or (self.view == "hand" and self.state == "ready" and got is not None and got.state == "ready"
+                                                         and got.ways[self.way].card != self.data.ways[self.way].card)       # 摊着单子的时候在仓库里标了「别动」
         self.data, self._read, self.off = got or Work("broken"), self.stamp, {}
         if self.sent is not None and self.back and self.data.past not in ("", self.was):
             self.undone = self.data.past
@@ -1873,7 +1953,7 @@ class HomeworkPanel(Reading):
         self.refused = self._cannot()
         if self.agreed is not None and not self.refused and consent.given(*actions.SENDING):       # 数数的这几秒里换了游戏号、又看过一遍家园、收回了同意，点了头的那一张就不算了
             task, ticket, self.was = find("AIControlTask"), dispatch.agree(self.agreed), self.data.past
-            self.refused = self._refusal(task.run_errand(SEND, ticket=ticket))
+            self.refused = self._refusal(task.run_errand(self.SEND, ticket=ticket))
             if self.refused:
                 dispatch.withdraw(ticket)
             else:
@@ -1891,6 +1971,11 @@ class HomeworkPanel(Reading):
     def _spell(card) -> int:
         """大约几分钟：打开家园、把建筑看一遍一分钟，每处一分钟，都是估的。"""
         return 1 + len(card.moves)
+
+    @staticmethod
+    def _told(rows) -> str:
+        from src.kibo.home import dispatch
+        return dispatch.told(rows)
 
     def progress(self, errand) -> str:
         if errand is not self.sent:
@@ -1913,7 +1998,7 @@ class HomeworkPanel(Reading):
         was = self.reading
         super().sync()
         errand = self._errand()
-        if was and not self.reading and errand is not None and errand.name == SEND and errand is not self.sent:
+        if was and not self.reading and errand is not None and errand.name == self.SEND and errand is not self.sent:
             tell(self, errand.report.text)                     # 做的时候换了游戏号，单子跟着收起来了：怎么收场的，别处也没写，这里说一声
 
     def draw(self, errand) -> None:
@@ -1923,7 +2008,7 @@ class HomeworkPanel(Reading):
                                                  or self.view in ("send", "nod") and self._card() is None):
             self.view = ""
             self._put_away()
-        self.what.setText(t("homework.s_first" if self.view == "nod" else self.WHAT))
+        self.what.setText(t(self.FIRST if self.view == "nod" else self.WHAT))
         self.go.setText(t("homework.s_yes" if self.view == "nod" else "box.start"))
         asking, view, ready = self._draw_reading(errand), self.view, state == "ready"
         hand, send, main = view == "hand" and ready, view == "send" and ready, ready and not view
@@ -1935,7 +2020,7 @@ class HomeworkPanel(Reading):
         at = datetime.strptime(work.at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING).timestamp() if ready else 0
         old = int((time.time() - at) // 86400)
         stale = t("homework.old", n=old) if old > 0 else ""
-        self.warn.say(lines(self._missed(errand), stale if main else "", "" if work.icons else t("homework.noicons"))
+        self.warn.say(lines(self._missed(errand), work.hole if main else "", stale if main else "", "" if work.icons else t("homework.noicons"))
                       if main or state in ("never", "broken") and not asking else "")
         if ready:
             self.line.setText(t("homework.seen", when=when(at), n=work.buildings, k=work.pets))
@@ -1984,10 +2069,10 @@ class HomeworkPanel(Reading):
             self.send.setEnabled(not count and not cannot and work.icons and not self.behind.busy)       # 正在重排的，眼前这一张马上要换
         elif went and report.ok:
             kept = sum(row["state"] == dispatch.KEPT for row in went)
-            self.sub.say(dispatch.told(went) + (t("homework.s_rest", n=kept) if kept else "") + yours)
+            self.sub.say(self._told(went) + (t("homework.s_rest", n=kept) if kept else "") + yours)
         elif report is not None:
             self.told.say(report.text)
-        return () if report is not None and not went else sheet(card, went)
+        return () if report is not None and not went else self.sheet(card, went)
 
     def _sub(self, work, way, main: bool, hand: bool, left: int) -> str:
         """大一点的那句下面的说明。平时没有要换的，在这里写为什么。"""
@@ -1996,12 +2081,12 @@ class HomeworkPanel(Reading):
         if self.state == "nodata":
             return self.lacking("homework.nodata_note")
         if self.state == "never":
-            return t("homework.never_note")
+            return t(self.NEVER)
         if hand:
             return t("homework.h_left", n=left) + "。" if left else t("homework.h_all")
         if not main or way.count:
             return ""
-        return t("homework.all_off" if self.skip else "homework.best_now" if work.anyone else "homework.no_pets")
+        return t("homework.all_off" if self.skip else self.BEST if work.anyone else "homework.no_pets")
 
     def _draw_ways(self, work, main: bool) -> None:
         few, most = (work.ways["small"], work.ways["best"]) if main else (None, None)
@@ -2027,3 +2112,57 @@ class HomeworkPanel(Reading):
         if moved:
             self.list.doItemsLayout()
         self.list.viewport().update()
+
+
+class CrewPanel(HomeworkPanel):
+    """家园分工，现在用的这一块：照主人的走法，只在家园中枢里撤一只、补一只，谁去哪座让游戏自己派（约定见 docs/spec/home.md「在中枢里换」）。
+    一座一座精确派驻的老路还是 HomeworkPanel，退回去只要把 registry.py 里的这一块换回它。"""
+    ERRAND, WHAT, SEND, HAND = "home_crew", "homework.c_ask", SWAP, "crew_hand.json"
+    MORE = (SWAP,)
+    PATH = store.PATH.parents[1] / "home" / "crew.json"        # 和 channel/work.py 的 CREW_FILE 是同一个，测试会对
+    NEAR = "petbox/petbox.sqlite",     # 哪几种标了「别动」在仓库的清单里
+    NEVER, WHERE, FIRST, BEST = "homework.c_never", "homework.c_where", "homework.c_first", "homework.c_best"
+    sheet = staticmethod(swap_sheet)
+
+    def __init__(self):
+        self.whole = flip(lambda _on: self.sync())
+        self.whole_line = Line(t("homework.c_whole"), self.whole, t("homework.c_whole_note"))
+        super().__init__()
+        self.beside = Behind()
+
+    def turn(self, view: str) -> None:
+        super().turn(view)
+        self._unsettle()
+
+    def press(self, one) -> None:
+        super().press(one)
+        self._unsettle()
+
+    def _unsettle(self) -> None:
+        """照着自己换的，软件看不到换没换：单子一摊开，就不再当要换上去的那几种闲着，放生的单子靠这个挡。"""
+        if self.view == "hand":
+            from src.kibo.channel import work
+            species, root = {move.into.species for move in self.data.ways[self.way].card.moves}, Path(self.PATH).parents[1]
+            self.beside.run(lambda: lambda: work.unsettle(species, root) or True, self._unsettled)
+
+    def _unsettled(self, done) -> None:
+        if not done:
+            tell(self, t("homework.c_unsettled"))
+
+    def choices(self) -> tuple:
+        return (self.whole_line,)
+
+    def options(self) -> dict:
+        return {"whole": self.whole.isChecked()}
+
+    def minutes(self) -> int:
+        from src.kibo.channel import work
+        return super().minutes() + (work.KINDS["home_read"].minutes if self.whole.isChecked() else 0)
+
+    def job(self):
+        return partial(line_up, self.PATH, self.ROOT, sorted(self.skip))
+
+    @staticmethod
+    def _told(rows) -> str:
+        from src.kibo.home import crew
+        return crew.told(rows)

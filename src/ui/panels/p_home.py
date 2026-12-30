@@ -1077,9 +1077,10 @@ class StartPanel(Body):
             self.bar.show_value(view.pct)
             self.bar.setAccessibleName(self.percent.text())
         self.cells.setVisible(bool(view.numbers))
-        for (value, note), number in zip(self.numbers, view.numbers):
-            value.setText(number.value)
-            note.setText("，".join(filter(None, (number.name, number.note))))
+        for k, (value, note) in enumerate(self.numbers):         # 只有三样数字的（去一个地方），第四格清空：以前留着上一趟的
+            number = view.numbers[k] if k < len(view.numbers) else None
+            value.setText(number.value if number else "")
+            note.setText("，".join(filter(None, (number.name, number.note))) if number else "")
         self.high.say(view.high)
         self.note.say(view.note)
         self.recent.say(view.recent)

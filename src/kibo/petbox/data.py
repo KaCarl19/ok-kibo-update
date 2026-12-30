@@ -2,17 +2,21 @@
 
 规则和清单只认下面 Facts 这几样。以后换成 AI 通道的资料库（src/kibo/channel/knowledge.py），照着实现一份就能换。
 资料由 tools/build_petbox_data.py 从本机解包产物整理，只留本机；没有就是 NOTHING，问什么都答「不知道」，不猜。
+野外抓不抓得到，看同一个文件夹里的资料库（knowledge.sqlite 的 habitat），不另外存一份。
 """
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 ROOT = Path(__file__).resolve().parents[3] / "user_data" / "game_data"
 FILE, SCHEMA = "petbox.json", 1
+LIBRARY = "knowledge.sqlite"
 MAX_FORMS = 9           # 一条进化线最多走这么多步，资料写成一个圈也不会转不出来
 
 
@@ -31,6 +35,7 @@ class Species:
     role: int = 0                   # 战斗定位
     good: frozenset = frozenset()   # 推荐因子
     labour: tuple = ()              # ((工种, 最低分, 最高分), …)，世界 1 得到的；再高的用 work_score.span 加
+    wild: bool | None = None        # 它，或者能长成它的，平时在野外（群落、站着的、首领）抓得到；None = 没有资料，不知道
 
 
 class Facts(Protocol):
@@ -45,16 +50,20 @@ class Facts(Protocol):
 
 
 class Book:
-    """一份读进内存的资料。"""
+    """一份读进内存的资料。wild 是野外抓得到的那些编号，None = 不知道。"""
 
-    def __init__(self, raw):
+    def __init__(self, raw, wild=None):
         self.version = str(raw.get("version") or "")
         self.per_box = int(raw.get("per_box") or 0)
         self._labels = {kind: {int(k): str(v) for k, v in names.items()} for kind, names in raw.get("labels", {}).items()}
         self._tiers = {key: tuple(map(int, lows)) for key, lows in raw.get("tiers", {}).items()}
         self._species, self._names = {}, defaultdict(list)
+        grown = {row["id"]: row.get("next") for row in raw.get("species", ())}
+        caught, fresh = set(wild or ()), set(wild or ())
+        while fresh := {grown.get(sid) for sid in fresh} - caught - {None, 0}:          # 抓得到小的，就养得出大的
+            caught |= fresh
         for row in raw.get("species", ()):
-            row = dict(row)
+            row = {**row, "wild": None if wild is None else row["id"] in caught}
             names = [row["name"], *row.pop("also", ())]
             row["good"] = frozenset(row.get("good", ()))
             row["labour"] = tuple(tuple(job) for job in row.get("labour", ()))
@@ -92,12 +101,21 @@ def load(root=None) -> Book:
     for folder in sorted(folders, key=lambda p: -int(p.name)):
         try:
             raw = json.loads((folder / FILE).read_text(encoding="utf-8"))
-            book = Book(raw)
+            book = Book(raw, _wild(folder / LIBRARY))
             if raw["schema"] == SCHEMA and book.version and book.everyone():
                 return book
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return NOTHING
+
+
+def _wild(path):
+    """平时在野外抓得到的编号。剧情、任务里才出来的（hidden），做完任务就换掉的那一批（phase 1），都不算。读不了、是空的，是 None。"""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as file:
+            return frozenset(sid for sid, in file.execute("SELECT DISTINCT pet FROM habitat WHERE hidden = 0 AND phase != 1")) or None
+    except sqlite3.Error:
+        return None
 
 
 def grows_into(facts: Facts, young, old) -> bool:

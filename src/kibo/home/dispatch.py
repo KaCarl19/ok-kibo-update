@@ -419,7 +419,7 @@ class Book:
     def mark(self, i, state, why=""):
         row = self.rows[i]
         row.update(state=state, why=why)
-        if state in (DONE, THERE):
+        if state in (DONE, THERE) and "number" in row:
             self.seats[row["number"]] = [row["into"]["species"], row["into"]["score"]]
         self.begun |= state == HOT
         if self.begun:
@@ -531,6 +531,7 @@ class _Stop(Exception):
 
 class Walk:
     """照清单一处一处换。steps() 走完以后：book.rows 是每一处怎么样了，end 是中途停下的缘故，stay 是人还停在半路。"""
+    zones = ZONES
 
     def __init__(self, offer, ocr, icons=None, path=None, may=lambda: True):
         """may：这一刻用户还同不同意，每次点「精确派驻」之前都问。"""
@@ -578,7 +579,7 @@ class Walk:
         """画面停住的时候做的几下，缓过来会一起算：点开一座没动静又点一下，第二下就落在点开以后的那一页上，正好是「排着的队」。
         所以上一下还没见到动静，就不许点。"""
         if step.act not in (LOOK.act, ASIDE.act):
-            if step.act in ("点", PUT) and not self.since:
+            if step.act not in ("按键", "拖") and not self.since:
                 raise _Stop(STUCK, stay=True)
             self.since = 0
         self.frame, self.new = yield step
@@ -609,7 +610,7 @@ class Walk:
         return None
 
     def _tap(self, page, at, note):
-        left, top, right, bottom = ZONES[page]
+        left, top, right, bottom = self.zones[page]
         if not (left <= at[0] <= right and top <= at[1] <= bottom):
             raise _Stop("要点的地方不对劲，没有点。请把这件事告诉开发的人。")
         return Step("点", note, tuple(at))

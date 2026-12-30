@@ -17,6 +17,10 @@ VIEW = 38.                  # 名牌离镜头正中这么多度以内，不会�
 FRESH = .9                  # 这么久以内看到过，才算现在就在眼前
 FORGET, AWAY = 3., 60.      # 镜头对着它、却这么久没看到，就忘掉；转开了没在看的记久一点
 READ, READS = .3, 12        # 隔这么久再认一次名字；认这么多次还不行就不认了
+ANEW = True                 # 漏看过一眼又露出来的名牌，要是刚挨过刀、多半倒了的那块，或者一下挪出去老远，就当新来的：露面时刻、名字从头算。ANEW 填假就是老样子，只有「看过几眼」从头数
+WATCH_S = 1.5               # 露面以前往回看这么久：那边是不是一直对着、又一直没有它
+STRUCK_S = .4               # 挥刀以后这么久以内最后一次看到的，算挨了那一刀：按下去约 0.2 秒才打到
+HAZE = .3                   # 血条不见了这么久，那里还有一块像名牌的字：多半还是血条上的，也可能是刚冒出来的一只。不当成名牌记，可是先不挥。填很大的数就是老样子：不记，也照样挥
 CHECK = 2.5                 # 认清了的，隔这么久再对一眼：走着走着，两块名牌可能认混
 
 
@@ -78,10 +82,12 @@ class Head:
     reads: int = 0
     read_at: float = -math.inf
     asked: int = 0                  # 为它按过几次锁定
+    amiss: bool = False             # 想锁它，锁到别的身上去过：下回对得正一点再按
     asked_at: float = math.inf      # 旁边有单子外的，从什么时候起等着认准它的名字再锁
     dodged: int = 0                 # 没看到锁着它、旁边又有单子外的精英：绕开几回了
     balked: int = 0                 # 绕了几回还是不敢打，先放下过几回
     wait: float = -math.inf         # 先放下，到什么时候再来打它
+    again: bool = False             # 前面走不过去，放下过一回了
     out: bool = False               # 够不着、字一直认不出来：不去管它了
     puzzled: float = 0.             # 对着它、字还没认出来，一共花了多久；上一次是什么时候
     puzzled_at: float = -math.inf
@@ -91,6 +97,7 @@ class Head:
     told: bool = False              # 名字认出来过，不管是哪一种：上面没写着异色、闪光、星彩
     tries: int = 0                  # 一共认过几次，从头再认也不清零
     soared: float = -math.inf       # 量出来飞得太高，最近一次是什么时候
+    fell: bool = False              # 倒下了，或者换成血条了
     waived: bool = False            # 飞得太高，等过了、放过了它
     level: int = 0                  # 几级：接连两遍读得一样才算
     glimpsed: int = 0               # 上一遍读到的是几级
@@ -149,15 +156,19 @@ class Heads:
     def __init__(self, names=None, rare=lambda t, clue: None, level=lambda level: None):
         self.names, self.rare, self.level = names, rare, level      # names 是空的：不挑，是谁都行。rare(t, 凭什么)：头上写着是特殊奇波，格式照 Lookout.clue；level(几级)：要打的那几只几级
         self.all, self.at, self.lock = [], -math.inf, Lock()        # 记着的每一只；看到哪一张画面了
+        self.looks = deque(maxlen=60)                   # 最近每一眼：(什么时候, 镜头对着哪边)
         self.page = None                                # 等着认字的：(画面, 时刻, [(哪一只, 哪一块)])
         self.led_at = self.again_at = -math.inf         # 最近一次锁定可能正带着镜头转；最近一次说名字从头再认
         self.jumped_at = -math.inf                      # 最近一次锁着的可能倒了，锁定正换到下一只身上：镜头也在转，可还不知道是不是
         self.out_at, self.fallen = -math.inf, None      # 那一回星从哪一眼起不见的；可能倒了的是哪一只
+        self.struck = None                              # 没看到锁着谁、照名牌打的，刚挨刀的是哪一块
+        self.hazy_at = -math.inf                        # 最近一次看到血条不见了一阵、那里还有字是什么时候
         self.bars = ()                                  # 最近一秒看到的血条都在哪：(左边, 上边, 多宽, 什么时候, 哪种)
         self.others, self.mixed = [], False             # 认出来不是单子上的、可能是特殊奇波的、强得多的：[(哪一只, 什么时候)]；照资料这一处本来就混着别的种类
         self.pan, self.turns, self.began = 0., deque(maxlen=8), None        # 镜头一共转过多少度；最近几次转：(开始, 转完, 转之前, 转之后)；正转着的这次从什么时候开始
         self.high = ()                                  # 要打的里面个子高的是哪几种：名牌高高挂在头上，头又伸在身子前面
         self.limit = math.inf                           # 这么多级以上的不打
+        self.stirred_at = -math.inf                     # 最近一次挥刀、倒下一只是什么时候：那以后冒出来的都当新来的
         self.flagged = -math.inf, 0., 0.                # 最近一次看到 SPECIAL：哪一刻，写着它的血条、名牌在画面上哪里
 
     # ---- 打的循环里用 ----
@@ -170,6 +181,20 @@ class Heads:
         with self.lock:
             self.turns.append((self.began, now, self.pan, self.pan + degrees))
             self.pan, self.began = self.pan + degrees, None
+
+    def watched(self, head):
+        """它露面以前那一会儿，镜头对着那边看过几眼、一共看了多久：那几眼里都没有它。"""
+        seen = [at for at, pan in tuple(self.looks) if 0. < head.born - at <= WATCH_S and _apart(head.way, pan) <= VIEW - 8.]
+        return len(seen), head.born - seen[0] if seen else 0.
+
+    def true(self, off, t, since=math.inf):
+        """量出来镜头比记着的多转了 off 度（负的是少转了）：照真的改。since 以后记下的那几只，方向是照错的算的，跟着挪。"""
+        with self.lock:
+            self.turns.append((t - .1, t - .1, self.pan, self.pan + off))
+            self.pan += off
+            for head in self.all:
+                if head.seen > since:
+                    head.way, head.pan = head.way + off, head.pan + off
 
     def fresh(self, t):
         """现在就在眼前的。"""
@@ -208,10 +233,10 @@ class Heads:
             return False if head.level >= self.limit else None          # 只读到过一遍的，等再读一遍
         return self.free and not (head and head.hinted) or (head.ours if head else None)
 
-    def unread(self, t):
+    def unread(self, t, near=0.):
         """眼前还有没有名字没认清的。认过几次都不行的不算。不挑种类的，每一块认出过一遍就行：是哪种都打，可得先看过上面没写着异色、闪光、星彩；认出过其中一个字的，等它说清楚。"""
         if self.free:
-            return self.names is not None and any(head.tries < (READS if head.hinted else 5) and (not head.told or self.mine(head) is None) for head in self.fresh(t))
+            return self.names is not None and any(head.size >= near and head.tries < (READS if head.hinted else 5) and (not head.told or self.mine(head) is None) for head in self.fresh(t))          # near：只管名牌有这么大的
         return any(head.ours is None and head.reads < 5 for head in self.fresh(t))
 
     def again(self, t, *some):
@@ -246,6 +271,8 @@ class Heads:
     def drop(self, head, t):
         """这一只倒了，不再记着它。"""
         with self.lock:
+            if head is not None:
+                head.fell = True
             self.all = [one for one in self.all if one is not head]
 
     def steady(self, t, within=FRESH):
@@ -280,6 +307,7 @@ class Heads:
             if any(one.ours is not head.ours for one in rivals):
                 for one in (head, *rivals):         # 旁边那块也跟着说不准：它多半马上也要变成血条
                     one.yes, one.no, one.was = 0, 0, False
+            head.fell = True
             self.all = [one for one in self.all if one is not head]
             return head
 
@@ -307,7 +335,9 @@ class Heads:
             return
         with self.lock:
             if pan is not None:
-                self.page = frame, t, self._match([tag for tag in tags if not self._over_bar(tag, t)], t, pan)
+                gaps = [self._over_bar(tag, t) for tag in tags]
+                self.hazy_at = t if any(gap is not None and gap >= HAZE for gap in gaps) else self.hazy_at
+                self.page = frame, t, self._match([tag for tag, gap in zip(tags, gaps) if gap is None], t, pan)
             for head in self.all if pan is not None else ():
                 if head.seen == t:
                     head.veiled = (head.x, head.y) in veiled
@@ -325,8 +355,9 @@ class Heads:
                 head.rare |= any(head is one for one in some)
 
     def _over_bar(self, tag, t):
-        """血条上面也写着「Lv.」。血条闪一下没认出来的那一眼，它看着就像一块没名字的名牌：一秒内有过血条的地方不算，字的大小要和血条配。在血条的哪里和 hud.plates 一样，放宽一些。"""
-        return any(abs(t - seen) < 1. and -.1 * wide <= tag.x - x <= .7 * wide and 0. <= y - tag.y <= .45 * wide and fits_bar(tag, wide, kind) for x, y, wide, seen, kind in self.bars)
+        """血条上面也写着「Lv.」。血条闪一下没认出来的那一眼，它看着就像一块没名字的名牌：一秒内有过血条的地方不算，字的大小要和血条配。在血条的哪里和 hud.plates 一样，放宽一些。
+        返回那条血条多久没看到了，不在血条上的是 None。"""
+        return min((abs(t - seen) for x, y, wide, seen, kind in self.bars if abs(t - seen) < 1. and -.1 * wide <= tag.x - x <= .7 * wide and 0. <= y - tag.y <= .45 * wide and fits_bar(tag, wide, kind)), default=None)
 
     def read(self, reader, ocr):
         """还没认清的挑一块认。认字要等别的线程认完整屏的字，会等上一秒，所以和找名牌分开做：旁边冒出来一只，不能晚一秒才知道。"""
@@ -403,10 +434,15 @@ class Heads:
             if (head := whose.get(k)) is not None:
                 if t - head.seen > .5 or head.seen < self.at and math.dist((head.x, head.y), (x, tag.y)) > 160:         # 不见了一阵，或者漏看一眼、再露出来已经挪了一大截：可能是另一只正好在这里冒出来，上面写没写 SPECIAL 从头看
                     head.clean = 0
+                if ANEW and head.seen < self.at and (head is self.fallen or (head is self.struck or max(head.size, tag.size) >= 1.) and head.seen < self.stirred_at + STRUCK_S or math.hypot(17. * _apart(head.way, way), head.y - tag.y) > 160):          # 漏看过一眼的里面，刚挨了刀、多半倒了的那块（一刀会带到旁边的，就在刀口边上的都算），一下挪出去老远的（照方向比，一度十七像素：镜头转过去的不算它自己挪）：露面时刻、名字也从现在算。特殊的正好冒出来，顶替了它，等的两秒就算在别人头上了
+                    head.born, head.told, head.clean = t, False, 0
+                    head.yes = head.no = head.reads = 0
+                    head.read_at = -math.inf
                 head.way, head.x, head.y, head.seen, head.pan, head.size = way, x, tag.y, t, pan, tag.size
             else:
                 kept.append(head := Head(way, x, tag.y, t, t, pan, size=tag.size))
             if (head.reads < READS and t - head.read_at >= READ if head.ours is None or head.level < self.limit <= head.glimpsed else t - head.read_at >= CHECK) if self.names else head.reads < 2:       # 谁都行的只读等级，两遍一样才算数
                 unread.append((head, tag))
         self.all, self.at = kept, t
+        self.looks.append((t, pan))
         return unread

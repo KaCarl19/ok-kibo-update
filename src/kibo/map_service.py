@@ -20,6 +20,7 @@ from threading import RLock, Thread, current_thread
 from src.kibo import helpers_alive, launcher_off
 from src.kibo.apmap_client import MapState
 from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed, is_sure
+from src.kibo.live_height import LiveHeight
 
 APMAP_DIR = Path(__file__).resolve().parents[2] / "apmap"
 if str(APMAP_DIR) not in sys.path:
@@ -319,6 +320,7 @@ class MapService:
         self.segment_counts = {}
         self.route_points = ()
         self.target_index = None
+        self.height = LiveHeight()      # 自动飞的时候人在多高，跑图任务放进来
         self.listeners = []  # 回调 (event, payload)，在界面线程里调用
         self._lock = RLock()
         self._selected_region = None
@@ -951,6 +953,9 @@ class MapService:
                 self.segment_counts.clear()
             if route and self.route_region is None:
                 self.route_events.clear()
+                self.height.clear()
+            if route is None:
+                self.height.rest()
             self.climbing = False
             self.route_region = route.region if route else None
             self.route_points = tuple((p.x, p.y) for p in route.waypoints) if route else ()
@@ -987,8 +992,9 @@ class MapService:
 
     @staticmethod
     def no_go(region):
+        """图上画的红圈。有真实地形就画照它飞时不去的那些：捡蛋、捡宝箱、打群落、去这里都一定照真实地形飞，跑图平常也是。"""
         from src.kibo.no_go import definitions
-        return definitions(region)
+        return definitions(region, True)
 
     def route_snapshot(self, region):
         with self._lock:
@@ -1103,9 +1109,12 @@ class MapService:
             notice = (SPECIAL_KIBO_MESSAGE if current and self.special_kibo_at
                       and 0 <= self.clock() - self.special_kibo_at < NOTICE_SECONDS else None)
             snapshot = _ProvisionalState if getattr(fix, "provisional", False) else MapState
+            look = getattr(getattr(self, "worker", None), "look", None) if located else None          # (哪一刻的画面, 镜头朝哪边)：比位置早一步算好，新的老的都行，自己带着时刻
+            view_at, view = look if type(look) is tuple and len(look) == 2 and look[1] is not None and 0 <= now - look[0] <= FIX_STALE_SECONDS else (None, None)
             return snapshot(region=fix.region if fix else None,
                             x=float(fix.x) if fix else None, y=float(fix.y) if fix else None,
                             heading=self.heading if located else None, score=float(fix.score) if fix else None,
                             fix=located, m_per_px=m_per_px, notice=notice, t=now,
                             mounted=self.mounted if current else None,
-                            fix_at=(captured or getattr(self, "fix_frame_at", None) or self.fix_at) if located else None)
+                            fix_at=(captured or getattr(self, "fix_frame_at", None) or self.fix_at) if located else None,
+                            view=view, view_at=view_at)

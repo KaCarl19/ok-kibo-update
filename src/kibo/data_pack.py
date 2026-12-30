@@ -32,7 +32,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from src.kibo import game_data, game_version
-from src.kibo.game_locale import SERVERS
+from src.kibo.servers import NAMES
 from src.kibo.colliders import Table
 from src.kibo.game_data import NODATA, NO_TERRAIN, SOLID, UNIT_M
 
@@ -552,10 +552,11 @@ def changes():
 def _fresh():
     """刚装上、重装过：以前问到的「没有」都不算了。"""
     global _changes
-    from src.kibo import exact_ground, swept
+    from src.kibo import exact_ground, no_go, swept
     _changes += 1
     game_data._load.cache_clear()                       # 换到一半时来读的，也会记着「没有」
     exact_ground.forget()                               # 跑图和「看过的地方」整个会话只问一次，刚才问到的是「没有」
+    no_go.forget()                                      # 以前手画的圈放不放开，看的是那一块有没有地形
     swept.renew()                                       # 正有一本按没有地形记的账，等它记完再换
 
 
@@ -598,13 +599,15 @@ def _prepare(root):
 
 def state():
     """有没有数据、和游戏是不是同一版，给界面说的一句话。kind：none 没有；fits 对得上，或者还没见过游戏的版本；old 游戏更新过了；ahead 数据比游戏新；
-    abroad 上回玩的是外服：数据照用，没在那个服核对过，国服的版本号和它没有关系。"""
+    abroad 上回玩的是外服，它现在这一版的地形没和我们的比过（game_version.ground）：数据照用，飞高一点。比过的就是 fits。外服不说谁新谁旧。"""
     packs, seen = game_data.packages(), game_version.last_seen()
     if not packs:
         return State("none", None, seen, (why() or "这台电脑上没有游戏数据。") + "跑图照录制好的路线飞，不贴地；蛋巢、反复打一种奇波、配队养成、仓库家园这几样先用不了。")
     version = packs[0][0]
-    if (abroad := SERVERS.get(game_version.server())):
-        return State("abroad", version, None, f"你上回玩的是{abroad}。地形数据是照国服做的，没在这个服核对过，跑图照样用它，请在旁边看着。")
+    if (lang := game_version.server()) in NAMES:
+        if game_version.ground(lang) == "same":
+            return State("fits", version, game_version.last_seen(lang=lang), "")
+        return State("abroad", version, game_version.last_seen(lang=lang), f"你上回玩的是{NAMES[lang]}。它现在这一版的地形还没核对过，照样能飞，会飞高一点，请在旁边看着。")
     if seen is None or seen == (fits := game_version.same(version)):
         return State("fits", version, seen, "")
     if seen > fits:

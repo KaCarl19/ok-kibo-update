@@ -22,7 +22,9 @@ import numpy as np
 
 from src.kibo import account
 from src.kibo.ai_control import retry_busy
+from src.kibo.game_locale import _cc
 from src.kibo.records import BEIJING
+from src.kibo.servers import CN, JA, TW
 
 logger = logging.getLogger(__name__)
 KICKED, BARRED, UPKEEP, UPDATE, DROPPED, OTHER = "kicked", "barred", "upkeep", "update", "dropped", "signed_out"
@@ -39,6 +41,12 @@ REASONS = (
     (UPKEEP, "服务器正在维护中", "服务器正在维护中"), (UPKEEP, "服务器维护中", "服务器维护中"), (UPKEEP, "暂时无法登录", "暂时无法登录，请稍后重试"),
     (DROPPED, "维护更新完成", "系统维护更新完成，请重新登录"), (DROPPED, "心跳超时", "链接心跳超时"), (DROPPED, "无法恢复上一次连接", "无法恢复上一次连接"),
 )
+# 繁中服的官方原文 → 国服原话，人工核过（2026-12-25）。去掉空白标点、转成简体再比，后半句没读到的也认。日服的在 game_locale.PHRASES
+TAIWAN = tuple((re.compile(key), said) for key, said in (
+    ("(?:侦测到)?用户端作弊(?:行为)?", "客户端作弊"), ("用户端加速(?:异常)?", "客户端加速"), ("(?:该[账帐]号)?已在其[他它]装置上登入", "该账号已在其它设备上登录"),
+    ("速度范围侦测异常", "速度范围检测异常"), ("已被封锁", "已被封禁"),
+    ("侦测到游戏更新", "检测到游戏更新"), ("档案需要更新", "资源需要更新"), ("(?:伺服器|服务器)版本号码?已过期", "服务器版本号过时"),
+    ("(?:[连联]线|连接)?心跳逾时", "链接心跳超时"), ("中断[连联]线", "断开连接")))
 CUT = "断开连接"                        # 「您已断开连接 / 原因：……」
 # 断线的原因不在表里的：看着就是网络的事、又没有第二行这些字，才敢当成平常的断线自己登回去
 PLAIN = re.compile("网络|网路|超时|逾时|重连|心跳|连接失败|连接中断|无法连接")
@@ -96,6 +104,19 @@ def _same(text):
     return re.sub(r"[\s，。、,.!！:：;；]", "", text)
 
 
+_ABROAD = re.compile("|".join(key.pattern for key, _ in TAIWAN))
+
+
+def native(text, raw, lang):
+    """繁中服这块字在国服的框上怎么写。text 是转过的字，raw 是没转过的；表里没有就还是 text。没认出是哪个服的也查，国服、日服原样还回去。"""
+    if lang in (CN, JA):
+        return text
+    said = same = re.sub(r"[\s，。、,.!！:：;；]", "", _cc()[1].convert(raw) if _cc() else raw)
+    for key, home in TAIWAN:
+        said = key.sub(home, said)
+    return text if said == same else said
+
+
 def _loose(key):
     """六个字以上的，准认错一个。短的不行：「重复登录」错一个字就成了「重新登录」。"""
     ways = [key] if len(key) < 6 else [f"{key[:i]}.{key[i + 1:]}" for i in range(len(key))]
@@ -139,18 +160,23 @@ def _quote(text):
     return re.sub(r"(?:UID|编号|ID)?[:：]?\d{4,}", "", text, flags=re.I).strip(" ，。、：:")[:40]
 
 
-def read(rows, page=False):
-    """是不是那个框。rows 是 [(字, 横, 竖), …]，字已经换成国服用词、去掉空白（pages.clean）。
+def read(rows, page=False, lang=CN):
+    """是不是那个框。rows 是 [(字, 横, 竖, 没转过的原字), …]，字已经换成国服用词、去掉空白（pages.clean）。
+    外服的一句话认成两块、两行的，一块一块换不成，拿原字拼起来再换一遍。
     page：左上角写着认得的标题，或者人在大世界。这时没读到「退出登录」就不算：邮件、公告里也写「服务器维护中」。"""
     left, top, right, bottom = TITLE
-    head = next(((x, y) for text, x, y in rows if left <= x <= right and top <= y <= bottom and len(text) <= 6 and HEAD.search(_same(text))), None)
+    head = next(((x, y) for text, x, y, _ in rows if left <= x <= right and top <= y <= bottom and len(text) <= 6 and HEAD.search(_same(text))), None)
     start, end = (head[1] + .02, head[1] + DEEP) if head else MIDDLE
-    body = _lines((y, x, text) for text, x, y in rows if SIDES[0] <= x <= SIDES[1] and start <= y <= end)
+    rows = [row for row in rows if SIDES[0] <= row[1] <= SIDES[1] and start <= row[2] <= end]
+    body = _lines((y, x, text) for text, x, y, _ in rows)
     text = "".join(text for line in body for _, text in line)
+    again = native(text, "".join(raw for line in _lines((y, x, raw) for _, x, y, raw in rows) for _, raw in line), lang)
     if head is None:
-        hit = None if page else next(filter(None, map(_whole, (*(text for line in body for _, text in line), text))), None)
+        hit = None if page else next(filter(None, map(_whole, (*(text for line in body for _, text in line), text, again))), None)
         return Out(*hit) if hit else None
     kind, said = _reason(text)
+    if kind == OTHER and again != text and (other := _reason(again))[0] != OTHER:
+        kind, said = other
     # 不在表里的要看着像那个框：正文居中，不是在问「是否确认要登出」。设置里也有一个「退出登录」的按钮
     centred = any(abs(sum(x for x, _ in line) / len(line) - .5) <= CENTRE and any(re.search("[㐀-鿿]", one) for _, one in line) for line in body)
     if kind == OTHER and (re.search("是否|[?？]", text) or not centred):
@@ -160,7 +186,8 @@ def read(rows, page=False):
 
 def likely(names):
     """画面上的字像不像有那个框。每按一下之前都要问，先这样挑一遍，不像的不用细看。"""
-    return any(LIKELY.search(name) for name in names)
+    names = list(names)
+    return any(map(LIKELY.search, names)) or bool(_ABROAD.search("".join("".join(names).split())))          # 外服的一句话常切成两块
 
 
 def agree(outs):

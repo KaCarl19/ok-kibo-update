@@ -10,7 +10,7 @@ import logging
 import math
 import re
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import lru_cache, partial, wraps
@@ -19,9 +19,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
+import numpy as np
 from ok.task.exceptions import CaptureBusyException, CaptureException, FinishedException, TaskDisabledException, WaitFailedException
 
-from src.kibo import capture_plan, catch_skips, consent, game_settings, hunt_plan
+from src.kibo import account, camera_check, capture_plan, catch_skips, consent, foot_lane, game_settings, hunt_plan, leg_times, outfit, servers, skim
 from src.kibo.battle import data as battle_data
 from src.kibo.battle import play, roster
 from src.kibo.battle.heads import Names
@@ -33,10 +34,10 @@ from src.kibo.channel import tier, work
 from src.kibo.channel.pages import recognise
 from src.kibo.channel.scenes import TIER_NAMES, WORLD
 from src.kibo.game_launcher import LaunchPaused, try_again
-from src.kibo.game_locale import only_runs
-from src.kibo.hunt_loop import BROKEN, CHASED, HANDS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
+from src.kibo import server_trial
+from src.kibo.hunt_loop import BROKEN, CHASED, DEN, HANDS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
 from src.kibo.records import BEIJING
-from src.kibo.route import Waypoint, angle_diff, bearing
+from src.kibo.route import MotionDirection, Waypoint, angle_diff, bearing
 from src.kibo.run_summary import BackfillEnd
 from src.kibo.species_index import SPECIES
 from src.kibo.spot_approach import Approach
@@ -44,12 +45,14 @@ from src.tasks.AIControlTask import RISK, _Hands, look_at
 
 logger = logging.getLogger(__name__)
 ORDER, STATE, REACH = work.USER / "hunt_order.json", work.USER / "hunt_state.json", work.USER / "hunt_reach.json"
-RANGED = False                           # 队里有够得着远处的，用她打天上的。隔得远，血条上的 SPECIAL 认不清：模拟 220 遍里 13 遍打到了特殊奇波，查清以前关着（2026-12-23）
+RANGED = True                            # 队里有够得着远处的，够不着的时候换她上来打天上的（主人 2026-12-28）。谁够得着，边打边试，两下打中就记住。只打看清过名牌、九米以内的：再远头上不写 SPECIAL。填假就是老样子，等它降下来
 AUTO, HERE = 0, -1                       # 单子上「谁上场打」不写几号位的两种：自动挑练度最高的；到了那里谁在场谁打
 FAR_HEROES = frozenset((101003, 103002, 107001, 107002, 108002, 108003, 112002))        # 普攻够得着远处的：寒悠悠、红宝石、西芙莉雅、米砂、璐璐卡、米蒂、艾妮丝。客户端里她们普攻锁敌 25 米，别人 10 到 15 米（skillsub_logic.lockRange，资源版本 35614636）。新出的角色不在里面，就只按练度挑
 HIGH_LEAST = .3                          # 先调高了的那一档，画面上最好的一张不到这么多，就一张不投，调回打的那一档再抓。打的那一档照旧（capture_plan.Rules.least，一成）。首席 2026-12-25 定
+GUNNERS = frozenset((101007,))            # 拿的是弓、火枪（hero.weaponType 7、8），普攻锁敌没有 25 米那么远的：芃芃。姬瑟贝露（112001）也算这一类，可她抡的是大家伙，12-29 实机要贴到跟前才打得着，去掉了
 CLOSE = .9                               # 练度差不到一成的，当差不多
 HUNTING = "first_r2", "打群落"            # 第一次用要点头，记在 consent 里的编号
+DRESSING = "first_r2", "换编队"           # 开跑前替他换编队、跑完换回去，另外点一次头
 FIRST = ("软件会自己飞到你选的奇波那里，把普通的打掉，等它们重生再打，一直等到出现特殊奇波（异色、闪光、星彩）。\n\n"
          "为了打得快，它会先把大世界等级调低；出了特殊奇波，先调到能选的最高档再抓（单子上可以关掉）；结束时调回原来的。打怪不能撤回。\n\n"
          "看到特殊奇波马上停手，绝不去打它，停在旁边叫你来。你另外看过用卡的清单、点了同意，它才会自己用星结卡抓。\n\n"
@@ -65,7 +68,12 @@ OVER = {"none": "走近了又不见了", "stuck": "走不过去", "unsure": "小
         "blind": "看不到战斗画面", "boss": "碰上首领了", "strong": "等级比队伍高太多", "timeout": "打了太久", "hidden": "一直在挨打，看不到是谁",
         "high": "它们飞得太高，近战够不着", "mixed": "和别的奇波挤在一起，怕打错", "busy": "跟前老有新的冒出来，一直没法动手", "unread": "有奇波，可是认不清是不是要打的，没敢打"}
 TAKEN_BACK = "你收回了「打群落」的同意"
+DRESS_BACK = "你收回了「换编队」的同意"
+DRESS_WHOSE = "游戏重新登进去过，还没认准是不是原来那个号"
+NO_FLY, TOWN = "那里在不能飞的地方，不落。", "那里在城里，不落。"           # TOWN：只是在城区，离首领、岩壁、空气墙都不近。人停在外面投得到（route_catch）
 KIBO_OUT, PAUSED = "自己的奇波收不回来，或者看不清收好了没有", "你按了暂停"
+RUN_S, RUN_MPS = 25., 6.                  # 跑开最多跑几秒、每秒最多几米
+STOPS = PAUSED, "你按了停止", "路上看到了特殊奇波", "正在收尾"           # 自己掉头的，不是没飞成
 AGAIN, STOLEN = 5, "别的程序老是跑到游戏前面，没做成"           # 自己的桌面：一件事因为他切走，最多从头再做几回
 AWAY_LONG = "你切出去满 3 分钟了"         # 和跑图一样长：看门狗满 3 分钟停整趟
 TROUBLE = (RuntimeError, ValueError, OSError, LookupError, CaptureException, CaptureBusyException, WaitFailedException, ChildInputError, cv2.error)
@@ -74,10 +82,11 @@ ENOUGH = TaskDisabledException, FinishedException, LaunchPaused, BackfillEnd    
 
 # 下面这些是猜的，第一次实机照记录改
 BESIDE_M = 30.          # 站在地上、离最近的站位这么近，就算已经在旁边，不用再飞
-STROLL_M = 45.          # 一路上没有别的奇波的，这么远也走过去
+PORTS = "森彩灵蝶",      # 首领图标也当传送点用的：落点在它的领地外面，主人 2026-12-26 自己这么走。洞里的那个（怯影之翼）归 caves.py
 WIDE_M = 40.            # 只叫用户来抓的，特殊奇波旁边 25 米内没有平地，就放远到这里再找
 CLOSE_M = 20.           # 离特殊奇波要更近：21 米以外看不清它旁边有没有挨着普通的，不投（capture_hands.py）
 LEASH_M = 50.           # 追着打，离最近的站位这么远就不追了
+STROLL_NEAR_M = 42.     # 一边打一边走过去的，最远从这么远开始：要比 LEASH_M 近一截
 FOLLOW_M = 15.          # 跟着飞得太高的走、闪着跑，最多离最近的站位这么远
 DARK_S = 1.5            # 战斗界面不见了这么久，才去认是哪一屏
 FAR_S = 1.              # 画面上的标记这么久没查过，就算看不清
@@ -96,6 +105,44 @@ TRAIL_S, TRAIL_M, FREE_MPS = 2., 2.5, 2.5         # 照走过的路认镜头朝�
 SAME_WAY = 5.        # 小地图箭头两眼差不到这么多度，就是没动过
 SHAKE_M = .5         # 站着不动，认出来的位置自己也会晃这么远
 ASTRAY, FLIPPED = 60., 135.     # 和记着的方向差这么多度，就照走过的路改；和小地图箭头要差这么多才改：人滑着走最多偏九十度，差得更多的是箭头认反了（28 趟记录里往前走着、箭头认得出的 495 眼，认反的 5 眼都差 160 度以上，滑着走、镜头正在转的不到 135 度）
+SQUARE = True           # 往后退过、横着走过、转过大弯，人脸就不朝着镜头那边：再往前走满 STRODE_S 以前，小地图箭头不能当镜头方向。填假就是老样子（12-27 第 4 场：退了一步，问前面走不走得过去，问的是背后）
+SCOUT_S = 6.             # 飞过来至少这么久，小地图一路看着没有特殊奇波，落地就不用再等两秒（play.SCOUT）
+FIRST_UP = True         # 还骑着、正要往下落的时候，就先按单子上那一位的号：落地就是她，不用站着等两秒再换。骑着换人不甩那一招。填假就是老样子
+NEAR_SIDE = True        # 落点挑在来的这一侧：飞过来身子朝着它们，下坐骑镜头甩回背后，正好看得见。填假就是老样子：只看哪里平
+SOON = True             # 停稳了就走下一步，不每回都等满 CALM_S、SETTLE_S；降到了直接下坐骑，不再停一下、看一眼。填假就是老样子
+SCAN_LAST_M = 48.                         # 飞着的时候四秒换一次人（换人就是扫一圈）：离落点这么近以内，就换成要上场的那一位，之后不再换
+DROP_FAR_M, SWAP_S = 16., .8               # 离最近一只这么远以内，离挑好的落点再远也能跳：落了地跑两步就到；刚按过换人的，隔这么久再按下坐骑，挨得太近游戏收不到，要在半空挂四秒才补按（12-29 实机，八处都是）
+CATCH_M, HALT_S = 1.5, .7                 # 正上方这么一圈里有比人高的东西，落下来会让它接住；正下方行、再往前滑就不行的，先停稳，最多等这么久
+HOP_S, PICK_UP_S = 3., 1.                 # 朝落点再飞一小段：最多按这么久；坐骑从停着到飞起来要这么久（12-29 实机：按 1.6 秒只走了五米）
+DROP, DROP_M, DROP_NEAR_M, DRIFT_M = True, 14., 3., 5.       # 飞到跟前就在半空下坐骑、直接落下去：没有摔落伤害，主人自己也这么下（按 T 到头一刀一秒上下）。离挑好的落点这么远以内；离最近一只再近也要有这么远；松开前进还会往前滑这么远。DROP 填假就是老样子：停稳、压到地、再下
+HOPS, HOP_M, HOP_MPS = 2, 45., 8.5         # 停早了、底下有树：朝落点再飞一小段，最多这么多回；离得再远就照老样子挪；按着前进一秒飞几米
+ON_FOOT = True          # 几十米以内绕几步跑得过去的，跑过去，不上坐骑（起落一趟七八秒）；山洞里的点首领图标传送进去，再跑过去：从口上飞进去的常常认不出位置。填假就是老样子
+SKIM_DASH_S = 6.5              # 骑着隔这么久冲一下
+SKIM_AGAIN_S = .6              # 没召出来，再往前跑这么久试第二回
+SKIM_LEAD_M, SKIM_ASIDE_S = 7., .7          # 骑着的时候朝线上前面这么远的地方去；顶住了往旁边让这么久
+CUT_OFF_M = 5.                                      # 往刷新点走以前问碰撞网格：最近也只能走到离它这么多米以外的，算走不到
+GLARE_TURNS, GLARE_S = (70., 80.), .5               # 认不出是什么画面的时候，先转这么多度、停这么久再看一眼；填 () 就是老样子，直接开关菜单
+PORT_RIDE, PORT_SPARE_S = True, 4.                  # 传送到最近的传送点，再从那里跑过去、贴着地骑过去（_port_in）；False 是老样子，只有首领图标的才这么走。估出来比飞慢不到这么多秒的也这么走：飞的那一程常常比估的慢
+SKIM_NEAR_M = 24.          # 贴着地骑过去（kibo.skim，开关是 skim.ON）：离得比这远、hunt_plan.SKIM_M 以内、低处过得去的。边跑边召坐骑，不升高、不放平镜头，到了半空跳下来
+SKIM_OVER_M, SKIM_HIGH_M, SKIM_PRESS_S = 1.4, 5., .7       # 脚底比路上至少要的再高这么多就行；高出这么多才往下降；升降一回最多按这么久，按着的时候不转弯
+SKIM_PASS_M, SKIM_GLIDE_M, SKIM_JAMS, SKIM_DASH_M = 4.5, 3.5, 4, 45.       # 拐弯的点离这么近就算过了；松开前进还往前滑这么远；让东西挡住了升一截再过，最多几回；离这么远以上的冲一下
+SKIM_SUMMON_MPS, SKIM_ASK_S = 8.9, .25              # 坐骑出来以后空格还按着，一秒升几米；没看出骑上了没有，隔这么久再看一眼
+AROUND_M, FALLEN_S = 45., 540.   # 打的时候，直着走不到、绕这么多米以内走得到的站位也去看；挨着的那一群的，在这边打倒过的，这么久以内到了那一群不再找（十分钟重生）
+BY_M, CORNER_M, EYE_M = 8., 35., 2.6          # 打倒谁的时候离刷新点这么近，那个点就算看过；没看过的离这么近才走过去看；镜头比脚底高几米
+BAIT_M = 4.                     # 打着的时候，往前这么几米就进了洞里首领的圈的，不往那边走
+FIND_TRIES = 5                  # 要去下一处、认不出自己在哪的，最多等这么几眼
+LOOK_M = 2.5                    # 打着的时候照碰撞网格绕着走，朝前面这么远的地方迈
+PASS_M, CLOSE_IN_M = 2.5, 6.    # 跑着：拐弯的点离这么近就算过了；离要打的那只这么近就停，后面归开打那一套
+JAM_S, JAMS, LOST_S = 1.4, 3, 1.5          # 这么久没往前挪就是让什么卡住了：跳一下，再不行往旁边闪；一共几回不行就算了，照旧飞。认不出位置这么久就站住
+NEXT_DOOR_M = 40.       # 单子上别的群离这一群这么近的，它们那边的也追着打
+KEEP_OUT, CALL_S, CALL_AGAIN_S = True, 3., 1.2        # 带着的是星云伊欧的，一直召在外面（主人 2026-12-30：「群落循环保持奇波，星云伊欧是召唤出来的状态」「每次没有骑乘的时候查看奇波有没有召唤出来」）。没骑着的时候隔这么久看一眼；刚按过、没在外面的隔短一点。KEEP_OUT 填假就是老样子：来路没看清的先收好再打
+ALONG, ALONG_S, NO_PET = True, 60., 3      # 打的时候把自己的奇波带在身边（主人自己就这么打，12-26 录像：群落226 三只飞着的七秒全倒）：它会自己打，天上飞的也够得着。像有特殊奇波马上收回来。隔这么久看一眼还在不在；连着几回召不出来，这一趟就不召了。ALONG 填假就是老样子：上坐骑前收好、不带着打
+LIFT_DEG = 14.          # 去打一群的，下了坐骑就把镜头抬高这么多度：平常低着十二度看，飞得高的、站在坡上的都在画面上边外面（12-29 实机第 9 场，两只就在头顶，看都没看见就走了）。模拟里漏的少了八成。填 0 就是老样子
+EYE_MORE_S = 5.          # 传送过来只走了几步，小地图没看够 SCOUT_S 秒的：站着再看最多这么久，看清了就带着自己的奇波打。填 0 就是老样子，先把奇波收好、自己打
+SEEN_CLEAR_S, SEEN_CLEAR_M = 120., 90.          # 飞过来的路上看清了没有特殊奇波，这么久以内、离那里这么近的几处，跑过去也算看清了：小地图上百米外的图标都看得到
+WALLED = 6              # 站的地方两米半一圈十六个方向，有这么多个挡着，坐骑多半召不出来（12-23 到 12-29 的记录：没成的 17 回里 11 回是，成的 224 回里 30 来回是）：先挪开再召。填 99 就是老样子
+TURN_FIRST = True       # 召坐骑以前先把镜头转向要去的那边。填假就是老样子：骑上去以后再转
+SOON_S, APART_S, STILL_M = .1, .25, .6         # 隔这么久看一眼停稳没有；隔开 APART_S 以上的两次定位差不到 STILL_M 米，算停稳了：定位自己一跳就半米多，刹车半秒以内就停得住
 LAST_ON_S = 120.        # 这么久以内认出过人在哪张图上，就当还在那张图上：换图要传送，路上一定又会认出来
 UNSURE_M = 4.           # 推算的高度误差比这大，就一直按到碰着地
 LIMITS = Limits(beat=.05, watch=45.)        # 打的时候两段之间几乎不停：停着的那一会儿既不出手也不躲。走到站位、转一圈、认名字，要半分钟
@@ -139,6 +186,7 @@ class Order:
     raise_first: bool = True        # 出了特殊奇波先调高再抓；假的就在打的那一档抓（docs/spec/capture.md）
     tiers: bool = True              # 要不要调大世界等级。新号地图左上角还没有那个按钮的写假：不读也不调
     who: int = AUTO                 # 几号位上场打，1 到 3；AUTO 从队里挑练度最高的；HERE 是到了那里谁在场就谁打
+    dress: bool = False             # 开跑前换编队：带上星云伊欧，主控换成练度高的远程角色；跑完换回去（outfit.py）。单子没写的不换，另外点过头（DRESSING）才换
 
     @property
     def kinds(self):
@@ -232,6 +280,7 @@ def _checked(row):
                             ("lines", lambda v: all(words((one.name, *one.codes)) and one.codes for one in v), "打哪几种，要写奇波的名字"),
                             ("sites", words, "只去哪几群，要写成「群落12」这样"), ("ticket", lambda v: isinstance(v, str), "用卡的凭证要写成字"),
                             ("raise_first", lambda v: type(v) is bool, "先不先调高，要写要或者不要"),
+                            ("dress", lambda v: type(v) is bool, "开跑前换不换编队，要写要或者不要"),
                             ("who", lambda v: type(v) is int and HERE <= v <= 3, "谁上场打，只能写 1、2、3 号位，0 自动挑练度最高的，-1 谁在场谁打")):
         if not fits(getattr(order, name)):
             raise ValueError(why)
@@ -256,6 +305,8 @@ def begin(task):
     else:
         try:
             order = read_order()
+            if order.dress and (order.who == HERE or not consent.given(*DRESSING)):
+                order = replace(order, dress=False)          # 没点过头的、谁在场谁打的，不动他的编队，别的照打
             if order.special == "capture":          # 只看不取：开跑之前会问两遍，凭证只能用一次
                 capture_plan.peek(order.ticket)
         except (ValueError, capture_plan.Refused) as error:
@@ -277,6 +328,7 @@ class Land:
     usual: tuple = ()               # 其中平常都在的（不用做任务、不分昼夜、不是首领）：(横, 竖, 这个站位平均几只)
     ports: tuple = ()               # 真能传过去的点，世界米；空是不知道，照地形资料里的落点
     ground: object = None           # ExactGround，算要爬多高；没有就当平地
+    times: object = None            # leg_times.Book：每一程真花了几秒，记在这里；空是不记
 
 
 def _bosses(task, region, data):
@@ -287,17 +339,27 @@ def _bosses(task, region, data):
     return [(*data.world(*xy), boss_territory.radius(table, region, xy)) for xy in task._boss_points(region)]
 
 
-def no_landing(task, region, data, spare=0.):
-    """哪里不许落。返回 where(横, 竖)，世界米：为什么不许，能落的是空串。首领领地外面再多留 spare 米。"""
+def _ports(region, world):
+    """真能传过去的点，世界米：传送点，和主人也这么点的那几个首领图标。"""
+    from src.kibo import susu, teleport
+    return tuple(world(*at) for at in (*teleport.transfers(susu.load(), region), *(port.land for port in teleport.BOSS_PORTS.get(region, ()) if port.name in PORTS)))
+
+
+def no_landing(task, region, data, spare=0., dens=False):
+    """哪里不许落。返回 where(横, 竖)，世界米：为什么不许，能落的是空串。首领领地外面再多留 spare 米。几样都占的，城区排最后才说：只有它是可以商量的。
+    dens：飞得进去的洞里也能落，只要离洞里的首领够远。"""
     from src.kibo import no_go
     from src.kibo.boundary import inside
-    areas, bosses = no_go.zones(region, data.scale), _bosses(task, region, data)
+    areas, bosses = no_go.zones(region, data.scale, True), _bosses(task, region, data)
 
     def where(x, z):
         at = data.pixel(x, z)
+        if dens and (cave := hunt_plan.den_of(data, x, z)) is not None:
+            return "" if cave.off_boss(*at) else "那里离洞里的首领太近，没有去。"
+        held = [zone.town for zone in areas if zone.contains(at)]
         return ("那里在地图边界外面，过不去。" if not inside(region, *at, data.scale) else "那里被空气墙围着，飞不进去。" if no_go.walled_off(region, *at) else
-                "那里在城里，或者在不能飞的地方，不落。" if any(zone.contains(at) for zone in areas) else
-                "那里在首领的地盘里，过去会把首领惹过来，没有去。" if any(dist((x, z), boss[:2]) <= boss[2] + spare for boss in bosses) else "")
+                NO_FLY if not all(held) else
+                "那里在首领的地盘里，过去会把首领惹过来，没有去。" if any(dist((x, z), boss[:2]) <= boss[2] + spare for boss in bosses) else TOWN if held else "")
     return where
 
 
@@ -307,7 +369,7 @@ class Site:
     要读盘、要算，只在后台线程里用；挑过的再问不读盘。没有资料、没有地形抛 LookupError。"""
 
     def __init__(self, region):
-        from src.kibo import game_data, snap, susu, teleport
+        from src.kibo import game_data, snap
         from src.tasks.KiboRouteTask import KiboRouteTask
         book, data = hunt_plan.load(region), game_data.load(region)
         if book is None or data is None:
@@ -315,9 +377,9 @@ class Site:
         asked, light = SimpleNamespace(), replace(data, ground=None, surface=None, flags=None, solids=None)        # light：只拿来换算坐标
         asked._boss_points = partial(KiboRouteTask._boss_points, asked)
         self.region, self.spots, self.made = region, hunt_plan.with_stands(book.spots, snap.table_for(region), data), {}
-        self.bosses, self.shut = _bosses(asked, region, light), no_landing(asked, region, light)
+        self.bosses, self.shut = _bosses(asked, region, light), no_landing(asked, region, light, dens=True)
         self.crowd = tuple(at for s in self.spots for at in s.stands or ((s.x, s.z, None),))
-        self.ports = tuple(light.world(*at) for at in teleport.transfers(susu.load(), region))
+        self.ports = _ports(region, light.world)
 
     def fit(self, spots):
         """并好的这几处，各自挑好落点。地形这会儿拿不到的，那几处原样还回来。"""
@@ -326,8 +388,8 @@ class Site:
         fresh = [spot for spot in spots if key(spot) not in self.made]
         data = game_data.load(self.region) if fresh else None
         for spot in fresh if data is not None else ():
-            one, = hunt_plan.with_ground([spot], data, shut=self.shut, others=self.crowd, ports=self.ports)
-            self.made[key(spot)] = dict(land=one.land, rough=one.rough, cave=one.cave, station=one.station)
+            one, = hunt_plan.with_ground([spot], data, shut=self.shut, others=self.crowd, ports=self.ports, near=hunt_plan.BESIDE_M)
+            self.made[key(spot)] = dict(land=one.land, rough=one.rough, cave=one.cave, station=one.station, den=one.den)
             time.sleep(.001)                        # 一整张图要挑几百处，让界面线程有空画
         return [replace(spot, **self.made.get(key(spot), {})) for spot in spots]
 
@@ -349,7 +411,7 @@ def _site(region, mark, learned):
 
 def plan_for(task, order, nav, state):
     """单子 → (计划, 这张图上往哪落)。缺资料、一处都不能去时抛 ValueError。"""
-    from src.kibo import snap, susu, teleport
+    from src.kibo import snap
     region = order.region
     source, book, rates = getattr(nav, "exact_source", None), hunt_plan.load(region), hunt_plan.load_rates()
     ground = source(region) if source else None         # 没开贴地飞行的时候连问法都没有
@@ -360,7 +422,7 @@ def plan_for(task, order, nav, state):
     if rates is None:
         raise ValueError("本机没有特殊奇波的概率资料，算不出打哪里划算。")
     data = ground.data
-    bosses, shut = _bosses(task, region, data), no_landing(task, region, data)
+    bosses, shut = _bosses(task, region, data), no_landing(task, region, data, dens=True)
     level = team_level() if order.low is None else None        # 用户自己选了档位的，不为多出几只往高调
     whole = hunt_plan.with_stands(book.spots, snap.table_for(region), data)
     where = [(at, _codes(s) - set(order.kinds)) for s in whole for at in s.stands or ((s.x, s.z, None),)]
@@ -369,14 +431,17 @@ def plan_for(task, order, nav, state):
                   for at in s.stands or ((s.x, s.z, None),))
     mine = _merged(whole, order.lines)
     skip = [s for s in mine if order.sites and s.site not in order.sites]                   # 不去的那几群不用算落点，留着是为了说清楚为什么
-    ports = tuple(data.world(*at) for at in teleport.transfers(susu.load(), region))
-    spots = hunt_plan.with_ground([s for s in mine if s not in skip], data, shut=shut, others=crowd, ports=ports, ground=ground) + skip
+    ports = _ports(region, data.world)
+    spots = hunt_plan.with_ground([s for s in mine if s not in skip], data, shut=shut, others=crowd, ports=ports, ground=ground, strangers=others, near=hunt_plan.BESIDE_M) + skip
+    times = leg_times.Book(region)
+    real = times.known()
+    spots = [replace(s, timed=tuple((a, seconds) for (a, b), seconds in real.items() if b == s.key)) for s in spots] if real else spots
     here = state()
     want = hunt_plan.Want(order.kinds, tier=_lowest(order.low, order.tiers), max_level=cap(), lines=order.lines, sites=order.sites)
     start = data.world(here.x, here.y) if here.located and here.region == region else None
     plan = hunt_plan.build(spots, want, rates, region=region, start=start, keep_out=bosses, avoid=shut, most=order.most, gates=book.gates, climb=order.tiers,
                            easy=level, swept=_swept_today(), pure=not order.sites, elsewhere=_places(order.lines, region, order.low, order.sites, order.tiers))
-    return replace(plan.whole(), others=others), Land(data, shut, crowd, others, usual, ports, ground)
+    return replace(plan.whole(), others=others), Land(data, shut, crowd, others, usual, ports, ground, times)
 
 
 def _codes(spot):
@@ -495,7 +560,7 @@ def run(task, order, nav, state, fly):
             rounds = loop.run["rounds"]
             while (wait := loop.step()) is not None:
                 task._stall.beat()
-                if why := only_runs(getattr(task, "_game_lang", None)):       # 开头没认出来、半路才认出是外服：读等级、开打都过不去，别再飞了
+                if why := server_trial.why(task, "hunt"):       # 开头没认出来、半路才认出是外服：读等级、开打都过不去，别再飞了
                     raise BackfillEnd(why)
                 if loop.run["rounds"] > rounds:
                     rounds = loop.run["rounds"]
@@ -727,11 +792,28 @@ class RouteHands(_Hands):
 
 class HuntPort:
     """hunt_loop.Port 的每一样，写在 docs/spec/hunt.md 的表里。看不清的一律填「?」或 None，绝不能填成没有。"""
-    ring = hunt_plan.LAND_NEAR_M, hunt_plan.LAND_FAR_M           # 落在离它们多近到多远
+    ring = hunt_plan.BESIDE_M, hunt_plan.LAND_FAR_M              # 落在离它们多近到多远
     plain, sparing = None, True                                  # 用户的设置（每次现问）；要不要给低的那一档留一张卡，见 _card_rules
+    makes_up = True                                              # 这一圈里没打够的几处，转完以前再去一回（hunt_loop.MAKE_UP）
+
+    @property
+    def soon(self):
+        """来的路上小地图一路看清了没有特殊奇波、眼前的落地时就在：不用再干等两秒才开打（play.Play._eased 同一条规矩）。"""
+        fight = self.fight
+        return fight is not None and bool(fight.scouted and fight._eased(fight.seen_t))          # 不看 peace：它只在 scout() 里面那一下是真，流程来问的时候早放下了
+
+    scouted = False                                              # 飞过来的一路上小地图都看着，这一群旁边没有特殊奇波（play.SCOUT）
+    who, to_fight = 0, False                                     # 几号位上场打；这一程是不是去打一群的：去抓特殊奇波的端口（route_catch）没有这两样，照这里的，骑着不换人
     lied = None                                                  # 小地图箭头被走过的路推翻的时候指着几度。没推翻过、又信得过了是 None
+    # 下面几样 __init__ 里另有说明。写在这里，是因为路上去抓、清掉缠上来的那两种端口（RoutePort、ClearPort）不走那个 __init__
+    along, along_at, no_pet = False, -math.inf, 0
+    nebula, called_at, peeks, bonds = None, -math.inf, 0, ()                # 上场的那位带着的是不是星云伊欧，不知道是 None；打着的时候最近一回看它在不在外面；还能为这个看几回编队页；编队页上三位各带着谁
+    up, swapped_at, raised = (0, -math.inf), -math.inf, False
+    cleared, parted = (-math.inf, None), (None, -math.inf)
+    fallen, whose, patch, stood, quiet_at, quiet_seen, eyed_s, waited, spotted = (), (), None, None, None, -math.inf, 0., False, None
     trail = ()                                                   # 一直往前走着的这一小段路，人都在哪：(时刻, 在哪, 镜头转过几度)。转过大弯、横着走过就从头记
     last_on = "", -math.inf                                      # 最近一次认出人在哪张图上、什么时候
+    dens = True                                                  # 去不去飞得进去的山洞里
     no_ride = None                                               # 这一趟在哪几处没召出坐骑。空着的（跑图路上去抓的那个端口）召不出来不挪，照跑图的老办法
 
     def __init__(self, task, nav, state, fly, plan, land, *, order, record, told=lambda: False, level=None, hands=None, wings=None,
@@ -741,9 +823,20 @@ class HuntPort:
         self.order, self.record, self.told, self.level, self.clock, self.purse = order, record, told, level, clock, self._lend(purse)
         self.hands, self.senses, self.marks = hands or RouteHands(task, record), senses or Senses(), marks or KiboMarks.shared()
         self.wings, self.arms = wings or self._wings, arms          # 队里谁够得着远处，一趟一份
+        if isinstance(getattr(nav, "direction", None), MotionDirection):
+            nav.direction.keen = True               # 飞的时候镜头朝哪边也看小地图那块扇形。别的功能还是老样子
         self.loop = self.job = self.fatal = None
         self.zero = time.time() - clock()       # 流程要的是能换算成日期的秒数，又不能跟着系统改时间跳
+        self.along, self.along_at, self.no_pet = False, -math.inf, 0             # 自己的奇波跟在身边没有、什么时候看的；连着几回召不出来
+        self.up, self.swapped_at = (0, -math.inf), -math.inf        # 几号位在场、什么时候知道的（time.monotonic）；最近一回骑着换人是什么时候
+        self.raised = False                                         # 镜头抬高了没有：下坐骑以后抬一回，骑上去就放平了
+        self.cleared = -math.inf, None                              # 最近一回飞过来、一路看清了没有特殊奇波：什么时候、落在哪
+        self.parted = None, -math.inf                               # 上一场收手的时候镜头朝哪边、什么时候
         self.quick = self.fight = None                              # 快手和这一场，只在要打的时候有
+        self.quiet_at = None                                        # 从什么时候起一直没看到特殊奇波
+        self.no_skim = ""                                           # 上一回为什么没贴着地骑，记一笔
+        self.stop_key = None                                        # 上一处走成了的是哪一处：接着去下一处的，记得下从哪来
+        self.patch = None                                           # 这一场周围那一片的碰撞网格，打着的时候走路照它绕
         self._know(order.kinds)
         self.number = self.room = 0                                 # 第几场；这一处有几个刷新点，数到打倒几只不会比它多（够数以后又找到的另算）
         self.seen_t = self.ui_at = self.got_at = -math.inf
@@ -756,7 +849,11 @@ class HuntPort:
         self.off_at = self.blow_at = -math.inf                      # 上一次自己下坐骑、挥最后一刀是几时
         self.aim = self.stood = None                                # 还没转过的时候镜头朝哪边；落地时人在哪
         self.who, self.picks = max(0, order.who), 2 * (order.who == AUTO)           # 几号位上场打，0 是谁在场谁打；自动挑的还能看几回编队页，挑好了就不再看
+        self.undressed = 2 * (order.dress and order.who != HERE and getattr(task, "_game_lang", "") not in servers.NAMES)       # 编队还没换好的，还能试几回。点了「谁在场谁打」的不换；外服那几页的字没核对过，也不换
+        self.unrobed = ""                                           # 收尾时编队没换回去，是为什么
+        self.nebula, self.called_at, self.peeks = None, -math.inf, 2 * (order.who > 0)          # 点名几号位上的不用挑人，可也要知道她带着谁
         self.no_ride = []
+        self.fallen, self.whose = [], ()                             # 在挨着的那一群跟前打倒的：(什么时候, 那一群的键)；这一场的刷新点依次是哪一群的
         self.aim_at = -math.inf                                     # 上面那个方向是什么时候记的
 
     def _know(self, kinds=()):
@@ -849,11 +946,33 @@ class HuntPort:
             self.said.append(tuple(mine["place"]))      # 流程接手了才算说过：正忙着别的、还在等回答时看到的，不能就这么漏掉
         if not keen:
             self._put_down()
-        look, frame = self._close_up() if keen else self._glance()
+        if self.loop.phase == "rest":               # 在原地等重生：等下冒出来的都是新的，来路看清了的那句话不作数。最可能出特殊奇波的正是这一批
+            self.scouted, self.cleared, self.waited = False, (-math.inf, None), True
+        elif self.waited:
+            self.waited = False
+            if self.loop.phase == "watch" and self.quick is None and EYE_MORE_S and ALONG and self.no_pet < NO_PET:          # 等完了：从这时起站着再看满六秒，没有特殊奇波才带着自己的奇波打。反正到早了；不带的话，飞得高的够不着就放过了（20261230_013127 第 28、29 场）
+                self.scouted = self._eye_up(SCOUT_S, SCOUT_S + 2.)
+                self.cleared = (self.clock(), self._here()) if self.scouted else self.cleared
+        if self.spotted is not None:                # 刚才站着看的时候像是有一只：就拿那一眼当这一眼交给流程，不然一拿起快手又从头看，标记灭了就没人知道
+            (look, frame), self.spotted, self.scouted, self.cleared = self.spotted, None, False, (-math.inf, None)
+            look = replace(look, frame=self.clock() + self.zero)
+        else:
+            look, frame = self._close_up() if keen else self._glance()
         if look.found:
             self._note_special()
         self.record.look(self.loop.phase, look, frame)
+        self._stood_clear(look)
+        if self.loop.phase == "rest" and look.clear and not self.loop.held and self.clock() - self.along_at >= CALL_S and self.state().mounted is False and self._loyal():          # 站着等重生的时候也看一眼它在不在外面
+            self._pet_ready()
         return look
+
+    def _stood_clear(self, look):
+        """还没飞过、还没打过，站着一眼一眼看，小地图六秒没有特殊奇波：和飞过来一路看清了一样算（_seen_on_foot）。头一处走过去就到的，以前当没看清，先收好奇波、等两秒、锁着石头后面那只不敢打（20261229_175359）。"""
+        quiet, now = not (look.minimap or look.guide or look.head or look.found) and look.minimap is not None, self.clock()
+        near, self.quiet_seen = now - self.quiet_seen <= 2.5, now          # 两眼隔得久（中间开了大地图）的从头数
+        self.quiet_at = (self.quiet_at if near and self.quiet_at else now) if quiet else None
+        if self.number == 0 and quiet and self.loop.phase != "rest" and self.clock() - self.quiet_at >= SCOUT_S and (here := self._here()) is not None:
+            self.cleared = self.clock(), here
 
     def strike(self):
         if self.fight is not None:                  # 黑了一阵刚收起快手、战斗界面又回来了的那一眼，手里没有东西
@@ -994,6 +1113,7 @@ class HuntPort:
         """开大地图读档位、换档位。先把快手收起来、站住。"""
         from src.tasks.KiboRouteTask import KiboRouteTask
         self._put_down()
+        self.quiet_at, self.cleared = None, (-math.inf, None)         # 调完等级，冒出来的是另一批
         self.task._hold_forward(False)
         outer = getattr(vars(self.task).get("_standing"), "key", "")
         outer = "" if outer == "busy" else outer    # 那是看门狗说上一步太久，不是在等的，不用还
@@ -1015,18 +1135,181 @@ class HuntPort:
         return False
 
     def _go(self, place, spot=""):
-        """去一群旁边，或者一只特殊奇波旁边：飞过去、落下来、下坐骑、站稳，自己的奇波收好。已经站在旁边就不飞。"""
+        """去一群旁边，或者一只特殊奇波旁边：飞过去、落下来、下坐骑、站稳。已经站在旁边就不飞。
+        去特殊奇波旁边的，自己的奇波收好；去打一群的照 _pet_ready：一律先收，带着打的那只一落地就让它收走了，接着再按召出，游戏又不理（20261229_154854）。"""
         if spot:
+            self._dress()
             self._pick()
+        began, before, self.stop_key, waited = self.clock(), self.stop_key, None, self.rested()
         why = self._beside(place, spot)
+        if spot and not why:                        # 走成了一程：记下花了几秒，下回排路线用
+            self.stop_key = spot
+            if before and self.land.times is not None:
+                self.land.times.add(before, spot, self.clock() - began - (self.rested() - waited))          # 他切走、停着等的不算
         self._renew()                               # 飞的那一程自己等过他了，不再当成又切走一回
-        why = why or ("" if self._kibo_in() else KIBO_OUT)
+        if spot and not why and not self.scouted and self.spotted is None and self.loop.run["due"].get(spot, 0.) <= self.now():          # 头一处就在旁边、跑几步就到的，路上没看够：站着看满再打。还要等重生的，等完了再看（_look）
+            self.scouted = self._eye_up(SCOUT_S, SCOUT_S + 2.)
+            self.cleared = (self.clock(), self._here()) if self.scouted else self.cleared
+        why = why or ("" if (self._pet_ready() if spot else self._kibo_in()) else KIBO_OUT)
         if spot and not why:                        # 出发的时候骑着的，落了地再看：在空中打不开编队页
             self._pick()
-        return Result(not why, "far" if self.apart and not why else None, why)
+        return Result(not why, DEN if why and self._no_way(place) else "far" if self.apart and not why else None, why)
+
+    def _no_way(self, place):
+        """那里在山洞里，这一趟接连几回都没飞成，不再去了。"""
+        from src.tasks import cave_hands
+        return (cave := self._den(place)) is not None and bool(cave_hands.given_up(self.task, cave))
+
+    def _dress(self):
+        """开跑前替他换编队（outfit.Wardrobe.dress），一趟一回。没换成的说一声为什么，照他现在的队伍打；挑好的那一位一整趟都用她。"""
+        if not self.undressed:
+            return
+        if not consent.given(*DRESSING):            # 开跑以后才收回的
+            self.undressed = 0
+            return
+        if self.number == 0 and self.state().mounted is True and self.off_at == -math.inf:
+            self._hop_off(self.wings(), ())         # 骑着的打不开编队页。没下来就等到了头一处再换
+        if not self._afoot():
+            return
+        began, self.undressed, who = self.clock(), self.undressed - 1, account.proven()
+        facts = battle_data.load()
+        owned = {one.id: one for one in roster.load(facts).characters} if facts else {}
+        self._card("正在做", "看看编队，换上打得远的")
+        self._put_down()
+        self.task._hold_forward(False)
+        got, why, robe = None, "", self._wardrobe(partial(self._dress_on, who, self._go_on))
+        try:
+            if not who:                             # 只当还是上次那个号的，记记录可以将就，动编队不行
+                raise outfit.Astray("这一回没认出是哪个游戏号")
+            if not self._kibo_in():                 # 自己的奇波先收回来，亲眼看到收好了：换了一只，原来那只还在外面的话说不清
+                raise outfit.Astray("自己的奇波收不回来")
+            got = robe.dress(owned, facts, FAR_HEROES | GUNNERS, fixed=self.order.who - 1 if self.order.who > 0 else None)
+        except ENOUGH:                              # 号被挤下来、任务停了：账已经记着，一下都不再点
+            raise
+        except work.Away:
+            self.undressed += 1                     # 换到一半他切走了：回来先照账换回去，再从头换
+            raise
+        except work.Halted as halt:
+            if _paused(self.task) or self.loop.held:
+                self.undressed += 1
+                if not _paused(self.task) and not self.loop.hasty:          # 他点了停止：退出编队，好接着收尾
+                    robe.go_on = self._let_finish
+                    with suppress(outfit.Astray, work.Halted):
+                        robe.leave()
+                raise
+            why = str(halt).rstrip("。")
+        except Exception as error:
+            if not isinstance(error, outfit.Astray):
+                logger.warning("换编队出错了", exc_info=True)
+            why = str(error).rstrip("。") or "软件出了错"
+        finally:
+            self.off_at += self.clock() - began     # 开着那一页的时候人没动
+            self.along, self.along_at, self.no_pet = False, -math.inf, 0           # 换没换成都重新看它在不在外面
+        robe.go_on = self._go_on                    # 剩下的只是退出来，不用再问同意
+        if got is None:
+            self.unrobed = why
+            if not consent.given(*DRESSING):        # 做到一半收回的：不再换，也不替他换回去，账留着，结束那句里说
+                self.undressed = 0
+        self._shut_pages(robe)
+        if got is None:
+            self.record.say(f"换编队：{why}")
+            if not self.undressed:
+                self._hint("dress", f"编队没换成（{why}），照现在的队伍打。")
+            return
+        self.undressed, self.nebula = 0, got.get("nebula")
+        if self.order.who == AUTO:
+            self.who, self.picks = got["slot"], 0
+        if self.arms is not None:
+            self.arms.know({k: one["id"] in FAR_HEROES | GUNNERS for k, one in enumerate(got["team"], 1) if one})
+        name = got["team"][got["slot"] - 1]["name"]
+        self._hint("dress", f"这一趟用 {got['slot']} 号位的{name}打。" + ("换好了：" + "；".join(got["changed"]) + "。打完替你换回去。" if got["changed"] else "她已经带着星云伊欧，编队没动。"))
+
+    def _wardrobe(self, go_on=lambda: None):
+        from src.kibo.growth import read
+        return outfit.Wardrobe(self.hands, read._local(), say=lambda text: self._card("正在做", text), who=account.proven() or account.at().tag, go_on=go_on)
+
+    def _dress_on(self, who, go_on):
+        """换编队、换回去的每一下以前都问一次：收回了同意的、开着那一页的时候掉线重新登进去的，马上停手。who 是动手的时候认准的那个号。"""
+        go_on()
+        if not consent.given(*DRESSING):
+            raise work.Halted(DRESS_BACK)
+        if account.proven() != who:
+            raise work.Halted(DRESS_WHOSE)
+
+    def _let_finish(self):
+        """收尾时一步一问：点过一回停止的照样做完；又点了一回、按了暂停、手用不了了，就停。"""
+        if _paused(self.task) or self.loop.hasty:
+            raise work.Halted(PAUSED if _paused(self.task) else "你按了停止")
+
+    def _shut_pages(self, robe):
+        """关掉编队，回到能走动的画面。关不掉的往外抛 Halted，请他来看一眼。"""
+        shut = lambda: work.go(robe.hands, (*WORLD, "battle", "boss_battle"))
+        try:
+            robe.leave()
+        except outfit.Astray as error:
+            logger.info("没退回编队的总览：%s", error)
+        try:
+            shut()
+        except (*ENOUGH, work.Away):
+            raise
+        except work.Halted as halt:
+            logger.info("编队页关了一回没认出来：%s", halt)
+            self.hands.sleep(1.)
+            shut()
+
+    def owes(self):
+        """收尾时要不要把编队换回去：这张单子要换编队、点过头，是哪个号认得准（半路掉线重进过的，要重新认准），而且账上真的欠着。"""
+        if not self.order.dress or not consent.given(*DRESSING) or not account.proven():
+            return False
+        try:
+            return bool(self._wardrobe().owed()[0])
+        except outfit.Astray as error:
+            logger.info("编队的账：%s", error)
+            return False
+
+    def _undress(self):
+        """收尾：编队换回开跑前的样子。换不回去的说为什么，账留着，下一趟再还。"""
+        if not self.owes():
+            return Result(True)
+        robe, self.unrobed = self._wardrobe(partial(self._dress_on, account.proven(), self._let_finish)), "停在半路了"
+        self._put_down()
+        self.task._hold_forward(False)
+        why = self._hop_off(self.wings(), (), self._let_finish) if self.state().mounted is True and self.off_at == -math.inf else ""
+        if why := why or ("" if self._kibo_in() else "自己的奇波收不回来"):
+            self.unrobed = why
+            return Result(False, note=why)
+        try:
+            said = robe.undress()
+        except (outfit.Astray, work.Halted) as error:
+            if not isinstance(error, outfit.Astray) and str(error) not in (DRESS_BACK, DRESS_WHOSE):
+                raise
+            self.unrobed, robe.go_on = str(error).rstrip("。"), self._let_finish          # 换到一半他收回了同意、重新登进去过的：只退出来，账留着
+            self._shut_pages(robe)
+            return Result(False, note=self.unrobed)
+        robe.go_on = self._let_finish
+        self._shut_pages(robe)
+        self.unrobed = ""
+        self.record.say(said)
+        self._log(f"打群落：{said}", False)
+        return Result(True)
+
+    def owed(self):
+        """结束时那句话后面要不要接一句：编队还欠着没换回去，原来是什么样。没欠的是空串。"""
+        try:
+            was, _ = self._wardrobe().owed()
+        except Exception as error:
+            return f"{str(error).rstrip('。')}。" if isinstance(error, outfit.Astray) else ""
+        if not was:
+            return ""
+        how = "下次开跑先替你换回去" if self.order.dress and consent.given(*DRESSING) else "想让软件换回去，打开「开跑前替我换编队」再打一回"
+        return f"编队没换回去{f'（{self.unrobed}）' if self.unrobed else ''}，开跑前是：{was}。{how}，等不及就自己换一下。"
 
     def _pick(self):
         """单子写着自动的：站在地上时看一眼编队页，从队里三个人里挑一个，一整趟都用她。认不准就谁在场谁打，不瞎换。"""
+        if not self.picks and self.peeks and self.nebula is None and self.who and self._afoot():          # 人是他点的，或者换编队没换成：只看她带着谁
+            self.peeks -= 1
+            self._bonded(self._members()[0])
+            return
         if not self.picks or not self._afoot():
             return
         facts = battle_data.load()
@@ -1047,12 +1330,20 @@ class HuntPort:
             raise
         finally:
             self.off_at += self.clock() - began     # 开着那一页的时候人没动、镜头没转：刚落地记的那几样照样作数
+        if members and self.arms is not None:
+            self.arms.know({k: id in FAR_HEROES | GUNNERS for k, (id, *_) in enumerate(members, 1)})
         slot, said = strongest(members, owned, facts) if members else (0, why)
         if members or not self.picks:
             self.picks, self.who = 0, slot
+            self._bonded(members)
             self._hint("who", f"谁上场打：这一趟用 {said}。" if slot else f"谁上场打：{said}，挑不出来，这一趟谁在场谁打。")
         else:
             self.record.say(f"没认清队里是谁：{said}")
+
+    def _bonded(self, members):
+        """上场的那位带着的是不是星云伊欧。看的是刚才那一眼编队页（_members）记下的。"""
+        if members and 0 < self.who <= len(self.bonds):
+            self.nebula = outfit.is_nebula(self.bonds[self.who - 1])
 
     def _members(self):
         """编队页上一到三号位各是谁：([(编号, 名字, 几级)], 没认清的缘故)。三个都认得、连着两眼一样才算。看完关掉那一页，关不掉的往外抛 Halted。
@@ -1071,6 +1362,7 @@ class HuntPort:
                 if len(now) == 3 and now == last:
                     if all(now):                    # 读页面那边的编号是文字，名单里的是数字（20261225_164844：三个都在名单里，却说没有）
                         found = tuple((int(one["hero"]["id"]), one["hero"]["name"], one["hero"]["level"]) for one in page["members"])
+                    self.bonds = [(one["kibo"] or {}).get("name") for one in page["members"]]
                     self.picks = 0                  # 看清了，再看也一样：主角改过名字，认不出来
                     break
                 last = now
@@ -1094,55 +1386,466 @@ class HuntPort:
     def _beside(self, place, spot):
         """到了旁边返回空串，没到返回为什么。旁边没有平地、只能停在远处的，记在 apart。"""
         self._put_down()
-        self.apart = False
+        self.apart, self.no_skim = False, ""
         group = next((s for s in self.plan.spots if s.key == spot), None)
+        self.to_fight = group is not None
         stands = self._stands(group) if group else ((*place[:2], None),)
-        here = self._here()
+        standing = group is not None and ON_FOOT and self.off_at > -math.inf          # 下了坐骑以后没再骑过：定位那边还说骑着、说不准，也当站着
+        here = self._at() if standing else self._here()
+        for _ in range(FIND_TRIES if standing else 0):          # 刚打完、刚转过镜头，定位断了一眼：等它认出来。以前当场改成飞，十五米远的一处飞了十七秒，四十米的飞了三十二秒（20261229_171455 第 3、22 场）
+            if here is not None:
+                break
+            self.wings().sleep(SETTLE_S)
+            here = self._at()
+        rode = False
+        if group is not None and here is not None and not self._strolls(here, stands) and (low := self._skim_way(here, stands)):
+            self.eyed_s, began = 0., self.clock()
+            why, rode = self._skim(here, low), True
+            self.record.row(skim=round(float(low[1][-1]), 1), points=len(low[0]), took=round(self.clock() - began, 1), note=why)
+            if why in STOPS:
+                return why
+            here = self._here()
+            if not why:
+                self._seen_on_foot(here, self.eyed_s)
+                return ""
+            stands = self._stands(group)
+        if group is not None and here is not None and not vars(self.task).get("_backfill_relocate") and not self._strolls(here, stands) and (way := self._on_foot(here, stands)):
+            self.eyed_s, began = 0., self.clock()
+            why = self._run_to(way)
+            self.record.row(ran=round(foot_lane.length(here, way), 1), points=len(way), took=round(self.clock() - began, 1), note=why)
+            if why in STOPS:
+                return why
+            here = self._here()
+            if not why:
+                self._seen_on_foot(here, self.eyed_s)
+                return ""
+        if group is not None:
+            self.record.row(no_skim="认不出自己在哪" if here is None else self.no_skim or "离得近")
+        if group is not None and (by := self._port_in(here, stands, PORT_RIDE and not rode)) is not None:
+            self.eyed_s = 0.                        # 开地图、加载的那十几秒不算在看。要先清再走：以前写在一行里，走那几步看的全让它清掉了，传送过来的从来没算看清过
+            why = self._from_port(by, stands)
+            if why in STOPS:
+                return why
+            if not why:
+                self.scouted = self._bare_of_specials() and (self.eyed_s >= SCOUT_S or self._eye_up(max(1., SCOUT_S - self.eyed_s), EYE_MORE_S))
+                self.cleared = (self.clock(), self._here()) if self.scouted else self.cleared
+                return ""
+            here = self._here()
         if here is not None and (self._strolls(here, stands) if group else min(dist(here, at[:2]) for at in stands) <= CLOSE_M):
+            if group is not None:
+                self._seen_on_foot(here)
             return ""
         if group is None:
-            place, _ = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd)
+            place, _ = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, roof=self._roof(stands[0]))
             if place is None and self.order.special != "capture":        # 只是停在旁边叫人来，不用走到它跟前：远一点也比把人丢在几百米外强。自己抓的要走过去，照旧交给用户
                 place, _ = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, far=WIDE_M, walk=False)
                 self.apart = place is not None and dist(place, stands[0][:2]) > hunt_plan.LAND_FAR_M
             if place is None:
                 return "它旁边没有能落脚的平地，请你自己过去"
-        self.sentry = self.senses.watch(self.told, keep=False)
+        elif NEAR_SIDE:
+            place = self._near_side(place, stands)
+        self.sentry, began = self.senses.watch(self.told, keep=False), self.clock()
         why = self._fly(place, "第 {}/{} 处「{}」".format(*self.loop.at, group.name) if group else "特殊奇波旁边")
-        return why or self._land(place, stands)
+        why = why or self._land(place, stands)
+        self.scouted = not why and group is not None and self.clock() - began >= SCOUT_S and self._bare_of_specials()
+        if self.scouted:
+            self.cleared = self.clock(), self._at() or tuple(place[:2])
+        return why
+
+    def _eye_up(self, need, most):
+        """传送过来、走了几步就到了的，等完重生的，小地图还没看够：站着一眼一眼看，接连 need 秒都看清了没有特殊奇波，返回真；最多看 most 秒。
+        放哨的三样信号每一眼都看：有一只的，那一眼留给流程（spotted），在打架、不在大世界的，当场算没看清；糊了一眼、不知道自己在哪、隔得久的从头数。
+        以前都当成没看清，先把自己的奇波收好再打；人够不着天上的，山洞里头四处，蝙蝠飞得高一点就放过了，三分钟只打了五只，带上以后那一处九秒打完（20261230_010312 第 8–12 场）。"""
+        since = last = None
+        until = self.clock() + most
+        while EYE_MORE_S and ALONG and self.no_pet < NO_PET and self._bare_of_specials() and not (_paused(self.task) or self.loop.held):
+            (look, frame), now = self._glance(), self.clock()
+            if look.found:
+                self.spotted = look, frame
+            if look.found or look.fighting or look.scene != "world" or look.targets:
+                return False
+            sure = look.clear and look.fighting is not None and self._at() is not None          # 不知道自己在哪的，小地图上有没有也说不准
+            need = need if sure else SCOUT_S        # 糊过的，路上看的也不作数了，从头看满
+            since = None if not sure else now if since is None or last is None or now - last > 1. else since
+            last = now
+            if since is not None and now - since >= need:
+                return True
+            if now >= until:
+                break
+            self.wings().sleep(.1)
+        return False
+
+    def _seen_on_foot(self, here, took=0.):
+        """没飞、跑过来的：刚才飞过来的那一程离这里不远、一路看清了没有特殊奇波，这里就也算看清了。
+        贴着地骑、跑了 took 秒的，够久了和飞过来的一样算：小地图一样一路看着。以前骑一百多米过来的当成没看过，落地又从头等两秒，后面几处全跟着等（20261229_194224 第 3–6 场）。"""
+        if took >= SCOUT_S and here is not None and self._bare_of_specials():
+            self.cleared = self.clock(), here
+        when, where = self.cleared
+        self.scouted = here is not None and where is not None and self.clock() - when < SEEN_CLEAR_S and dist(here, where) < SEEN_CLEAR_M and self._bare_of_specials()
+
+    def _bare_of_specials(self):
+        """这一阵小地图上一只特殊奇波都没有：看准了位置的没有，只在边上看到方向的（离人 43 到 100 米）也没有。"""
+        if self._near(self._today() or ()) is not None:
+            return False
+        now = self.marks.clock()
+        return not any(now - mark["last"] <= SEEN_S for mark in self.marks.marks(self.plan.region, include_suspect=True) or ())
+
+    def _on_foot(self, here, stands):
+        """从 here 绕几步跑到最近的一只那里依次经过哪几个点；太远、跑不过去、要飞进洞的是空的。"""
+        goal = min((tuple(at[:2]) for at in stands), key=lambda at: dist(here, at))
+        den = self._den(goal) if ON_FOOT else None
+        most = hunt_plan.RUN_FAR_M if den is None else hunt_plan.DEN_FAR_M
+        if not ON_FOOT or dist(here, goal) > most or den is not None and self._den(here) is not den:
+            return ()
+        return foot_lane.lane(self.data, here, goal, shut=None if den is not None else self.land.shut, avoid=() if den is None else hunt_plan.den_off(self.data, den), most=most)
+
+    def _port_in(self, here, stands, ride=False):
+        """先传送、落了地跑过去就行的（ride：贴着地骑过去也行，平常的传送点也看），返回那个传送点，不值得的是 None。洞里的：直着走不到、也绕不过去，就点首领图标进去。"""
+        goal = min((tuple(at[:2]) for at in stands), key=lambda at: 0. if here is None else dist(here, at))
+        den, tried = self._den(goal), vars(self.task).setdefault("_cave_no_port", set())
+        if not ON_FOOT:
+            return None
+        if den is not None:
+            if den.boss_port is None or {den.name, den.boss_port.name} & tried or here is not None and self._den(here) is den and self._strolls(here, stands):
+                return None
+            return SimpleNamespace(point=den.boss_port, waypoint=Waypoint(*den.boss_port.land), scan=False)
+        by = self._boss_port(goal)
+        if by is None and ride and (at := self._nearest_port(goal)) is not None:          # 平常的传送点：不给 waypoint，由 _transfer 照坐标认
+            by = SimpleNamespace(point=SimpleNamespace(name=f"{at[0]:.0f},{at[1]:.0f}", land=self.data.pixel(*at)), waypoint=None, scan=False)
+        if by is None or by.point.name in tried:
+            return None
+        land, pace = tuple(self.data.world(*by.point.land)), self.plan.pace
+        if way := self._on_foot(land, stands):
+            run = foot_lane.length(land, way) / hunt_plan.DASH_MPS + hunt_plan.TURN_S
+        elif ride and (low := self._skim_way(land, stands)):              # 跑不到的，贴着地骑得到也行：飞一程要升到半空再降下来，慢十几秒（20261229_183808 去 319 飞了五十秒，传送加骑过去估三十一秒）
+            run = hunt_plan.SKIM_S + float(low[1][-1]) / hunt_plan.SKIM_MPS
+        else:
+            return None
+        climb = lambda at: hunt_plan.climb(self.land.ground, at, goal) if self.land.ground else 0.
+        fly = math.inf if here is None or not self._direct(goal) else pace.hop_s + dist(here, goal) / pace.fly_mps + climb(here)
+        if by.waypoint is None:                 # 要是本来也是先传送到这里再飞的，比的是落地以后那一段
+            fly = min(fly, pace.station_s + pace.hop_s + dist(land, goal) / pace.fly_mps + climb(land))
+        return by if pace.station_s + run < fly + PORT_SPARE_S * (by.waypoint is None) else None
+
+    def _from_port(self, by, stands):
+        """传送到 by，站着，跑到最近的一只那里。没成返回为什么：传送不过去的这一趟不再试，跑不过去的照旧飞。"""
+        from src.kibo.route import Route
+        from src.tasks.KiboRouteTask import SwitchedAway
+        task, began = self.task, self.clock()
+        self._put_down()
+        task.info_set("进度", "第 {}/{} 处「{}」，传送过去再跑几步".format(*self.loop.at, self.loop.spot.name))
+        try:
+            with self._watching() as cut:
+                route = Route("打群落", self.plan.region, [Waypoint(*by.point.land, scan=False)], replay=True)
+                task._transfer(route, self.state, force=True, **({} if getattr(by, "waypoint", by) is None else {"station": by}))
+            task._finish_transfer_timing(self.state)
+        except LaunchPaused:
+            raise
+        except (RuntimeError, *TROUBLE) as error:
+            if cut:
+                return cut[0]
+            if _paused(task) or self.loop.held:             # 他按了暂停、停止：别接着去飞
+                return PAUSED if _paused(task) else "你按了停止"
+            if not isinstance(error, SwitchedAway):         # 他切走了的，不是这个传送点不行
+                vars(task).setdefault("_cave_no_port", set()).add(by.point.name)
+            return str(error) or "没能传送过去"
+        if _paused(task) or self.loop.held:                 # 传送到一半按了暂停、停止：落了地一下都不再按
+            return PAUSED if _paused(task) else "你按了停止"
+        if self.wings().riding() is True and (why := self._hop_off(self.wings(), ())):          # 传送以前骑着的，传送完还骑着（20261229_165959：对着眼前干等四十五秒，后面几处全跟着没打）
+            return why
+        self.off_at, self.raised = self.clock(), False                  # 落了地，站着；传送一回，镜头又是平常那么低
+        if FIRST_UP and self.who and self.along and self._on_field() != self.who:         # 站着换人会甩一招：只在一路看清了没有特殊奇波、带着自己的奇波的时候
+            self.task._tap(play.key_for(f"swap{self.who}"), .08)
+            self.up, self.swapped_at = (self.who, time.monotonic()), self.clock()          # 传送以前可能正轮着别人扫图：趁跑过去就换好。以前到了跟前才换，站着三秒多（20261229_173646 第 2 场）
+        here = self._here()
+        way = here and self._on_foot(here, stands)
+        low = None if way or here is None or not PORT_RIDE else self._skim_way(here, stands)
+        self.record.row(ported=by.point.name, took=round(self.clock() - began, 1), points=len(way or low and low[0] or ()), ride=low is not None)
+        if low:
+            began, why = self.clock(), self._skim(here, low)
+            self.record.row(skim=round(float(low[1][-1]), 1), points=len(low[0]), took=round(self.clock() - began, 1), note=why)
+            return why
+        return self._run_to(way) if way else "传送过去了，跑不到它们旁边"
+
+    def _skim_way(self, here, stands):
+        """从 here 贴着地骑到最近的一只跟前走哪条线：(依次经过的点, 走了几米, 各处脚底至少要多高, 离终点几米就下来)。太近、太远、低处过不去、没有跳得下来的地方的是 None。"""
+        goal = min((tuple(at[:2]) for at in stands), key=lambda at: dist(here, at))
+        self.no_skim = f"隔着 {dist(here, goal):.0f} 米，{'骑着' if self.state().mounted is True and self.off_at == -math.inf else '飞行快慢没量准' if not self._knows_ride() else '远近不合适'}"
+        if self.task.config.get("骑乘方式", "长按空格") != "长按空格":          # 他选了连续跳跃、不骑乘的：不替他按空格
+            return None
+        if not skim.ON or not SKIM_NEAR_M <= dist(here, goal) <= hunt_plan.SKIM_M or self.state().mounted is True and self.off_at == -math.inf or not self._knows_ride():
+            return None
+        den = self._den(goal)
+        self.no_skim = "一头在洞里，一头在洞外"
+        if den is not self._den(here):
+            return None
+        self.no_skim = f"{here[0]:.0f},{here[1]:.0f} 到 {goal[0]:.0f},{goal[1]:.0f} 低处过不去"
+        got = skim.lane(self.data, here, goal, shut=None if den is not None else self.land.shut, avoid=() if den is None else hunt_plan.den_off(self.data, den), most=1.3 * hunt_plan.SKIM_M)
+        if got is None:
+            return None
+        way, along, high = got
+        self.no_skim = f"{here[0]:.0f},{here[1]:.0f} 到 {goal[0]:.0f},{goal[1]:.0f} 没有跳得下来的地方"
+        for back in (7., 5., 9., 3., 11., 13., 0.):                 # 自己的奇波隔着十几米就打得着，不用落在它脚下
+            spot = self._along(here, way, along[-1] - back)
+            low = float(np.interp(along[-1] - back, along[sure], high[sure])) if (sure := np.isfinite(high)).any() else self.data.surface.at(*spot) or 0.
+            if back < along[-1] and self._drops_at(spot, stands, low + SKIM_HIGH_M):
+                return way, along, high, back
+        return None
+
+    def _knows_ride(self):
+        """知不知道这只坐骑升降多快：这一趟量过，或者上一趟存下来的（多半还是那只）。贴着地骑，差一两米不要紧，飞起来还会再量。"""
+        rates = vars(self.task).get("_flight_rates")
+        return bool(getattr(rates, "sure", False)) or getattr(rates, "kind", None) is not None and getattr(rates, "level", None) is not None
+
+    @staticmethod
+    def _along(start, way, metres):
+        """从 start 起沿着 way 走这么多米，到了哪里。"""
+        at = start
+        for spot in way:
+            if (gap := dist(at, spot)) >= metres:
+                return tuple(a + (b - a) * metres / max(gap, .01) for a, b in zip(at, spot))
+            metres, at = metres - gap, spot
+        return at
+
+    @staticmethod
+    def _progress(start, way, at, done):
+        """人在 at，照线已经走了几米（不往回算）、偏在线的右边几米（左边是负的）。"""
+        best, along, a = (math.inf, done, 0.), 0., start
+        for b in way:
+            gap = dist(a, b)
+            if gap > .01 and along + gap >= done - 1.:
+                ux, uz = (b[0] - a[0]) / gap, (b[1] - a[1]) / gap
+                share = min(gap, max(0., (at[0] - a[0]) * ux + (at[1] - a[1]) * uz))
+                off = dist(at, (a[0] + ux * share, a[1] + uz * share))
+                if off + .1 * abs(along + share - done) < best[0]:
+                    best = off + .1 * abs(along + share - done), along + share, (at[0] - a[0]) * uz - (at[1] - a[1]) * ux
+            along, a = along + gap, b
+        return max(done, best[1]), best[2]
+
+    def _skim(self, start, low):
+        """边跑边召坐骑，贴着地骑过去，到了跟前半空跳下来，和主人一样（12-26 录像：89 米 10 秒）。成了返回空串；没成返回为什么，还骑在半空的，下一程先传送走。
+        高度自己记：从脚下的地面算起，按了多久升降照坐骑的快慢推算。差一两米不要紧：蹭着地就滑过去，让东西挡住了升一截再过。"""
+        from src.kibo.flight_motion import SUMMON_S, summon_rise
+        (way, along, high, back), task, wings, rates = low, self.task, self.wings(), vars(self.task)["_flight_rates"]
+        self._put_down()
+        task.info_set("进度", "第 {}/{} 处「{}」，贴着地骑过去".format(*self.loop.at, self.loop.spot.name))
+        look, when = self._eyed(), self.clock()
+        if look is None:
+            look, when = self.parted
+        if look is None or self.clock() - when > AIM_S:
+            return "说不准朝哪边"
+        side = lambda at, spot: angle_diff(bearing(*self.data.pixel(*at), *self.data.pixel(*spot)), look)
+        need = lambda metres: float(np.interp(metres, along, known))
+        known = np.where(np.isfinite(high), high, np.nanmin(high))
+        ground, riding = self.data.surface.at(*start), False
+        try:
+            if abs(off := side(start, way[0])) > 6.:
+                wings.turn(off)
+                look = (look + off) % 360
+            task._hold_forward(True)
+            wings.sleep(.25)                                        # 身子转过来、跑起来了再召
+            rise = min(12., max(2.2, need(4.) - ground + SKIM_OVER_M))
+            for tries in range(2):
+                if _paused(task) or self.loop.held:
+                    return PAUSED if _paused(task) else "你按了停止"
+                # 头上有树枝、脚边有石头的，召不出来：再跑开几步试一回。以前就改成照常飞，多花七八秒（20261229_182142 第 12 处）
+                held = task._tap("space", SUMMON_S + rise / SKIM_SUMMON_MPS)
+                ride = wings.riding()
+                if ride is not True:
+                    wings.sleep(SKIM_ASK_S)
+                    ride = wings.riding()
+                if ride is True or self.state().mounted is True:
+                    break
+                if tries:
+                    return "边跑边召，坐骑没出来"
+                wings.sleep(SKIM_AGAIN_S)
+            ground = self.data.surface.at(*(self._at() or start)) or ground
+            z = ground + max(1., summon_rise(rates.model, held or SUMMON_S + rise / SKIM_SUMMON_MPS))
+            riding, self.off_at, self.raised = True, -math.inf, False
+            self._swap_up(wings)
+            dashed = -math.inf
+            done, best, since, turned, jams, lost, looks, eyed_at = 0., math.inf, self.clock(), self.clock(), 0, None, 0, None
+            while True:
+                if _paused(task) or self.loop.held:
+                    return PAUSED if _paused(task) else "你按了停止"
+                at, now, looks = self._at(), self.clock(), looks + 1
+                self.eyed_s += 0. if at is None or eyed_at is None else min(.8, now - eyed_at)
+                eyed_at = None if at is None else now
+                if at is None:
+                    lost = lost or now
+                    if now - lost > LOST_S:
+                        return "骑着骑着认不出自己在哪"
+                    wings.sleep(SOON_S)
+                    continue
+                lost = None
+                if looks % 3 == 0 and (found := self._near([mark for mark in self._new() if not self._heard(mark, self.passed)])) is not None:
+                    self.passed += [found]
+                    return "路上看到了特殊奇波"
+                done, aside = self._progress(start, way, at, done)
+                left = along[-1] - done
+                spot = self._along(start, way, done + SKIM_LEAD_M) if left > SKIM_LEAD_M else way[-1]          # 朝线上前面几米的地方骑，偏了就回到线上：以前只朝下一个拐弯骑，偏出两三米，顶在树干上（20261229_173646 第 13 处）
+                if left <= back + SKIM_GLIDE_M:
+                    break
+                if left > SKIM_DASH_M / 3. and now - dashed > SKIM_DASH_S and abs(side(at, spot)) < 15.:          # 冲一下歇几秒，歇好了再冲：以前一程只冲头一下
+                    task._tap(play.key_for("dodge"), .08)
+                    dashed = now
+                if (seen := self._eyed()) is not None:
+                    look = seen
+                if abs(off := side(at, spot)) > 4. and now - turned > .25:
+                    wings.turn(off)
+                    look, turned = (look + off) % 360, now
+                gone = along[-1] - left
+                floor = need(gone + 3.) + SKIM_OVER_M
+                if left < best - .8:
+                    best, since = left, now
+                elif now - since > JAM_S:                            # 让坎、石头挡住了：升一截
+                    if (jams := jams + 1) > SKIM_JAMS:
+                        return "骑过去的路上让东西挡住了"
+                    since = now
+                    if jams < SKIM_JAMS:                             # 先往线那边横着让一让，再往另一边，还不行才升一截：树干多高都升不过去
+                        task._tap("a" if (aside > 0.) == (jams == 1) else "d", SKIM_ASIDE_S)
+                        continue
+                    floor = z + 4.
+                if z < floor - .3:
+                    seconds = min(SKIM_PRESS_S, max(.08, rates.seconds(1, floor - z + .5, True)))
+                    z += rates.gain(1, task._tap("space", seconds) or seconds, True)
+                elif z > (roof := max(floor, need(gone + 9.), need(gone + 16.)) + SKIM_HIGH_M):
+                    seconds = min(SKIM_PRESS_S, max(.08, rates.seconds(-1, z - roof + 3., True)))
+                    z += rates.gain(-1, task._tap("ctrl", seconds) or seconds, True)
+                else:
+                    wings.sleep(SOON_S / 2)
+            task._hold_forward(False)
+            riding = False
+            return self._hop_off(wings, (look,))
+        except work.Halted as halt:
+            riding = True
+            return str(halt)
+        finally:
+            task._hold_forward(False)
+            if riding and not (_paused(task) or self.loop.held or self._hop_off(wings, ())):          # 停在半路：跳下来，站在这里接着跑、接着飞，不用传送走再飞回来（同一处，前后花了七十五秒）
+                riding = False
+            if riding:
+                task._backfill_relocate = True              # 还骑着：下一程先传送走
+
+    def _run_to(self, way):
+        """照 way 这几个点跑过去，离最后那个点 CLOSE_IN_M 米就停。跑到了返回空串，没到返回为什么。不挥刀、不锁定；卡住了跳一下、闪一下。
+        镜头朝哪边：打完一场的照收手时记的，说不准的先点一下前进、看小地图箭头；跑起来以后照走出去的方向改。"""
+        task, wings, key = self.task, self.wings(), play.key_for("dodge")
+        self._put_down()
+        if self.state().mounted is True and wings.riding() is True and (why := self._hop_off(wings, ())):
+            return why
+        look, when = self._eyed(), self.clock()
+        if look is None:
+            look, when = self.parted
+        if look is None or self.clock() - when > AIM_S:
+            wings.forward(.1)
+            wings.sleep(CALM_S / 2)
+            look = self.state().heading
+        if look is None:
+            return "说不准朝哪边"
+        k, jams, lost, best, since, turned, dashed, mark = 0, 0, None, math.inf, self.clock(), -math.inf, self.clock(), None
+        looks, eyed_at = 0, None
+        try:
+            while True:
+                if _paused(task) or self.loop.held:
+                    return PAUSED if _paused(task) else "你按了停止"
+                at, now, looks = self._at(), self.clock(), looks + 1
+                self.eyed_s += 0. if at is None or eyed_at is None else min(.8, now - eyed_at)
+                eyed_at = None if at is None else now
+                if at is None:
+                    lost = lost or now
+                    if now - lost > LOST_S:
+                        return "跑着跑着认不出自己在哪"
+                    wings.sleep(SOON_S)
+                    continue
+                lost = None
+                if looks % 3 == 0 and (found := self._near([mark for mark in self._new() if not self._heard(mark, self.passed)])) is not None:
+                    self.passed += [found]
+                    return "路上看到了特殊奇波"
+                while k < len(way) - 1 and dist(at, way[k]) < PASS_M:
+                    k += 1
+                left = foot_lane.length(at, way[k:])
+                if left <= CLOSE_IN_M:
+                    task._hold_forward(False)
+                    self._look_high(wings)
+                    return ""
+                if (seen := self._eyed()) is not None:
+                    look = seen
+                elif mark is None or now - turned < .5:           # 刚转过，人还没转过来
+                    mark = at
+                elif dist(mark, at) >= 2.5:
+                    look, mark = bearing(*self.data.pixel(*mark), *self.data.pixel(*at)), at
+                if left < best - .8:
+                    best, since = left, now
+                elif now - since > JAM_S:
+                    if (jams := jams + 1) > JAMS:
+                        return "跑过去的路上让东西卡住了"
+                    task._tap("space" if jams == 1 else "a" if jams == 2 else "d", .1 if jams == 1 else .6)
+                    since = now
+                off = angle_diff(bearing(*self.data.pixel(*at), *self.data.pixel(*way[k])), look)
+                if abs(off) > 6. and now - turned > .25:
+                    wings.turn(off)
+                    look, turned, mark = (look + off) % 360, self.clock(), None
+                task._hold_forward(True)
+                if abs(off) < 20. and left > CLOSE_IN_M + 5. and now - dashed > .9:
+                    task._tap(key, .05)
+                    dashed = self.clock()
+                wings.sleep(SOON_S)
+        finally:
+            task._hold_forward(False)
+            self.stood, self.aim, self.aim_at, self.off_at = self._at(), look, self.clock(), self.clock()
+
+    def _eyed(self):
+        """没在打的时候镜头朝哪边：小地图上量出来的，刚转完、还没新画面的加上刚转的。量不出来是 None。"""
+        direction = getattr(self.nav, "direction", None)
+        return direction.glance(self.nav.clock(), self.state()) if isinstance(direction, MotionDirection) else None
+
+    def _near_side(self, place, stands):
+        """这一处的落点，换到来的这一侧去：从哪里飞过来（传送的，从传送点），就落在那一边，一下来身子正朝着它们。那一侧没有一样平的，照原来挑好的那个。洞里的不换：从走廊飞过来，落点照洞那张表。"""
+        if self._roof(stands[0]) < math.inf or self._den(place) is not None:
+            return place
+        here = self._at()
+        come = here if here is not None and self._direct(place) else min(self.land.ports or [(p.x, p.z) for p in self.data.places], key=lambda at: dist(place, at), default=None)
+        if come is None:
+            return place
+        spot, rough = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, come=come, near=self.ring[0])
+        return spot if spot is not None and rough <= hunt_plan.FLAT_M + .5 else place
 
     def _strolls(self, here, stands):
-        """走过去就行，不用飞：飞一程光起落就要十五秒，四十米走过去不到十秒。隔着坎、隔着水走不过去的，照样飞到落点；
-        三十米以外的，路要有一人宽，十二米内不能有单子外的奇波，免得卡住、半路惹上。"""
-        gap = min(dist(here, at[:2]) for at in stands)
-        way = hunt_plan.posts(self.data, here, stands, shut=self.land.shut, edge=False) if gap <= STROLL_M else ()          # 只走得到它附近的不算：照样飞到落点
-        if not way or gap <= BESIDE_M:
-            return bool(way)
-        there, far = way[0], dist(here, way[0])
-        along = lambda at: max(0., min(1., sum((a - b) * (c - b) for a, b, c in zip(at, here, there)) / far ** 2))
-        ux, uz = ((c - b) / far for b, c in zip(here, there))
-        lane = [(here[0] + ux * m - uz * side, here[1] + uz * m + ux * side) for m in range(2, max(3, int(far) - 4)) for side in (-.7, .7)]          # 人有这么宽
-        return hunt_plan._clear(self.data, lane) and all(
-            dist(at, [b + (c - b) * along(at) for b, c in zip(here, there)]) >= hunt_plan.LAND_NEAR_M for at in (other[:2] for other in self.land.others))
+        """就地开打、一边打一边走过去就行，不用另外赶路。排计划时问的是同一个（hunt_plan.stroll）。
+        隔着 STROLL_NEAR_M 米以上的不算：打法一看离站位过了 LEASH_M 米，当场就说「离它们太远了」整处不打（20261230_022827 第 15 场，隔着 56 米）。那么远的跑过去、骑过去。"""
+        return min((dist(here, at[:2]) for at in stands), default=math.inf) <= STROLL_NEAR_M and hunt_plan.stroll(self.data, here, stands, self.land.shut, self.land.others, BESIDE_M) > 0.
 
     def _retreat(self):
         if self.state().mounted is True and not self._afoot() and self.wings().riding() is not False:       # 定位会慢几秒，提示写着没骑就照跑
             return Result(True)                     # 骑着就没有人在追
-        self.task._recall_kibo()                    # 收不回来也照样跑开
+        if self.along and self.loop.phase == "leave" and not self.loop.run["special"] and (self.loop._after or ("",))[0] in ("skip", "done", "high"):          # 来路看清了、带着自己的奇波：旁边都是普通的，还追着也照样骑上就走，不用先跑开、传送走
+            return Result(True)
+        if not self._loyal() or self.loop.run["special"]:          # 星云伊欧不会自己去打，不用收
+            self._stow_pet()                        # 收不回来也照样跑开
         if self.quick is None and (why := self._take_up()):
             return Result(False, HANDS, why)
-        gone, seen = self.fight.retreat(), self.fight.lookout.sure
+        most = self._run_s()
+        gone, seen = most > play.CALM_S and self.fight.retreat(most), self.fight.lookout.sure
         if gone:
             return Result(True, seen=seen)
         if why := self.quick.stopped():             # 跑到一半手被收走了：付费的字、游戏不在最前面。不是跑不开
             self._not_away()
             return Result(False, HANDS, why, seen)
-        return Result(False, self.fight.pinned, seen=seen)
+        return Result(False, self.fight.pinned if most > play.CALM_S else "unsure", seen=seen)
+
+    def _run_s(self):
+        """跑开最多跑几秒。洞里往镜头那边跑，会不会跑到首领跟前说不准：按离它的圈还有几米算，不够甩开的干脆不跑，由流程传送走。"""
+        if (here := self._at()) is None:                       # 认不出在哪：要打的那一处在洞里就当在洞里
+            return 0. if self.loop is not None and self.loop.spot.den else RUN_S
+        cave = self._den(here)
+        return RUN_S if cave is None or not cave.boss else min(RUN_S, max(0., dist(self.data.pixel(*here), cave.boss) * cave.scale - cave.boss_m) / RUN_MPS)
 
     def _escape(self, place):
         """跑不开，或者说不准甩开没有：先传送，再飞到那里上空，骑着停住。打着的时候大地图照样打得开、传得走（12-19 实机，首领战里两回）。
         传走了、没飞到的也算走成了。"""
         self._put_down()
+        self.stop_key = None                        # 接着去的那一程不是从上一处出发的，花的时间不记
         self.task._hold_forward(False)
         before, self.task._backfill_relocate = self._at(), True
         why = self._fly(place, "先离开这里")
@@ -1258,21 +1961,89 @@ class HuntPort:
         return Result(True)
 
     def _to_world(self):
+        if getattr(vars(self).get("order"), "dress", False):         # 换编队换到一半切走的，可能停在里头第三层：先退出来。跑图抓捕的端口没有单子
+            with suppress(outfit.Astray):
+                self._wardrobe(self._let_finish).leave()
         work.go(self.hands, (*WORLD, "battle", "boss_battle"))      # 走不到会抛 Halted，写着请用户做什么。还在打也算回来了
         return Result(True)
 
-    _revive = _dismiss = _home = _to_world
+    def _home(self):
+        """没认出是什么画面。先转一下镜头再看：站在一片白花跟前，右边那几行字和背景一个颜色，认不出来，人其实就在大世界。
+        只开关菜单的，回来还是那个角度，又认不出来，来回两分钟（20261229_185650 第 13 处打完）。"""
+        for way in GLARE_TURNS:
+            if getattr(self.hands, "strayed", lambda: False)():          # 自己的桌面上他切走了：鼠标是他的，不转
+                break
+            try:
+                self.wings().turn(way)
+                self.wings().sleep(GLARE_S)
+                frame = self.hands.picture()
+                if frame is not None and self.senses.scene(self.hands, frame) == "world" and not getattr(self.hands, "strayed", lambda: False)():
+                    return Result(True)
+            except TROUBLE:
+                break
+        return self._to_world()
+
+    _revive = _dismiss = _to_world
 
     # ---- 飞和落 ----
 
+    def _den(self, at):
+        """这里是哪个飞得进去的洞里面，不是是 None。不去洞里的那几样（跑图路上去抓的）永远是 None。"""
+        return hunt_plan.den_of(self.data, *at[:2]) if self.dens and at is not None else None
+
+    def _roof(self, at):
+        """落下来头顶要空出多高：洞里够走廊那么高就行。"""
+        return hunt_plan.DEN_ROOM_M if self._den(at) is not None else math.inf
+
     def _fly(self, place, label):
-        """飞到落点上空。没飞到返回为什么。"""
-        task, wings = self.task, self.wings()
-        if self.state().mounted is not False and wings.riding() is False:       # 人在地上，定位那边却说骑着：等它改口，不然不召坐骑、不记脚下，在地上按着空格乱跑（12-23 实机，14 秒）
-            for _ in range(round(LATE_S / SETTLE_S)):
-                wings.sleep(SETTLE_S)
-                if self.state().mounted is False:
-                    break
+        """飞到落点旁边。洞里的照走廊飞进去、飞出来（cave_hands），别的照直飞、或者先传送。没飞到返回为什么。"""
+        into, here = self._den(place), self._at()
+        inside = None if vars(self.task).get("_backfill_relocate") else self._den(here)
+        if into is None and inside is None:
+            return self._soar(place, label)
+        from src.tasks import cave_hands
+        task, goal, why = self.task, self.data.pixel(*place), ""
+        self._feet_first()
+        self._ground_here()
+
+        def outside(door):
+            if (why := self._soar(self.data.world(door.x, door.y), f"{label}，先到{into.name}口外")) in STOPS:
+                raise RuntimeError(why)                  # 不是没飞到，别换一种进法再来
+            return why
+        if into is None:
+            port, k = self._nearest_port(place), inside.nearest(*self.data.pixel(*here))
+            if port is None or not ON_FOOT and cave_hands.out(inside, k, goal)[0] <= self.plan.pace.station_s + dist(port, place) / self.plan.pace.fly_mps:
+                why = self._in_den(label, lambda: cave_hands.go_out(task, self.nav, self.state, inside, goal))
+            else:
+                task._backfill_relocate = True          # 传送走更快：站在洞里照样开得了大地图
+            return why if why in STOPS else self._soar(place, label)
+        straight = here is not None and self._direct(self.data.world(*into.nodes[into.mouths[0]][:2]))
+        return self._in_den(label, lambda: cave_hands.go_in(task, self.nav, self.state, into, into.nearest(*goal), outside,
+                                                            here=self.data.pixel(*here) if straight else None))
+
+    def _in_den(self, label, go):
+        """在洞里飞的那一段：和飞在外面一样，一边飞一边看有没有特殊奇波、用户叫停没有。"""
+        self.task.info_set("进度", label)
+        task, t, since = self.task, self.record.t(), self.clock() - self.blow_at
+        self.off_at, task._face_first = -math.inf, True
+        try:
+            with self._watching() as cut:
+                why = go()
+        finally:
+            vars(task).pop("_face_first", None)
+        why = cut[0] if cut else why
+        self.record.row(t=t, den=label, left_after=round(since, 1) if since < 3600. else None, ok=not why, note=why)
+        if why in STOPS:
+            task._backfill_relocate = why == PAUSED
+        return why
+
+    def _nearest_port(self, place):
+        return min(self.land.ports or [(p.x, p.z) for p in self.data.places], key=lambda at: dist(place, at), default=None)
+
+    def _soar(self, place, label):
+        """在外面飞到落点上空。没飞到返回为什么。"""
+        task = self.task
+        self._feet_first()
         self._ground_here()
         vars(task).pop("_backfill_blocked", None)   # 补飞受阻过的地方那一套不再去。这里同一处要来很多回，每回都重新试
         t, since = self.record.t(), self.clock() - self.blow_at
@@ -1282,12 +2053,19 @@ class HuntPort:
         if direct:
             first = way[0] if isinstance(way, list) else way
             goal = self.data.world(first.x, first.y)                    # 中间有拐弯的，先往拐弯那里去
-            stuck = task._face_first and at is not None and any(dist(at, spot) <= NO_RIDE_M for spot in self.no_ride or ())    # 上回在这里没召出来
+            stuck = self.no_ride is not None and task._face_first and at is not None and (any(dist(at, spot) <= NO_RIDE_M for spot in self.no_ride) or self._walled(at))    # 上回在这里没召出来，或者贴着石头、树
             if not (stuck and self._step_aside(goal, face=True)):
                 self._spring(goal)
+            if TURN_FIRST and self.no_ride is not None and task._face_first and at is not None and "_step_aside" not in vars(task):
+                self._look_there(at, goal)
             if task._face_first and self.no_ride is not None:         # 召的时候身子会先转到镜头那边，才知道往哪边挪；站在崖边的不挪
                 task._step_aside = partial(self._step_aside, goal)
-        self.off_at = -math.inf                     # 这就骑上去了，不能再当站着
+        self.off_at, self.raised = -math.inf, False                     # 这就骑上去了，不能再当站着；骑上去镜头会放平
+        task._scan_last = self._scan_last(place)
+        if self.to_fight:
+            task._kibo_along = self.along or self._loyal()          # 带着自己的奇波飞，不用收：去打一群的才带。去特殊奇波跟前的先收好，起飞也还是老样子，连这个名字都不设
+        by = None if direct else self._boss_port(place)
+        task._by_station = by
         with self._watching() as cut:
             try:
                 ok, why = self.fly(self.plan.region, way, label, direct)
@@ -1306,12 +2084,47 @@ class HuntPort:
                 cut += ["路上看到了特殊奇波"] if self._near(self._new()) is not None else []
                 task._run_summary.cancelled, task._transfer_failures = None, 0     # 记号留着的话，以后松开前进时就不会取消自动往前跑
             finally:
-                for name in ("_face_first", "_summon_to", "_step_aside"):         # 这一程没召坐骑的，别留给下一次
+                for name in ("_face_first", "_summon_to", "_step_aside", "_by_station", "_kibo_along", "_scan_last"):         # 这一程没召坐骑的，别留给下一次
                     vars(task).pop(name, None)
+        if by is not None and not ok and not cut and self.state().mounted is not True:         # 首领图标点不开（还没打过它）：以后不从它那里走
+            self.land = replace(self.land, ports=tuple(at for at in self.land.ports if dist(at, self.data.world(*by.point.land)) > 1.))
         self.record.row(t=t, left_after=round(since, 1) if since < 3600. else None, ok=ok, note="" if ok else why)      # 打完多快就能召坐骑，要靠这些记录定
         if cut:
             task._backfill_relocate = cut[0] == PAUSED      # 自己掉头的不是卡住了。暂停的先传送：停着的时候用户可能自己飞走了
         return "" if ok else cut[0] if cut else why
+
+    def _scan_last(self, place):
+        """飞着的时候轮着换人扫图，这一下该按几号：离落点近了就按要上场的那一位，之后不再换（返回 None）。
+        以前刚轮着换成别人就落了地，接着再按她的号游戏不收，落了地要站着等两三秒，最久八秒（12-29 实机，一圈里三四场）。"""
+        done = False
+
+        def key(sample, usual):
+            nonlocal done
+            if not FIRST_UP or not self.who or not self.to_fight or not sample.located or dist(self.data.world(sample.x, sample.y), place[:2]) > SCAN_LAST_M:
+                return None if done else usual
+            done, was = True, done
+            return None if was else play.key_for(f"swap{self.who}")
+        return key
+
+    def _look_there(self, at, goal):
+        """站着先把镜头转向要去的那边：起飞以后才转的，要兜个大弯。说不准镜头朝哪的不转，起飞以后照旧由导航转。"""
+        look, when = self.parted
+        look = seen if (seen := self._eyed()) is not None else look if self.clock() - when < AIM_S else None
+        if look is None or abs(way := angle_diff(bearing(*self.data.pixel(*at), *self.data.pixel(*goal)), look)) < 15.:
+            return
+        self.record.row(look_there=round(way), looked=round(look))
+        wings = self.wings()
+        wings.turn(way)
+        wings.sleep(TURN_S)
+
+    def _feet_first(self):
+        """人在地上，定位那边却说骑着：等它改口，不然不召坐骑、不记脚下，在地上按着空格乱跑（12-23 实机，14 秒）。"""
+        wings = self.wings()
+        if self.state().mounted is not False and wings.riding() is False:
+            for _ in range(round(LATE_S / SETTLE_S)):
+                wings.sleep(SETTLE_S)
+                if self.state().mounted is False:
+                    break
 
     def _ground_here(self):
         """站在地上，不管刚才走了多远：高度从脚下的地面算起。"""
@@ -1319,6 +2132,15 @@ class HuntPort:
         if here.located and self._afoot():
             on_foot = SimpleNamespace(region=here.region, located=True, x=here.x, y=here.y, mounted=False)      # 刚下来的时候定位那边还说骑着
             self.task._mark_teleport_ground(on_foot, scan=False)
+
+    def _walled(self, at):
+        """站的地方四周挡着多少：两米半一圈，比脚下高出一米多的石头、墙、树干。"""
+        foot, solids = self.data.surface.at(*at), self.data.solids
+        if foot is None:
+            return False
+        ring = [(at[0] + 2.5 * math.sin(k * math.pi / 8), at[1] + 2.5 * math.cos(k * math.pi / 8)) for k in range(16)]
+        blocked = lambda x, z: (high := self.data.surface.at(x, z)) is not None and high - foot > 1.2 or solids is not None and any(top > foot + 1.2 and low < foot + 6. for low, top in solids.intervals(x, z))
+        return sum(blocked(*spot) for spot in ring) >= WALLED
 
     def _step_aside(self, goal, face=False):
         """召不出坐骑（贴着树、石头）：挪开几步，好再召一回（KiboRouteTask._beside）。真挪开了返回真，要飞去 goal 的那一下空格也重新算好。
@@ -1376,9 +2198,16 @@ class HuntPort:
         here, pace = self._at(), self.plan.pace
         if here is None or self.state().mounted is None and not self._afoot():
             return False
-        port = min(self.land.ports or [(p.x, p.z) for p in self.data.places], key=lambda at: dist(place, at), default=None)
+        port = self._nearest_port(place)
         far = lambda a: dist(a, place) / pace.fly_mps + (hunt_plan.climb(self.land.ground, a, place) if self.land.ground else 0.)         # 四面高树的地方，直着飞也要先升八十米再降下来
         return port is None or far(here) <= pace.station_s + far(port)
+
+    def _boss_port(self, place):
+        """离落点最近的传送点正好是首领图标的，点它传送：交给 KiboRouteTask._backfill_point。不是的是 None，由它自己挑。"""
+        from src.kibo.teleport import BOSS_PORTS
+        at = self._nearest_port(place)
+        port = next((port for port in BOSS_PORTS.get(self.plan.region, ()) if port.name in PORTS and at is not None and dist(at, self.data.world(*port.land)) < 1.), None)
+        return port and SimpleNamespace(point=port, waypoint=Waypoint(*port.land), scan=False)
 
     @contextmanager
     def _watching(self):
@@ -1402,7 +2231,9 @@ class HuntPort:
 
     def _wings(self):
         from src.tasks.KiboRouteTask import _EggHands
-        return _EggHands(self.task, self.nav, self.state, self.plan.region)
+        hands = _EggHands(self.task, self.nav, self.state, self.plan.region)
+        hands.brisk = self.no_ride is not None      # 只有打群落的下坐骑少看几眼、多补一下
+        return hands
 
     def _land(self, place, stands=()):
         """停到落点上空，降到离地两三米，下坐骑，站稳。没落成返回为什么。stands 是这几只站在哪：旁边别的地方也能落的话就地落。
@@ -1410,19 +2241,39 @@ class HuntPort:
         task, wings = self.task, self.wings()
         task._in_navigation, task._exact_region = True, self.plan.region
         try:
-            if not (landed := self._over(wings, place, stands)):
-                self._lower(wings, landed is None)
-            wings.dismount(self._go_on)
+            if DROP and stands and self.to_fight:
+                self._swap_up(wings)                # 早点换：等要下坐骑了才换，下坐骑那一下就收不到
+            soft = DROP and stands and self.to_fight and self._soft(wings, place, stands)          # 去特殊奇波跟前的照旧落在挑好的地方：跳下去可能正落在它脚边
+            if not soft:
+                if not (landed := self._over(wings, place, stands)):
+                    self._lower(wings, landed is None)
+            return self._hop_off(wings, soft)
         except work.Halted as halt:
             task._backfill_relocate = True          # 还骑着，停在半路：下一程先传送走
             return str(halt)
         finally:
             task._in_navigation, task._exact_region = False, None
+
+    def _hop_off(self, wings, soft, going=None):
+        """下坐骑，站稳。没下来返回为什么。soft：从半空跳下来的，(镜头朝哪边,)；空的是已经压到地面了。going 是每一步之前问的：收尾时已经点过一回停止了，照样得下来。"""
+        task = self.task
+        self._swap_up(wings)                        # 头一下可能刚轮着换过人，没按进去
+        if (rest := SWAP_S - (self.clock() - self.swapped_at)) > 0.:
+            wings.sleep(rest)
+        wings.dismount(going or self._go_on)
+        task._in_navigation, task._exact_region = False, None
         if wings.mounted() is not False:            # 看眼前的按键提示。定位那边报的骑没骑会慢好几秒，已经下来了也当没下来，又去传送、召唤
             task._backfill_relocate = True
             wings.still("hunt_下不了坐骑")
             return "下不了坐骑"
         self.off_at, before = self.clock(), None
+        self._look_high(wings)
+        if soft:                                    # 正往下落：边落边看，不等站稳。镜头就是飞过来那个方向
+            self.stood, self.aim, self.aim_at = self._here(), soft[0], self.clock()
+            return ""
+        if SOON and self._still(wings, 2 * LOST * SETTLE_S):
+            self.stood, self.aim = self._here(), None
+            return ""
         for _ in range(2 * LOST):                   # 从两三米高落下去，再等定位跟上
             wings.sleep(SETTLE_S)
             here = self._here()
@@ -1432,19 +2283,121 @@ class HuntPort:
         self.stood, self.aim = here, None
         return ""
 
+    def _look_high(self, wings):
+        """要打的，镜头抬高一回：下了坐骑、传送过来以后镜头又是平常那么低。已经抬过、没再骑过的不再抬。"""
+        if LIFT_DEG and self.to_fight and not self.raised:
+            wings.look_up(LIFT_DEG)
+            self.raised = True
+
+    def _soft(self, wings, place, stands):
+        """就在这里下坐骑、直接落下去行不行：已经在它们旁边了，脚下和再往前滑一小段的地方都平、都没有水、头顶都空着。行的返回 (镜头朝哪边,)，不行是空的。
+        停早了、底下不行的，朝落点再飞一小段：中间没有比现在还高的东西才去。"""
+        yaw, last = wings.yaw(), None
+        for tries in range(HOPS + 1):
+            self._go_on()
+            if (at := wings.where()) is None or yaw is None:
+                return ()
+            here, z = self.data.world(*at), wings.height()
+            if last is not None and dist(last, here) >= 2.5:                    # 走出去的方向就是镜头的方向，比小地图箭头准
+                yaw = bearing(*self.data.pixel(*last), *at)
+            gap, way = dist(here, place), (math.sin(math.radians(yaw)), math.cos(math.radians(yaw)))
+            slid = tuple(a + b * (DRIFT_M if last is None else DROP_NEAR_M) for a, b in zip(here, way))
+            near = gap <= DROP_M or min(dist(slid, one[:2]) for one in stands) <= DROP_FAR_M
+            good = near and self._drops_at(here, stands, z)
+            ok, halted = good and self._drops_at(slid, stands, z), False
+            if good and not ok:                         # 正下方行、再往前滑就不行了：停稳了直着落下去
+                self._still(wings, HALT_S)
+                here = self.data.world(*at) if (at := wings.where()) is not None else here
+                ok = halted = at is not None and self._drops_at(here, stands, z)
+            wings.note(drop=ok, drop_at=[round(v, 1) for v in here], drop_gap=round(gap, 1), drop_high=z and round(z - (self.data.surface.at(*here) or 0.), 1), drop_halted=halted)
+            if ok:
+                return (yaw,)
+            if at is None:
+                return ()
+            if tries == HOPS or gap > HOP_M or z is None or not self._over_it(here, place, z):
+                return ()
+            if abs(side := angle_diff(bearing(*at, *self.data.pixel(*place)), yaw)) > 8.:
+                wings.turn(side)
+                wings.sleep(TURN_S)
+                yaw = (yaw + side) % 360
+            last = here
+            wings.forward(min(HOP_S, gap / HOP_MPS + PICK_UP_S))
+        return ()
+
+    def _drops_at(self, at, stands, z=None):
+        """从半空直接落到这里行不行：脚下平、没有水，头顶空着（不会落在树上、石头顶上），落了地走得到最近的那只，绕几步也行。离它们多近都可以：没有摔落伤害。
+        z：坐骑现在多高（绝对高度）。比它还高的树冠碰不着，不算（12-29 实机：人在二十米高，头上五十米有树冠，也当成跳不得）。"""
+        shut, foot, solids, roof = self.land.shut, self.data.surface.at(*at), self.data.solids, self._roof(at)
+        if foot is None or shut is not None and shut(*at) or not hunt_plan.flat(self.data, at):
+            return False
+        ring = ((0., 0.), (CATCH_M, 0.), (-CATCH_M, 0.), (0., CATCH_M), (0., -CATCH_M))          # 脚边不到一人高的石头不碍事；树冠、柱子、石头顶会把人接住，落在半空
+        if solids is not None and any(high > foot + 2. and low < min(foot + roof, math.inf if z is None else z + 3.) for dx, dz in ring for low, high in solids.intervals(at[0] + dx, at[1] + dz)):
+            return False
+        goal = min((tuple(one[:2]) for one in stands), key=lambda one: dist(at, one))
+        return dist(at, goal) <= hunt_plan.CLEAR_M or hunt_plan._walkable(self.data, at, goal, shut, drop=True) or bool(foot_lane.lane(self.data, at, goal, shut=shut, most=2. * DROP_FAR_M))
+
+    def _over_it(self, here, place, z):
+        """从这里平着飞到落点上空，中间有没有比人还高的。看不出多高的当没有。"""
+        if self.land.ground is None:
+            return True
+        share = np.linspace(0., 1., max(2, int(dist(here, place) / 2.) + 1))
+        need = self.land.ground.need_near(*(a + (b - a) * share for a, b in zip(here, place)))
+        return not (need > z + OFF_M).any()
+
+    def _still(self, wings, most):
+        """等人停稳，最多 most 秒：隔一小会儿看一眼，两回不一样的定位（fix_at）差不多在同一处，就是停稳了，返回真。没有真的在等的（定位不说是哪一刻的），马上返回假，照老样子等。"""
+        seen, until = [], self.clock() + most
+        while self.clock() < until:
+            here, at = self._at(), getattr(self.state(), "fix_at", None)
+            if here is not None and not at:
+                return False
+            if here is not None:
+                if any(at - then >= APART_S and dist(here, there) <= STILL_M for then, there in seen[-4:]):
+                    return True
+                seen += [(at, here)] if not seen or at > seen[-1][0] else []
+            wings.sleep(SOON_S)
+        return True
+
+    def _calm(self, wings):
+        if not (SOON and self._still(wings, CALM_S)):
+            wings.sleep(CALM_S)
+
+    def _on_field(self, guess=True):
+        """现在是几号位在场：画面右边三个头像里放大的那个，飞着也认得出（12-29 录像里抽了十八张，张张对）。认不出的照上一场收手时在场的、后来又按过的号算，说不准是 0：
+        按过不等于换成了，刚轮着换过人的那一下游戏不收（20261229_160449：三场落地都不是她，最久等了八秒）。guess 填假：认不出就是 0，不猜。"""
+        from src.kibo.battle.hud import look
+        active = look(self.task._new_frame(.3), fast=False, names=False).items["active"]
+        if active.value and active.sure >= .8:
+            return active.value
+        if not guess:
+            return 0
+        key, when = vars(self.task).get("_last_digit") or ("", -math.inf)
+        return int(key) if when > self.up[1] and str(key).isdigit() else self.up[0]
+
+    def _swap_up(self, wings):
+        """还骑着，先换成单子上写的那一位。飞的时候轮着换人扫图，下来时谁在场全凭碰巧（12-27：15 场里 11 场不是她，每场站着等了两三秒才敢换）。
+        没换成也不要紧，下来以后照旧看一眼、再换（play.Play._put_up）。正好是她在场的，再按一下没有事。落在特殊奇波旁边的不按：那里不打，也别冒一点险。
+        已经被打下坐骑的不按：站在地上换人会甩一招。认不出骑没骑着的也不按。"""
+        if FIRST_UP and self.who and self.to_fight and self._on_field() != self.who and wings.riding() is True:
+            self.task._tap(play.key_for(f"swap{self.who}"), .08)
+            self.up, self.swapped_at = (self.who, time.monotonic()), self.clock()
+
     def _go_on(self):
         """落地的每一步之间问一次：用户按了暂停、停止就别再动。按着降的时候暂停，坐骑会停在半空，看起来像碰到了地。"""
         if _paused(self.task) or self.loop.held:
             raise work.Halted(PAUSED if _paused(self.task) else "你按了停止")
 
-    def _over(self, wings, place, stands=()):
+    def _over(self, wings, place, stands=(), hold=None):
         """照定位挪到落点上空，再一口气降到两三米高。前面有东西挡着就升高一点再过去。
         停下来的地方离落点不远、又一样落得了脚，就地落，不再一步步挪过去：挪一步要一两秒。
         悬着的时候转镜头去对准它们是白转：坐骑的身子不跟着转，一下坐骑，镜头就甩回身子背后（12-23 录像，十四回里八回朝反了走）。
-        踩到地了返回真；说碰到了东西、提示却写着还在天上的返回 None；别的返回假。"""
-        wings.sleep(CALM_S)                         # 刚飞到，还在往前滑
+        踩到地了返回真；说碰到了东西、提示却写着还在天上的返回 None；别的返回假。
+        hold：不往下落，停在这么高（绝对高度，骑着投用）。高度没把握的不停，抛 Halted。头一回碰到东西、又没踩着地的，多半是高度推算差了几米，
+        碰的那一下已经校准：照新的高度再停一回，又碰到才返回真（以前 239 次降落里有 12 次这样，每次多飞一程要十几秒）。"""
+        self._calm(wings)                           # 刚飞到，还在往前滑
+        self._swap_up(wings)
         base = self.data.surface.at(*place)
-        way = Approach(self.data.pixel(*place), base + HOVER_M, self.data.scale, wings.seconds, REACH_M)
+        way = Approach(self.data.pixel(*place), base + HOVER_M if hold is None else hold, self.data.scale, wings.seconds, REACH_M)
         yaw, last, lost, climbs, bumped = wings.yaw(), None, 0, 0, False
         wings.gave_up()                             # 路上留下的不算
         for _ in range(STEPS):
@@ -1473,6 +2426,19 @@ class HuntPort:
                 way = Approach(at, base + HOVER_M, self.data.scale, wings.seconds, REACH_M)
             what, much = ("forward", .45) if yaw is None and way.gap(*at) > REACH_M else way.step(*at, yaw or 0., wings.height())
             wings.note(hunt_step=what, hunt_much=round(much, 2), hunt_at=list(at), hunt_high=(z := wings.height()) and round(z - base, 1))
+            if hold is not None and what in ("there", "lost", "down"):
+                if z is None or (self.nav._exact_book().sigma or 0.) > UNSURE_M:
+                    raise work.Halted("自己有多高说不准，没有停在半空")
+                if what == "there" and z >= hold - 1.5:
+                    return False
+                hit = wings.lift(1 if z < hold else -1, wings.seconds(1 if z < hold else -1, abs(z - hold))) and z > hold
+                if wings.touched() or hit and bumped:
+                    return True                         # 比算的低：踩着地了，或者底下真有东西
+                bumped = bumped or bool(hit)
+                if wings.gave_up():
+                    raise work.Halted("按了升降键，人没动，没有停好")
+                wings.sleep(CALM_S)
+                continue
             if what in ("there", "lost"):
                 return None if bumped else False
             if what == "turn":
@@ -1495,12 +2461,14 @@ class HuntPort:
                     bumped = bool(hit) and on is False
                 if wings.gave_up():                     # 导航说了「人卡住了，换地方」。飞的时候主循环会听，这里不听的话，每两秒再试一次，走完步数才停
                     raise work.Halted("按了升降键，人没动，没有落下去")
-            wings.sleep(CALM_S)
+                if SOON and what == "down" and sure and z is not None and not bumped and (now := wings.height()) is not None and now < z - 1.:          # 降到了：还差多少由 _lower 看着，不用停一下再问一遍
+                    return False
+            self._calm(wings)
         raise work.Halted("绕来绕去，没停到落点上空")
 
-    def _fits(self, here, stands):
-        """就在这里落行不行：和挑落点时一样的规矩，脚下还要更平一点（定位会差一两米）。"""
-        spot, rough = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, here=here, near=self.ring[0], far=self.ring[1])
+    def _fits(self, here, stands, near=None):
+        """就在这里落行不行：和挑落点时一样的规矩，脚下还要更平一点（定位会差一两米）。near：离最近一只至少多远，不给就照挑落点时的。"""
+        spot, rough = hunt_plan.landing(self.data, stands, shut=self.land.shut, others=self.land.crowd, here=here, near=self.ring[0] if near is None else near, far=self.ring[1], roof=self._roof(here))
         return spot is not None and rough <= hunt_plan.FLAT_M + .5
 
     def _lower(self, wings, bumped=False):
@@ -1664,7 +2632,7 @@ class HuntPort:
             hint = self.task._hint_text()
             if "召出" in hint:
                 return True
-            without += "唤回" not in hint and sum(word in hint for word in ("星结奇波", "动作表情", "轮盘")) >= 2
+            without += "唤回" not in hint and hint.count("奇波") < 2 and sum(word in hint for word in ("星结奇波", "动作表情", "轮盘")) >= 2         # 有两行带「奇波」的，是「唤回」「召出」没认全，不算没有
             self.hands.sleep(.5)
         return without == 3
 
@@ -1677,16 +2645,95 @@ class HuntPort:
         self.number, self.name, self.room = self.number + 1, spot.name, self.loop._room()
         if self.aim is None and self.clock() - self.off_at < AIM_S:          # 刚落地，镜头还在身子背后，和小地图箭头一个方向。箭头认不出就空着，照走出去的方向算
             self.aim, self.aim_at = self.state().heading, self.clock()
-        posts = hunt_plan.posts(self.data, self._here() or spot.where, self._stands(spot), shut=self.land.shut)       # 刚落地，定位可能还没跟上
+        own = tuple(self._stands(spot))
+        den = self._den(own[0][:2]) if ON_FOOT else None
+        shut, avoid = None if den is not None else self.land.shut, () if den is None else hunt_plan.den_off(self.data, den)
+        posts = hunt_plan.posts(self.data, self._here() or spot.where, own, shut=shut, drop=True, around=AROUND_M if ON_FOOT else 0., avoid=avoid)       # 刚落地，定位可能还没跟上
         # 主人 2026-12-23：只有特殊的不许打，打到别的普通的没关系。单子外的不专门去打，也不算在只数里；单子外的精英不碰
         count = math.ceil(self.plan.wanted(spot) - .01)
         ours = {SPECIES[code][0] for code in _codes(spot) if code in SPECIES} & self.names.wanted & set(self.badges)
+        gone = sum(key == spot.key and self.clock() - when < FALLEN_S for when, key in self.fallen)          # 刚才在挨着的那一群跟前，已经打倒了它几只
+        around = self._around(spot)
+        self.whose = tuple(key for key, _ in around)
+        self.patch = foot_lane.Patch(self.data, [at[:2] for at in own], shut=shut, avoid=avoid) if ON_FOOT else None
+        posts = posts if gone < count else []       # 这一群的刚才都打倒过了：就地转一圈看看，不再一个个站位走过去（20261229_162557 第 9 场，白走十八秒）
         self._square_up(minutes=30., aloof=True, grand=True,
-                        count=count, exact=len(spot.stands) == count,          # 刷新点有几个就是几只，不会多出来
-                        goals=[partial(self._ahead, post, sure=True) for post in posts], clear=self._clear, post=self._post,
-                        homes=[partial(self._ahead, at[:2]) for at in self._stands(spot)],
-                        badges=[self.badges[name] for name in ours] or None, arms=None if self.who else self.arms, who=self.who, tell=self._hint)
+                        count=max(1, count - gone), exact=len(spot.stands) == count,          # 刷新点有几个就是几只，不会多出来
+                        goals=[self._post_way(post, shut, avoid) for post in posts], clear=self._clear, path=self._path, spot=self._here, unseen=partial(self._unseen, own, shut, avoid), scattered=self._scattered(own), post=self._post,
+                        homes=[partial(self._ahead, at[:2]) for _, at in around], mine=len(own),
+                        badges=[self.badges[name] for name in ours] or None, arms=self.arms, who=self.who, tell=self._hint, scouted=self.scouted, lean=play.LEAN - LIFT_DEG * self.raised)
+        self.scouted = False                        # 只管刚到的这一场：在原地等重生的，冒出来的都是新的
         return ""
+
+    def _loyal(self, seat=None):
+        """上场的那位带着星云伊欧：人按左键它才跟着打，打的就是锁着的那一只，不按就不动。所以不用等来路看清，一直召在外面。
+        seat 是现在几号位在场，不给就看一眼。在场的不是她（倒下了、没换上来、认不出）：跟着的是别人的奇波，会自己去打，照老规矩。"""
+        if not (KEEP_OUT and ALONG and self.nebula is True and self.who > 0):
+            return False
+        return (self._on_field(guess=False) or self._on_field(guess=False) if seat is None else seat) == self.who          # 一眼没认出头像的，再看一眼
+
+    def _pet_ready(self):
+        """开打以前：来的路上小地图一路看清了没有特殊奇波，才把自己的奇波带着打；没看清的、旁边标着特殊奇波的，照旧先收好、亲眼看到收好了才动手。
+        带着星云伊欧的一直召在外面，每回落了地都看一眼；只有一百多米内真看准过一只特殊的才收。以前小地图边上闪一下、骑过来那几秒没看够就收了，飞得高的整处打不到（20261230_062859 第 1、3 场）。"""
+        loyal = self.spotted is None and self._near(self._today() or ()) is None and self._loyal()          # spotted：刚才站着看的时候像是有一只，还没交给流程
+        if loyal or ALONG and self.scouted and self._bare_of_specials():
+            self._bring(loyal)
+            return True
+        self.along, self.along_at = False, -math.inf
+        return self._kibo_in()
+
+    def _bring(self, always=False):
+        """把自己的奇波带在身边：右边写着「召出奇波」就按一下 Z。飞着、传送都跟着，隔一阵才看一眼。没带奇波的、认不出字的，照旧自己打。
+        always：要一直在外面的，每回都看，几回没召出来也接着召。"""
+        now = self.clock()
+        if not ALONG or not always and self.no_pet >= NO_PET or now - self.along_at < (CALL_S if always and self.along else 0. if always else ALONG_S):
+            return
+        hint = str(self.task._hint_text() or "")
+        stopped = lambda: always and (_paused(self.task) or self.loop.held)          # 点了停止、暂停的，后面一下都不按
+        if always and "召出" in hint and "唤回" not in hint and not stopped():          # 刚下坐骑、刚收过的那一下游戏不理：没出来再按一回。中间那行字先等它换过来，不然又把它收回去了
+            self.task._tap(play.key_for("pet"), .08)
+            self.wings().sleep(.9)
+            hint = str(self.task._hint_text() or "")
+            self.record.row(pet="召出来", out="唤回" in hint)
+        if "唤回" in hint:
+            self.along, self.along_at, self.no_pet = True, now, 0
+        elif "召出" in hint and not stopped():
+            self.task._tap(play.key_for("pet"), .08)
+            self.wings().sleep(.6)                  # 亲眼看到出来了才算：没出来的当成在外面，等下看到特殊奇波要收它，那一下反而把它放出来
+            self.along, self.no_pet = "唤回" in str(self.task._hint_text() or ""), self.no_pet + 1
+            self.along_at = now if self.along else now - ALONG_S + 6.
+            self.record.row(pet="召出来", tries=self.no_pet)
+
+    def _pet_words(self, frame):
+        """这一张画面右边那行字：「唤回奇波」是在外面，「召出奇波」是没在。骑着的、没认出来的两样都没有。"""
+        return "".join(box.name for box in self.task.ocr(.78, .66, 1., .8, frame=frame) or ())
+
+    def _call_out(self, frame, t):
+        """打着的时候隔几秒看一眼右边那行字：写着「召出奇波」的，它没在外面，当场召出来。换过人、它倒下了、放哨虚惊一场收回去的，都从这里补上。
+        像有特殊奇波的那一阵、旁边真看准过一只的、刚收回去三秒以内的不召；点了停止、暂停的也不召。"""
+        fight, now = self.fight, self.clock()
+        if (now - self.called_at < (CALL_S if fight.pet else CALL_AGAIN_S) or fight.says != play.NONE or t - fight.stowed_at < CALL_S or self.loop.run["special"]
+                or self.loop.phase not in ("watch", "fight") or self.loop.held or _paused(self.task) or self._near(self._today() or ()) is not None):
+            return
+        self.called_at = now
+        words = self._pet_words(frame)
+        if "唤回" in words:
+            fight.pet = True
+        elif "召出" in words:
+            fight.pet = False
+            if not (self.loop.held or _paused(self.task)):          # 认字的工夫里点了停止的，不按
+                fight.call()
+        self.along, self.along_at = bool(fight.pet), now
+
+    def _stow_pet(self):
+        """要去特殊奇波跟前、要跑开：先把自己的奇波收回来，它在外面会自己去打。打着的时候刚收过的，等右边那行字换过来再看，不然又把它召出来。"""
+        if (fight := self.fight) is not None and 0. <= self.clock() - getattr(fight, "stowed_at", -math.inf) < 1.:
+            self.wings().sleep(.7)
+        self.along, self.along_at = False, -math.inf
+        away = self.task._recall_kibo()
+        if away and self.fight is not None:
+            self.fight.pet = False                  # 已经收好了：打法那边看到特殊奇波别再按一下 Z，那是把它又放出来
+        return away
 
     def _grab(self):
         """拿起快手，拿不起来返回为什么。"""
@@ -1706,12 +2753,77 @@ class HuntPort:
         self.trail, self.lied = (), None
         self.fight = play.Play(self.quick, team, policy, level=self.level, lookout=self.senses.watch(self.told), reader=self.senses.reader(),
                                diary=_Page(self.record, self.record.t(), self.number), names=self.anyone, alone=True,
-                               tall={SPECIES[code][0]: metres for code, metres in self.tall.items() if code in SPECIES}, **more)
+                               tall={SPECIES[code][0]: metres for code, metres in self.tall.items() if code in SPECIES}, gaze=camera_check.view_yaw if self.no_ride is not None else None, pet=self.along, loyal=self._loyal(self.who), **more)          # 小地图上量镜头朝哪边，只有打群落的用：捡蛋、宝箱被缠上的还是老样子
         self.ui_at = self.clock()
 
     @staticmethod
     def _stands(spot):
         return spot.stands or ((spot.x, spot.z, None),)
+
+    def fell_there(self, key):
+        """这一处的，刚才在挨着的那一群跟前就打倒了几只。"""
+        return sum(one == key and self.clock() - when < FALLEN_S for when, one in self.fallen)
+
+    def _around(self, spot):
+        """追到哪里都算自己的：这一群的，和单子上离它 NEXT_DOOR_M 米以内别的几群的刷新点。洞里的蝙蝠在两群中间来回飞，以前锁到了也嫌是别的群的不打，到了那一群又找不着（12-29 实机第五、六圈）。"""
+        own = tuple(self._stands(spot))
+        return (*((spot.key, at) for at in own),
+                *((other.key, at) for other in self.plan.spots if other.key != spot.key for at in self._stands(other) if min(dist(at[:2], mine[:2]) for mine in own) <= NEXT_DOOR_M))
+
+    def _post_way(self, post, shut, avoid):
+        """走到站位 post 的问法，和 _ahead 一样。直着走得到的直着走；中间有水、有坎、有石头的绕几步：朝下一个拐弯走，还有几米照绕着走的算，末了多说一个数是到拐弯还有几米。"""
+        lane, asked, cut = [], -math.inf, False
+
+        def ask():
+            nonlocal lane, asked, cut
+            here, now = self._here(), self.clock()
+            if here is None or not ON_FOOT:
+                return self._ahead(post, sure=True)
+            if now - asked > 2.:                    # 头一回问、中间去打了一阵回来的：从现在站的地方重新找怎么走
+                straight = hunt_plan._walkable(self.data, here, post, shut, True)
+                lane = [post] if straight else list(foot_lane.lane(self.data, here, post, shut=shut, avoid=avoid, most=hunt_plan.RUN_FAR_M))
+                cut = False
+                if not lane:                        # 绕不过去：再问细网格，最近能走到离它几米。隔着岩壁、站在崖底的，差得远就别走了（主人 12-29：「不用顶三回就走啊，不是能地形碰撞网格吗」）
+                    near = self.patch.toward(here, post) if self.patch is not None else None
+                    cut = near is not None and near[1] > CUT_OFF_M
+                    lane = list(near[0]) if near is not None and near[0] and not cut else [post]
+            asked = now
+            if cut:
+                return (*(self._ahead(post, sure=True) or (dist(here, post), None)), 0., True)
+            while len(lane) > 1 and dist(here, lane[0]) < PASS_M:
+                lane.pop(0)
+            way = self._ahead(lane[0], sure=True)
+            return way if way is None or len(lane) == 1 else (way[0] + foot_lane.length(lane[0], lane[1:]), way[1], way[0])
+        ask.near = partial(self._ahead, post)
+        return ask
+
+    def _unseen(self, own, shut, avoid, stood, felled, by=None):
+        """这一群的刷新点，还有哪个没看过：打倒谁的时候站在它旁边、转完一圈的时候离它够近又没东西挡着的，都算看过。返回走过去的问法，都看过了、走不到的是 None。"""
+        here = self._here()
+        left = [at[:2] for at in own if not any(dist(spot, at[:2]) <= (by or BY_M) for spot in felled) and not any(dist(spot, at[:2]) <= hunt_plan.SIGHT_M and self._in_view(spot, at[:2]) for spot in stood)]
+        if here is None or not left or not ON_FOOT:
+            return None
+        for at in sorted(left, key=lambda at: dist(here, at)):
+            if dist(here, at) <= CORNER_M and foot_lane.lane(self.data, here, at, shut=shut, avoid=avoid, most=CORNER_M):
+                return self._post_way(at, shut, avoid)
+        return None
+
+    def _scattered(self, own):
+        """这一群的刷新点是不是散得开、互相挡着：是的话，站在一个点上看不全。"""
+        return any(dist(a[:2], b[:2]) > hunt_plan.SIGHT_M + 1. or not self._in_view(a[:2], b[:2]) for k, a in enumerate(own) for b in own[k + 1:])
+
+    def _in_view(self, a, b):
+        """站在 a，看不看得到 b 那里飘着的一只：从镜头那么高直着看过去，中间没有石头、柱子、坡挡着。"""
+        ground, solids, gap = self.data.surface.at, self.data.solids, dist(a, b)
+        if (low := ground(*a)) is None or (far := ground(*b)) is None or gap < 3.:
+            return True
+        for metres in np.arange(1.5, gap - 1., 1.):
+            share = metres / gap
+            x, z, y = a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share, low + EYE_M + (far - low) * share
+            floor = ground(x, z)
+            if floor is not None and floor > y or solids is not None and any(bottom < y < top for bottom, top in solids.intervals(x, z)):
+                return False
+        return True
 
     def _ahead(self, post, sure=False):
         """离那个站位还有几米、要往右转多少度（不知道朝哪边的是 None；sure：要照它转镜头，说不准的也是 None）。认不出自己在哪整个是 None。位置只用 here：定位是另一条线程在更新，前后两眼可能一眼有、一眼没有（12-23 22:38 实机，整趟停了）。"""
@@ -1726,6 +2838,9 @@ class HuntPort:
         """镜头朝哪边（度），不知道是 None。小地图箭头是人脸朝哪边，正往前走着的才和镜头一致，这时候就信它，顺手记下来；没走起来的，信刚记下的加上自己转过的。
         sure：往站位走的时候问的，要照它转镜头。锁定带着镜头转过、记下的也旧了，就说不知道，不拿老箭头顶；不知道的、和刚走过的路差得太多的，照走过的路算，顺手记下来。
         水边、亮的地上箭头认不出，记着的又是锁定转镜头以前的：以前就这么背着它们走，一场从十三米走到四十七米，花了一百多秒（20261225_155555 第 18 场）。"""
+        if (seen := self._seen_way()) is not None:             # 小地图上量出来的最准，站着、横着走、被锁定带着转都一样
+            self.aim, self.aim_at, self.lied = seen - self.fight.heads.pan, self.clock(), None
+            return seen
         look, trod, arrow = self._reckoned(fix, sure), self._trod() if sure else None, fix.heading is not None
         if trod is None or arrow and self.fight.strode() <= STRODE_S:           # 箭头认得出的，等它走起来就准了
             return look
@@ -1738,6 +2853,11 @@ class HuntPort:
         if arrow and look is not None and not doubt:
             self.lied = fix.heading
         self.aim, self.aim_at = aim, self.clock()
+        return way
+
+    def _seen_way(self):
+        """打着的时候，从画面上小地图那块扇形量出来的镜头方向；量不出来是 None。"""
+        way = self.fight.gazing() if isinstance(self.fight, play.Play) else None
         return way
 
     def _tread(self, here):
@@ -1790,16 +2910,48 @@ class HuntPort:
 
     def _clear(self, way, metres):
         """从人这里往镜头的右边 way 度走这么几米，走不走得过去：没有坎、没有水、没有不许去的，也没有走得离这一群太远。认不出自己在哪、朝哪的，说不准，是 None。"""
-        fix, here = self.state(), self._here()
-        look = None if here is None or self._lying(fix.heading) else self._facing(fix)
+        fix, here, seen = self.state(), self._here(), self._seen_way()
+        if here is not None and seen is not None:
+            a = math.radians(seen + way)
+            return self._opens(here, a, metres)
+        away = SQUARE and self.fight.askance()          # 人脸没朝着镜头那边：箭头不作数，只认记下的方向、走过的路，都没有就是说不准，不能说成走不过去
+        look = None if here is None or away or self._lying(fix.heading) else self._facing(fix)
         if here is not None and look is None:           # 箭头认不出、刚被走过的路推翻过：照刚记下的方向
             self._tread(here)
             look = self._facing(fix, sure=True)
         if look is None or not self._walked(here):          # 刚落地还没走开，朝哪边没核对过：问的可能是另一边
             return None
-        a, stray = math.radians(look + way), lambda at: min(dist(at, stand[:2]) for stand in self._stands(self.loop.spot))
+        return self._opens(here, math.radians(look + way), metres)
+
+    def _path(self, way, metres):
+        """要走到镜头右边 way 度、metres 米外的那只跟前，对着碰撞网格先朝哪边迈：(右边几度, 到拐弯几米, 一共几米, 走到头还差几米)。已经在离它最近的地方了，头一样是 None。
+        认不出自己在哪、朝哪的，出了那一片的，整个是 None。"""
+        here, seen = self._here(), self._seen_way()
+        if self.patch is None or here is None or seen is None:
+            return None
+        a = math.radians(seen + way)
+        got = self.patch.toward(here, (here[0] + metres * math.sin(a), here[1] + metres * math.cos(a)))
+        if got is None:
+            return None
+        points, short = got
+        if self._baited(here, a, min(metres, BAIT_M)):
+            return None, 0., 0., short, True
+        left = foot_lane.length(here, points)
+        if not points or short > 0. and left < 1.:
+            return None, 0., 0., short
+        spot = points[0] if len(points) == 1 else self._along(here, points, min(left, LOOK_M))          # 朝前面几米的地方走，不盯着脚边那个拐弯：一格一格地拐，人就一顿一顿的
+        return angle_diff(bearing(*self.data.pixel(*here), *self.data.pixel(*spot)), seen), dist(here, spot), left, short
+
+    def _baited(self, here, a, metres):
+        """从 here 朝地图上弧度 a 那边走这么几米，会不会走进洞里首领的圈。已经在圈边上、往外走的不算。"""
+        there = here[0] + metres * math.sin(a), here[1] + metres * math.cos(a)
+        return any(dist(there, at) < far and dist(there, at) < dist(here, at) for *at, far in (self.patch.avoid if self.patch else ()))
+
+    def _opens(self, here, a, metres):
+        """从 here 朝地图上弧度 a 那边走这么几米，走不走得过去，有没有走得离这一群太远。"""
+        stray = lambda at: min(dist(at, stand[:2]) for stand in self._stands(self.loop.spot))
         ahead = lambda far: (here[0] + far * math.sin(a), here[1] + far * math.cos(a))
-        return stray(ahead(metres)) <= max(FOLLOW_M, stray(here)) and hunt_plan._walkable(self.data, here, ahead(metres + hunt_plan.CLEAR_M), self.land.shut)
+        return stray(ahead(metres)) <= max(FOLLOW_M, stray(here)) and not self._baited(here, a, metres + 1.) and hunt_plan._walkable(self.data, here, ahead(metres + hunt_plan.CLEAR_M), self.land.shut)
 
     def _post(self):
         """人在哪、小地图箭头朝哪、落地时镜头朝哪、每个刷新点还有几米、在哪个方位。只写进记录，以后对方向用。"""
@@ -1808,7 +2960,7 @@ class HuntPort:
             return None
         self._tread(here)
         degrees = lambda way: None if way is None else round(float(way), 1)
-        return dict(at=[round(v, 1) for v in here], arrow=degrees(fix.heading), aim=degrees(self.aim),
+        return dict(at=[round(v, 1) for v in here], arrow=degrees(fix.heading), aim=degrees(self.aim), look=degrees(self._seen_way()),
                     spots=[[round(dist(here, at[:2]), 1), round(bearing(*self.data.pixel(*here), *self.data.pixel(*at[:2])))] for at in self._stands(self.loop.spot)])
 
     def _felled(self, fight):
@@ -1816,8 +2968,23 @@ class HuntPort:
         return min(fight.tally.kills, self.room + fight.more())
 
     def _put_down(self):
+        if self.quick is not None and self.fight is None:           # 手拿起来了，这一场没摆好就出了错：先把手收掉，不然以后每一眼都在这里报错
+            quick, self.quick = self.quick, None
+            quick.__exit__(None, None, None)
+            return
         if self.quick is not None:
+            if self.along and not getattr(self.fight, "pet", True):     # 打到一半把奇波收回去了：下一处不能当它还在外面
+                self.along, self.along_at = False, -math.inf
+            try:
+                self.parted = self._facing(self.state()), self.clock()                      # 收手的时候镜头朝哪边：接着召坐骑，先转过去
+                if self.fight.scouted and not getattr(self.fight, "battling", False) and self.fight.says == play.NONE and not self.fight.lookout.sure and (here := self._at()) is not None:          # 打的时候也一直在看小地图：到这会儿还是看清了的，接着跑去下一处不用重新算
+                    self.cleared = self.clock(), here
+            except Exception as error:              # 号被挤下线、停止、付费画面：一问就抛。先把手收掉、键松开，该停的后面再问一次照样停（20261229_221305）
+                self.parted, self.cleared = (None, -math.inf), (-math.inf, None)
+                logger.info("收手的时候问不出镜头朝哪边：%s", error)
             quick, fight, self.quick, self.fight = self.quick, self.fight, None, None
+            self.up = (fight.brain.active or 0, time.monotonic()) if isinstance(getattr(fight.brain, "active", None), int) else self.up
+            self.fallen = [one for one in self.fallen if self.clock() - one[0] < FALLEN_S] + [(self.clock(), self.whose[k]) for k in getattr(fight, "guests", ()) if k < len(self.whose)]
             self.aim = None if self.aim is None else self.aim + fight.heads.pan         # 这一场转过的度数记着，下一场从零数
             try:
                 fight.release()
@@ -1833,7 +3000,7 @@ class HuntPort:
         """快手的一眼。返回 (Look, 画面)。"""
         if self.quick is None:
             self._renew()
-            if not self._kibo_in():
+            if not self._pet_ready():
                 return self._blur(why=KIBO_OUT), None
             if why := self._take_up():
                 return self._blur("user", why), None
@@ -1855,7 +3022,14 @@ class HuntPort:
             return self._glance()
         t = self.ui_at = shot.t
         fight, says = self.fight, self.fight.lookout.glance(shot.frame, shot.t)
+        if says in (play.MAYBE, play.FOUND):
+            if fight.pet is None:                   # 刚按过召出、还没看见出来没有：在外面的才收，没出来的再按一下反而放出来了
+                words = self._pet_words(shot.frame)
+                fight.pet = True if "唤回" in words else False if "召出" in words else None          # 这一眼让特效盖住了的，下一眼再认
+            fight._stow(shot.t)                     # 这一眼比打法自己那一眼先看到：自己的奇波当场收回去，别等到下一拍
         reading, _ = self._read(shot.frame, t)
+        if says not in (play.MAYBE, play.FOUND) and self._loyal(reading.active or 0):
+            self._call_out(shot.frame, shot.t)
         targets, hp, why = fight.sight() if self.loop.phase == "watch" else fight.left(), self._health(reading), ""
         over = fight.end.why if fight.end is not None else ""
         if over in ("won", "fled"):
@@ -1870,7 +3044,7 @@ class HuntPort:
         elif fight.unread and not targets:
             targets, why = None, "它们头上的字一直认不出来，说不准是不是要打的"
         return self._told_of(fight.lookout, says, t, fighting=fight.chased() or reading.in_battle, hp=hp, targets=targets,
-                             counted=(self.number, self._felled(fight), fight.most), enough=fight.full(), why=why, empty=over == "none" and getattr(self.hands, "own", False) is True, high=over == "high", hurt=fight.tally.kills > 0 or fight.tally.hurt_at > -math.inf), shot.frame
+                             counted=(self.number, self._felled(fight), fight.most), enough=fight.full(), why=why, empty=over == "none" and getattr(self.hands, "own", False) is True, high=over == "high", hurt=fight.tally.kills > 0 or fight.tally.drew), shot.frame
 
     def _not_away(self):
         """这只快手停了手。是因为他切走的就抛出去：等他回来就是，不能当成要停下来等人点「继续」。"""

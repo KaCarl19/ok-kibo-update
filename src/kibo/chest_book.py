@@ -64,8 +64,8 @@ def _day(when):
 
 
 @lru_cache(maxsize=4)
-def _shipped(region):
-    """(每组每天出几个, 每一处)。底图像素自己换算，不去展开十几兆的地形。"""
+def _shipped(region, _able=None):
+    """(每组每天出几个, 每一处)。底图像素自己换算，不去展开十几兆的地形。_able 只用来分开记：许不许从旁边进（side_way.able）换了，第二样要重新算；只要第一样的不用给。"""
     from src.kibo import side_way
     from src.kibo.chest_pick import SHUT
     from src.kibo.patrol_mesh.extract import MAPS
@@ -82,7 +82,8 @@ def _shipped(region):
 
 def spots(region):
     """随包的，不带今天的情况。"""
-    return _shipped(region)[1]
+    from src.kibo import side_way
+    return _shipped(region, side_way.able())[1]
 
 
 def _read():

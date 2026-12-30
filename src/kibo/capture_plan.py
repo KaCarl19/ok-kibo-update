@@ -552,6 +552,7 @@ class Purse:
             _tickets[ticket] = None, 0., ""
         self.rules, self.skips, self.picks, self.book, self.spent = rules, skips, picks, book or Book(), {}       # spent：这一回用掉的，编号 → (用在谁身上, 结果, (几级, 哪一种特殊的))
         self.held = None                            # 上次在星结界面里亲眼看到手上有哪几种卡，还没看过是 None
+        self.counts = {}                            # 那时候各有几张；没点过头的只记个有
 
     def left(self, target, whole=False):
         """在这一只身上还能用几张。返回 (张数, 用完了是因为哪一条)。今天的、它身上的都照账数，重开过也不会忘。
@@ -588,7 +589,7 @@ class Purse:
 
     def saw(self, stock):
         """手上各有几张，亲眼看过、数过的：{卡: 张数}。"""
-        self.held = {key for key, n in stock.items() if n}
+        self.held, self.counts = {key for key, n in stock.items() if n}, dict(stock)
 
     def hopeless(self, code) -> str:
         """还没飞过去就知道投不了的，返回为什么。code 空的是不知道那里住着谁。有一种可能还投得了、说不准的，都是空串：去看了才知道。"""

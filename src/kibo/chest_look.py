@@ -288,6 +288,12 @@ def loot(rows, before=()) -> bool:
     return len(names) >= PLENTY or any(word in name for name in names for word in ("尤尼", "元素微粒", "灵粹", "星结卡"))
 
 
-def costs(rows) -> bool:
-    """画面上写着要花东西。"""
-    return any(word in str(row) for row in rows or () for word in ("消耗", "原初之流"))
+def costs(rows, lang="") -> bool:
+    """画面上写着要花东西。lang 是外服：rows 里要有没转过的原字，再查那个服自己的说法；一个字都没认出来的，也当要花东西。"""
+    if any(word in str(row) for row in rows or () for word in ("消耗", "原初之流")):
+        return True
+    if not lang:
+        return False
+    from src.kibo.ai_control import COSTS
+    rows = ["".join(str(row).split()) for row in rows or ()]
+    return not any(rows) or any(word in row for row in rows for word in ("消耗", "原初之流", *COSTS.get(lang, ())))

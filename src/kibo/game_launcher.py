@@ -1,13 +1,16 @@
 """子会话启动流程：看启动器和标题页，决定下一步点哪里。画面判定与操作分开，键鼠由 camera.enter_world 发（docs/spec/start.md）。"""
+from collections import Counter
 from pathlib import Path
 import logging
 import re
 from threading import Lock
 import time
+from typing import NamedTuple
 
-from src.kibo import game_screen, kicked
-from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, SERVERS, canonical, detect, game_exe
+from src.kibo import game_screen, game_version, kicked, servers
+from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, _written_here, canonical, detect, game_exe
 from src.kibo.run_recorder import keep_newest
+from src.kibo.servers import CN, JA, KO, NAMES, NOT_MADE, Proof, of_game
 
 RISK = "我已了解键鼠模拟的封号风险"
 PAID = "允许处理氪金相关画面"
@@ -37,6 +40,42 @@ class SignedOut(LaunchPaused):
 
 class LauncherClickStale(Exception):
     """输入助手关遮挡窗口用的时间超过了点击请求的有效期，没有点。可以重新看画面再点。"""
+
+
+STARTERS = {JA: "日服的启动器（Yostar公式ランチャー）"}       # 名字来自第三方资料，没有亲眼看过
+
+
+def refusal(proof=None, chosen="", screen=None, *, opened=False):
+    """为什么不替他开、不替他点。空串是没有理由不行。
+
+    proof 是 servers.of_game 说的，给了却认不出的也不行；chosen 是他在设置里选的；screen 是画面上看着是哪个服，不给就不看。opened：游戏已经开着，只差进去。"""
+    if KO in (proof and proof.lang, screen):
+        return f"{NOT_MADE}。请改开国服、日服或者繁中服的游戏，再点开始。"
+    if chosen in NAMES:
+        lang, said = chosen, f"你在设置里选的是{NAMES[chosen]}（选错了可以去改）"
+    elif proof and proof.lang in NAMES:
+        lang, said = proof.lang, f"{'开着' if opened else '找到'}的游戏{'' if proof.sure else '像'}是{NAMES[proof.lang]}的"
+    elif screen in NAMES:
+        lang, said, opened = screen, f"画面上看着是{NAMES[screen]}", True
+    elif proof and proof.lang != CN:
+        lang, said = None, "没认出这个游戏是哪个服的"
+    else:
+        return ""
+    if opened:
+        return f"{said}，软件不会替你点启动器和「开始旅程」。请自己登录，进到大世界，再点开始。"
+    return f"{said}，软件不会替你开。请用{STARTERS.get(lang, '它自己的启动器')}打开游戏、登录，进到大世界，再点开始。"
+
+
+def raw_texts(boxes):
+    """没转成国服用词以前的字。认是哪个服只能看这个：转过的「開始旅程」和国服一个字不差。"""
+    return [raw if isinstance(raw := getattr(box, "raw_name", None), str) else box.name for box in boxes]
+
+
+def looks_abroad(texts):
+    """这一屏原来的字像哪个外服，不像是 None。国服偶尔会有一块读成繁体，所以外服的写法比国服独有的写法多才算。「公告」哪个服都这么写，两边都不算。"""
+    said = Counter(lang for text in texts if (lang := detect(text)) != CN or _written_here(text))
+    abroad = [lang for lang in NAMES if said[lang]]
+    return (JA if JA in abroad else abroad[0]) if sum(said[lang] for lang in abroad) > said[CN] else None
 
 
 LAUNCHER_STALE_LIMIT = 3
@@ -334,13 +373,16 @@ def _boot_progress(names: list[str]) -> bool:
         r"正在(?:检查|校验)(?:更新|资源|文件)?[.…·]*(?:[（(]\d{1,3}(?:\.\d{1,2})?%[）)])?", rest[0]) is not None)
 
 
-def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, size=(1080, 1920)):
-    languages = {detect(b.name) for b in boxes}
-    foreign = lang in ("ja", "zh-TW") or bool(languages.intersection(("ja", "zh-TW")))
+def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, size=(1080, 1920), raw=None):
+    """raw 是没转过的字，用来认是哪个服；给空的就是已经知道是国服，不用认。不给的只在标题页认，字从 boxes 里取。"""
+    abroad = next((one for one in (lang, *(detect(b.name) for b in boxes)) if one in NAMES), None)
     # 标题按钮前后有装饰点，OCR 会读成「·开始旅程」（2026-12-10 1.0.4 实测停在标题画面）。Claude
     names = _normalised_names([canonical(box.name) for box in boxes])
     text = "\n".join(names)
     joined = "".join(names)
+    if raw is None and (title_screen(text) or any(name in ENTRY_WORDS for name in names)):
+        raw = raw_texts(boxes)
+    abroad = abroad or raw and looks_abroad(raw)
     if _passive_check(names) or _boot_progress(names):
         return "等待", None
     # 自动登录成功后顶部闪过「…欢迎回来」和「切换账号」（2026-12-21 实测）。横幅自己会消失，只等不点；
@@ -380,8 +422,8 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
     if world and not (reward or card) and menu_count < 4 and not any(name in entry + close for name in names):
         return "就绪", None
     paid = _paid(names)
-    if foreign:
-        return ("遇到氪金画面" if paid else "请手动把游戏开到大世界后再开始跑图"), None
+    if abroad:
+        return ("遇到氪金画面" if paid else refusal(screen=abroad)), None
     if _ambiguous_entry([name for name, box in zip(names, boxes) if not _title_furniture(name, box, size)],
                         launcher=False, on_title=title_screen(text)):
         return ("遇到氪金画面" if paid else "需要人工确认标题画面"), None
@@ -467,69 +509,55 @@ def _game_in(folder, depth=2):
     return None
 
 
-def installed_games(read_uninstall=None):
-    """从卸载信息找已安装的游戏（只读注册表）。返回 [(游戏 exe, 是否官方启动器版)]，官方版在前。
-    新装的 ok 没连过游戏，设备里没有路径（2026-12-10 测试安装实测「未找到设备记录的游戏程序路径」）。Claude"""
-    rows = (read_uninstall or _read_uninstall)()
-    official, other = [], []
-    for name, location, icon, uninstall in rows:
-        text = f"{name}{location}{icon}{uninstall}"
-        if not any(word in text for word in ("蓝色星原", "AzurPromilia")):
-            continue
-        if icon and Path(icon.split(",")[0].strip('"')).name.lower() == LAUNCHER_NAME:
-            root = Path(location) if location else Path(icon.strip('"')).parent.parent
-            game = _game_in(root)
-            if game is not None and not server_of(game):
-                official.append((game, True))
-        elif uninstall:
-            folder = Path(uninstall.strip('"').split('" ')[0]).parent
-            game = _game_in(folder, 0)
-            if game is not None and not server_of(game):
-                other.append((game, False))
-    seen, result = set(), []
-    for game, is_official in official + other:
-        if str(game).lower() not in seen:
-            seen.add(str(game).lower())
-            result.append((game, is_official))
-    return result
+class Found(NamedTuple):
+    exe: Path
+    proof: Proof                    # 哪个服，凭什么（servers.of_game）
+    launcher: Path | None           # 官方启动器，WeGame 版没有（它文件夹里也有个同名的，不是这个）
 
 
-def server_of(game):
-    """看程序名是哪个外服的：ja、zh-TW，别的是空的。国服和说不准的都是空的，台服的程序名没有确证。"""
-    name = Path(game).stem.lower()
-    return next((lang for word, lang in (("jp", "ja"), ("tw", "zh-TW"), ("tc", "zh-TW"), ("hk", "zh-TW"))
-                 if re.fullmatch(rf"azurpromilia[ _-]?{word}\d*", name)), "")
+# 卸载信息里的名字。日服的来自第三方资料（azur-promilia-optimizer，作者说在日服上试过），韩服的是按官网的名字推的，都没有亲眼看过
+GAME_NAMES = ("アズールプロミリア", "azupro", "azurpromilia", "藍色星原", "蓝色星原", "아주르프로밀리아")
 
 
-# 日服卸载信息里的名字。来自第三方资料（azur-promilia-optimizer，作者说在日服上试过），我们没有亲眼看过
-FOREIGN_NAMES = ("アズールプロミリア", "azupro", "azurpromilia", "藍色星原", "蓝色星原")
-FOREIGN_LAUNCHERS = {"ja": "Yostar公式ランチャー"}
-
-
-def foreign_games(read_uninstall=None):
-    """找日服、繁中服装在哪（只读注册表和文件名）：[(游戏 exe, 哪个服)]。只用来认服和说话，不替人开。"""
-    result = {}
+def games(read_uninstall=None, registry=None):
+    """这台电脑上装着的游戏，哪个服的都算（只读注册表和文件名）。国服在前，有官方启动器的最前，韩服、认不出是哪个服的最后。
+    新装的软件没连过游戏，设备里没有路径（2026-12-10 实测），全靠这里找。"""
+    registry = servers.installs() if registry is None else registry
+    spots = []                                      # 每一份装在哪：(是不是官方启动器装的, [可能的文件夹, …])，从最准的找起
     for name, location, icon, uninstall in (read_uninstall or _read_uninstall)():
-        if not any(word in f"{name}{location}{icon}{uninstall}".lower() for word in FOREIGN_NAMES):
+        if not any(word in f"{name.replace(' ', '')}{location}{icon}{uninstall}".lower() for word in GAME_NAMES):
             continue
-        spots = [Path(location.strip('"'))] if location else []
-        for file in (icon.split(",")[0].strip('"'), uninstall.strip('"').split('" ')[0].split(' /')[0]):
-            if file:
-                spots += [Path(file).parent, Path(file).parent.parent]
-        for folder in spots:
-            if len(folder.parts) < 2:                   # 盘符底下不整个翻
-                continue
-            game = _game_in(folder)
-            if game is not None and server_of(game):
-                result.setdefault(str(game).lower(), (game, server_of(game)))
-                break
-    return list(result.values())
+        icon, uninstall = Path(icon.split(",")[0].strip('"')), Path(uninstall.strip('"').split('" ')[0].split(" /")[0])
+        near = [file.parent for file in (icon, uninstall) if file.name]
+        whole = icon.name.lower() == LAUNCHER_NAME                      # 官方启动器有直接装在盘符底下的，别的不整个盘翻
+        spots.append((whole, [folder for folder in [*([Path(location.strip('"'))] if location else []), *near, *(one.parent for one in near)]
+                              if folder.is_absolute() and (whole or len(folder.parts) > 1)]))
+    spots += [(False, [root]) for lang, roots in registry.items() if lang != CN for root in map(Path, roots) if len(root.parts) > 1]
+    found = {}
+    for official, folders in sorted(spots, key=lambda one: not one[0]):
+        if game := next(filter(None, map(_game_in, folders)), None):
+            found.setdefault(str(game).lower(), Found(game, of_game(game, registry=registry), launcher_path(game) if official else None))
+    return sorted(found.values(), key=lambda one: (one.proof.lang is None, one.proof.lang != CN, one.proof.lang == KO, one.launcher is None))
 
 
-def only_abroad(game, lang):
-    launcher = FOREIGN_LAUNCHERS.get(lang)
-    return (f"这台电脑上只找到{SERVERS[lang]}的游戏（{Path(game).name}），软件不会替你开它。"
-            f"请自己用它的启动器{f'（{launcher}）' if launcher else ''}打开游戏、登录、进到大世界，再点开始。")
+class NotOurs(LaunchPaused):
+    """找到的游戏不替他开。game 是那个程序，没有是 None：版本号还是要记的。"""
+    def __init__(self, message, game=None):
+        super().__init__(message)
+        self.game = game
+
+
+def pick(found, chosen=""):
+    """装着的里面该开哪个，只会是国服的。found 是 games() 的样子，chosen 是他在设置里选的服。没有能开的抛 LaunchPaused，那句话直接给他看。"""
+    if chosen in NAMES:
+        raise NotOurs(refusal(chosen=chosen), next((one.exe for one in found if one.proof.lang == chosen), None))
+    if ours := next((one for one in found if one.proof.lang == CN), None):
+        if ours.launcher is None:
+            raise LaunchPaused("只找到 WeGame 版游戏：请先在 WeGame 里启动游戏并进入大世界，再开跑")
+        return ours
+    if found:
+        raise NotOurs(refusal(found[0].proof), found[0].exe)
+    raise LaunchPaused("没找到游戏：请先用官方启动器打开一次游戏并进入大世界，再开跑")
 
 
 def _read_uninstall():
@@ -559,30 +587,34 @@ def _read_uninstall():
     return rows
 
 
-def game_path(manager, find_installed=installed_games, find_foreign=foreign_games):
-    devices = list(manager.device_dict.values())
-    paths = [manager.config.get("pc_full_path"), *(d.get("full_path") for d in devices)]
-    for value in paths:
-        if value:
-            path = Path(value)
-            if path.is_absolute() and game_exe(path.name) and path.is_file():
-                return path
+def _found():
     try:
-        found = find_installed()
+        return games()
     except Exception:
-        found = []
-    for game, official in found:
-        if official and launcher_path(game) is not None:
-            return game
-    if found:
-        raise LaunchPaused("只找到 WeGame 版游戏：请先在 WeGame 里启动游戏并进入大世界，再开跑")
-    try:
-        abroad = find_foreign()
-    except Exception:
-        abroad = []
-    if abroad:
-        raise LaunchPaused(only_abroad(*abroad[0]))
-    raise LaunchPaused("没找到游戏：请先用官方启动器打开一次游戏并进入大世界，再开跑")
+        return []
+
+
+HOME_TOO = "想玩国服的，先到「设置」里「是哪个服」选国服。"
+
+
+def game_path(manager):
+    """要开的国服游戏在哪：连过的先算，没连过的找一遍。玩的是外服、认不出是哪个服的，抛 LaunchPaused：不替人开。"""
+    chosen, last = game_version.chosen(), None
+    for value in (manager.config.get("pc_full_path"), *(one.get("full_path") for one in list(manager.device_dict.values()))):
+        path = Path(value or "")
+        if path.is_absolute() and game_exe(path.name) and path.is_file():
+            last = Found(path, of_game(path), None)
+            if last.proof.lang == CN and chosen not in NAMES:
+                return path                         # 连过的 WeGame 版也算：它文件夹里有自己的启动器，开的是那个
+            if chosen in ("", last.proof.lang):     # 上回连的是这个，玩的多半就是它。他在设置里选了别的服的，接着找
+                try:
+                    pick([last], chosen)
+                except NotOurs as error:            # 国服也装着的，说一声怎么换过去
+                    if not chosen and last.proof.lang in NAMES and any(one.proof.lang == CN for one in _found()):
+                        raise NotOurs(f"{error}{HOME_TOO}", error.game) from None
+                    raise
+    found = _found()
+    return pick(found or ([last] if last else []), chosen).exe
 
 
 LOOK_S = 20.                                        # 隔这么久看一次游戏还在不在。只看进程名，一次两毫秒
@@ -595,11 +627,8 @@ def game_open():
 
 
 def note_version(game):
-    """记下游戏是哪一版，好和本机的地形数据核对。只认国服：日服、繁中服的版本号是不是同一套还没见过，记错了会一直当成对不上，贴地就再也用不了。
-    台服的程序名可能和国服一样，所以在画面上认出过是外服的那个程序也不记。"""
-    from src.kibo import game_version
-    home = Path(game).name.lower() == GAME_EXES[0].lower() and not game_version.foreign(game)
-    return game_version.note(game) if home else None
+    """记下游戏是哪一版，好和本机的地形数据核对。每个服各记各的，认不出的、对不上的不记，都由 game_version.note 分。"""
+    return game_version.note(game)
 
 
 def look_once(manager):
@@ -607,13 +636,15 @@ def look_once(manager):
     if game_open():
         return None
     try:
-        return note_version(game_path(manager))
-    except LaunchPaused:
-        return None                                 # 没找到游戏，当作没见过
+        game = game_path(manager)
+    except LaunchPaused as error:
+        game = getattr(error, "game", None)         # 外服的不替他开，版本照记。没找到游戏，当作没见过
+    return note_version(game) if game else None
 
 
-def watch_version(manager, leaving):
-    """软件开着时守着：一打开看一眼，每次发现游戏关了再看一眼。在后台线程里叫，leaving 亮了就走。manager() 每次现要，设备会换。"""
+def watch_version(manager, leaving, each=lambda opened: None):
+    """软件开着时守着：一打开看一眼，每次发现游戏关了再看一眼。在后台线程里叫，leaving 亮了就走。manager() 每次现要，设备会换。
+    each(游戏开没开)：每看一回叫一次。"""
     was = True                                      # 一打开也当成刚关掉
     while not leaving.is_set():
         try:
@@ -622,6 +653,7 @@ def watch_version(manager, leaving):
                 game_screen.back()
                 look_once(manager())
             was = now
+            each(now)
         except Exception:
             logger.exception("没看成游戏是哪一版，过一会儿再看")
         leaving.wait(LOOK_S)
@@ -635,13 +667,27 @@ START_WORDS = ("启动游戏", "开始游戏")
 
 
 def launcher_path(game):
-    """游戏目录旁边的官方启动器，如 D:\\AzurPromilia\\1.0.2.2\\launcher.exe（多个版本取最新）。"""
-    game = Path(game)
-    roots = [game.parent.parent, game.parent]
-    found = [p for root in roots for p in [root / LAUNCHER_NAME, *root.glob(f"*/{LAUNCHER_NAME}")] if p.is_file()]
-    if not found:
-        return None
-    return max(found, key=lambda p: p.stat().st_mtime)
+    """游戏目录旁边的官方启动器，如 D:\\AzurPromilia\\1.0.2.2\\launcher.exe（多个版本取最新）。
+    好多游戏的启动器都叫这个名字：旁边的文件夹，名字是版本号的才算它自己的。"""
+    home, beside = Path(game).parent, Path(game).parent.parent
+    found = [p for p in (beside / LAUNCHER_NAME, home / LAUNCHER_NAME, *home.glob(f"*/{LAUNCHER_NAME}"),
+                         *(p for p in beside.glob(f"*/{LAUNCHER_NAME}") if re.fullmatch(r"\d+(?:\.\d+)+", p.parent.name))) if p.is_file()]
+    if any(of_game(p).lang in NAMES for p in beside.glob("*/*.exe") if game_exe(p.name) and p.parent != home):
+        found = [p for p in found if home in p.parents or HOME_PRODUCT in product(p)]        # 旁边还装着外服的：那边的启动器也这么摆，只要国服的
+    return max(found, key=lambda p: p.stat().st_mtime, default=None)
+
+
+HOME_PRODUCT = "蓝色星原"                            # 国服启动器文件上写的产品名「蓝色星原：旅谣」，繁中服写的是「藍色星原：旅謠」（2026-12-26 看过两边的文件）
+
+
+def product(path):
+    """程序文件上写的产品名，看不出来是空串。"""
+    import win32api
+    try:
+        return "".join(win32api.GetFileVersionInfo(str(path), rf"\StringFileInfo\{language:04X}{page:04X}\ProductName") or ""
+                       for language, page in win32api.GetFileVersionInfo(str(path), r"\VarFileInfo\Translation"))
+    except (win32api.error, TypeError):
+        return ""
 
 
 def _processes():
@@ -661,6 +707,59 @@ def _path_of(pid):
         return ""
 
 
+def running(session):
+    """那个桌面里开着的游戏是哪个服（servers.of_game）。没开着、文件认不出的是 None：交给画面认。"""
+    try:
+        for where, pid, name in _processes():
+            if where == session and game_exe(name) and (path := _path_of(pid)) is not None:
+                proof = of_game(path or name)       # 看不到在哪个文件夹的，日服的名字还认得出
+                return proof if proof.lang else None
+    except Exception:
+        logger.warning("没看成开着的游戏是哪个服", exc_info=True)
+    return None
+
+
+def own_running():
+    """用户自己的桌面上开着的游戏是哪个服，见 running。"""
+    from ok.child_session import win_api
+    return running(win_api.current_session_id())
+
+
+def here():
+    """游戏开在哪个桌面上，就看那边开着的是哪个服，见 running。"""
+    from ok.child_session import win_api
+    from src.kibo.map_service import uses_child_session
+    return running(win_api.child_session_id() if uses_child_session() else win_api.current_session_id())
+
+
+LISTEN_S = 5.                                       # 翻一遍所有的进程要十来毫秒，界面每一拍都问，隔这么久才真去翻
+_heard = float("-inf"), None                        # 几时翻的，开着的是哪个服
+
+
+def heard():
+    """这会儿开着的游戏是哪个服，见 here，几秒才真去看一回。没开着、认不出的是 None。"""
+    global _heard
+    if time.monotonic() - _heard[0] >= LISTEN_S:
+        try:
+            _heard = time.monotonic(), here()
+        except Exception:
+            logger.warning("没看成开着的游戏是哪个服", exc_info=True)
+            _heard = time.monotonic(), None
+    return _heard[1]
+
+
+def playing():
+    """现在玩的是哪个服：游戏开着就听那个游戏的文件，没开着、认不出的照上回玩的（game_version.server）。没碰到过外服的是 None。"""
+    proof = heard()
+    return proof.lang if proof else game_version.server()
+
+
+def korean_here():
+    """用户自己的桌面上开着的是韩服，返回要给他看的那句，不是的空串。后台桌面的由 camera.enter_world 看。"""
+    proof = own_running()
+    return refusal(proof) if proof and proof.lang == KO else ""
+
+
 def on_own_desktop(game=None):
     """用户自己的桌面上开没开着游戏、启动器，后台因此开不开得了。返回 HERE 里的代号，没有就是空串。只看，不关。
     game 是要开的那个游戏的路径。后台已经有游戏的不管自己桌面上有什么；看不了的当没有，照旧往下走。"""
@@ -670,7 +769,7 @@ def on_own_desktop(game=None):
         there = {name for session, _pid, name in rows if session == child}
         if any(map(game_exe, there)):
             return ""
-        right = launcher_path(game) if game else None               # WeGame 版没有官方启动器，能不能开两个不知道
+        right = launcher_path(game) if game else None               # WeGame 版找到的是它自己的那个。一个都没找到的，能不能开两个不知道
         # 装在哪：启动器有的直接放在这一层，有的在版本号的文件夹里
         home = right and (right.parent if right.parent in Path(game).parents else right.parent.parent)
         found = ""
@@ -791,7 +890,9 @@ def _tell_why_not(boxes, names, regions, raw, unknown, button):
 
 
 def launcher_labels(boxes, frame):
-    """从官方启动器 OCR 中剥离静态公告，窗口化桌面帧只保留保守局部区域。"""
+    """从官方启动器 OCR 中剥离静态公告，窗口化桌面帧只保留保守局部区域。像外服的启动器的，原来的字全部照给，下一步就不会点。"""
+    if looks_abroad(raw := raw_texts(boxes)):
+        return raw
     names = [b.name.replace(" ", "").strip() for b in boxes]
     if not hasattr(frame, "shape"):
         return names
@@ -881,7 +982,7 @@ def launcher_labels(boxes, frame):
     date = unique(r"\d{2}[-./]\d{2}", .425, .85, .025, .018)
     if None in (start, headline, date, *tabs) or not .90 <= getattr(boxes[start], "confidence", 0) <= 1:
         return names
-    if any(detect(name) in ("ja", "zh-TW") for name in names):
+    if any(detect(name) in NAMES for name in names):
         return names
     # 官方启动器左下角固定宣传语不是操作提示。它含有“点击”二字，必须
     # 先按位置剥离，否则会把真实的“启动游戏”按钮误判为未知操作。
@@ -931,7 +1032,7 @@ def _launcher_target_boxes(boxes, frame):
 
 def launcher_decision(names):
     """启动器画面：只在认到「启动游戏」按钮时点击；需要更新/下载时不点，交给玩家。"""
-    if any(detect(name) in ("ja", "zh-TW") for name in names):
+    if any(detect(name) in NAMES for name in names):
         return "手动"
     names = _normalised_names([canonical(name) for name in names])
     text = "".join(names)
@@ -1066,6 +1167,8 @@ def review_launcher(agent, session, window, east, south, read_text, check, *, sl
     if frame.shape[:2] != (window["height"], window["width"]):
         raise LaunchPaused("\u542f\u52a8\u5668\u753b\u9762\u5df2\u53d8\u5316")
     boxes = read_text(frame)
+    if looks_abroad(raw_texts(boxes)):
+        raise LauncherClickStale("这一眼的字像外服的")      # 不点，交给上层再看：真是外服的，那边连着几眼都会像
     names = launcher_labels(boxes, frame)
     _check_launcher_page(names, frame)
     matches = _launcher_target_boxes(boxes, frame)
@@ -1084,6 +1187,7 @@ def review_launcher(agent, session, window, east, south, read_text, check, *, sl
 
 
 _UPDATE_FRAMES = 3
+ABROAD_LOOKS = 3                                    # 连着这么多眼，原来的字都像外服的，才停下。像的那一眼一样不点
 
 
 AGAIN_S = 45.                                       # 点过「启动游戏」这么久，游戏还没开、按钮也还在：那一下没点进去。点上了的，十几秒就看得到窗口
@@ -1092,8 +1196,8 @@ AGAIN_S = 45.                                       # 点过「启动游戏」�
 def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=time.sleep, timeout=150, language=None):
     """打开官方启动器，认到「启动游戏」后交给 press(x, y, window=…) 点击（键鼠由 camera.enter_world 发），等到游戏窗口出现。
     press 为 None（用户关了「自动启动并进入大世界」）时不点，提示玩家自己点。"""
-    if game_exe(Path(game).name) and Path(game).name.lower() != GAME_EXES[0].lower():
-        raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
+    if why := refusal(of_game(game), game_version.chosen()):       # 前面问过也再问一次：这里往下就真的开了
+        raise LaunchPaused(why)
     path = launcher_path(game)
     if path is None:
         raise LaunchPaused("未找到游戏启动器 launcher.exe，请先用启动器打开游戏")
@@ -1111,7 +1215,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
     seen = "no_window"                               # 最后看到启动器是什么样（NOT_OPENED 的键）
     stale, clicked_at = 0, 0.
     waiting = None
-    update_frames = 0
+    update_frames = odd = 0                          # odd：连着几眼原来的字像外服
     pictured = None                                  # 最近存了图的那一眼，画面上是哪些字
 
     def still_loading():
@@ -1147,6 +1251,15 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
             else:
                 frame = agent.frame()
                 boxes = read_text(frame) if frame is not None else ()
+                # 开着的是外服的启动器。只有这一眼像的先不点，再看看：刚打开没画完，国服的也会只读到一块、还读岔了
+                sure, looks = refusal(screen=language and language()), refusal(screen=looks_abroad(raw_texts(boxes)))
+                if frame is not None:
+                    odd = odd + 1 if looks else 0
+                if why := sure or odd >= ABROAD_LOOKS and looks:
+                    raise LaunchPaused(why)
+                if looks:
+                    sleep(2)
+                    continue
                 told = _told
                 names = launcher_labels(boxes, frame)
                 fresh = _told is not told                # 日志里写了新的一行，就留一张图：多半看一两眼就自己过去，等停下才存就没有了
@@ -1162,8 +1275,6 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                         raise
                     sleep(2)
                     continue
-                if language and language() in ("ja", "zh-TW"):
-                    raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
                 state = launcher_decision(names)
                 if state == "手动":
                     raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
@@ -1401,8 +1512,8 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
             puzzled.clear()                     # 再看到标题页，是新开的游戏的
             kicked.settled()
             if began is None:
-                if language and language() in ("ja", "zh-TW"):
-                    raise LaunchPaused("请手动把游戏开到大世界后再开始跑图")
+                if why := refusal(screen=language and language()):
+                    raise LaunchPaused(why)
                 if read_text is None:
                     raise LaunchPaused("请先用启动器打开游戏")
                 if allow_entry is not True:         # 主人 2026-12-25 要能关掉「自动启动游戏」：关了就连启动器也不开

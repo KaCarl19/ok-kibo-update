@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 
-from src.kibo.no_go import walled_off
+from src.kibo import caves
 from src.kibo.swept import RULE, Rule
 
 TERRITORY = Path(__file__).resolve().parents[2] / "user_data" / "boss_territory.json"
@@ -367,6 +367,7 @@ def _open(region, clearance, territory, marked, *stamps):
         stations.append(Station(p.x, p.y, p.name, near if near and math.dist(near, (p.x, p.y)) * scale <= 25 else None))
     index, learned = region_index(data, region).points, boss_territory.load(territory)
     bosses = [Boss(p.x, p.y, boss_territory.radius(learned, region, (p.x, p.y)), p.name) for p in index if p.category == "地区首领"]
+    # 画的线照旧绕开以前手画的圈（no_go 的 by_land）：它当录制的路线回放，开飞前选传送点、切块查的还是老的那一套
     zones = [(re.sub(r"（.*?）", "", s["name"]).replace("实跑", "常撞上的"), Zone(s, scale)) for s in definitions(region)]
     grid = regional(region, scale)
     return build_map(region, scale, load_game_boundary().get(region), stations, bosses, zones, None if grid is None else grid.mask,
@@ -613,7 +614,7 @@ class _Spots:
         self.order = {key: k for k, key in enumerate(getattr(t, "id", k) for k, t in enumerate(targets))}
         self.px, own = np.hsplit(np.array(list(places), float).reshape(-1, 3), [2])
         self.xy = self.px * world.scale
-        self.walled = np.array([walled_off(world.region, x, y) for x, y in self.px.tolist()], bool)
+        self.walled = np.array([caves.room(world.region, x, y, z if math.isfinite(z) else None) > 0 for (x, y), (z,) in zip(self.px.tolist(), own.tolist())], bool)
         self.base, self.under = None, np.zeros(len(self.px), bool)
         if world.ground is not None:
             # 有的站在石柱顶上、洞里：资料里写着脚下多高的照它，没写的才当站在地表
@@ -621,7 +622,7 @@ class _Spots:
             self.base, self.under = np.where(np.isfinite(own[:, 0]), own[:, 0], surface), own[:, 0] < surface - CAVE_M
 
     def reach(self, z, which):
-        """人在高度 z 时，水平多近才扫得到第 which 处；怎么也扫不到的是负数，隔着空气墙的也是。不知道高度（z 为 None）就按平面算。"""
+        """人在高度 z 时，水平多近才扫得到第 which 处；怎么也扫不到的是负数，隔着空气墙、洞顶的也是。不知道高度（z 为 None）就按平面算。"""
         rule, blind = self.rule, np.where(self.walled[which], -1., SCAN_BLIND * self.rule.reach)
         if z is None:
             return blind

@@ -28,12 +28,13 @@ ELSEWHERE = tuple(range(333, 782, 112))         # 选中的在另一页时，五
 SURE, APART, RAINBOWISH = .9, .025, .75                     # 认一张卡：要有多像、比第二像的高出多少；有几分像幻彩就当它是幻彩
 CROSS = (1164, 985, 1196, 1017)                             # 「退出星结模式」的红叉，骑着坐骑时量的
 AIM, RING = (870, 450, 1050, 630), 36.9                     # 准心和外面那圈弧；没压住东西时那个白圈的半径，压住了只有 28
-RATE, BOARD = (850, 440, 1020, 522), (1000, 430, 1380, 660)                     # 成功率；右边的几行加成，不能星结时那里写着为什么
+RATE, BOARD = (850, 464, 1020, 522), (1000, 430, 1380, 660)                     # 成功率，数字在 481 到 518 行，再往上切会切进压着的那只的名牌，读成「Lv.2166.8%」；右边的几行加成，不能星结时那里写着为什么
 HUES = {"红": ((0, 9), (173, 180)), "黄": ((13, 28),), "绿": ((78, 96),)}       # 绿的见过；红的、黄的照界面零件推的，还没见过
 # 照实机照片量的（2026-12-22）
 BLOOD = (826, 996, 1144, 1006)      # 底下那条血
 SEARCH, NEAR = (480, 14, 1440, 870), (330, 190, 210)        # 找名牌：正中这一块刚好不用缩小就能认字，再大就漏四分之一；知道它在哪以后，只看它左右、上面、下面这么远
 RESULT = SEARCH, (480, 900, 1440, 1060), (60, 100, 560, 200)            # 投完看这几处：正中的 STARLINK、介绍页底下那排按钮、左上角的名字。整屏一起认会漏掉 STARLINK
+MODEL = 300, 120, 1170, 650          # 介绍页上那只站的地方
 RARE, CHAR = 58, (8.4, 12.2)        # 离得远时 SPECIAL 那行多宽、一个字母和一个汉字多宽。近到六米以内才跟着变大
 
 SAID = [(re.compile(pattern), kind, why) for pattern, kind, why in (               # 画面上的话。从上往下对，先对上的算
@@ -394,6 +395,29 @@ def page(frame, read):
     view = _view(frame)
     text = "" if view is None else read(view.crop(*RESULT[1])) or ""
     return "空白" in text and said(text).kind == "page"
+
+
+def rimmed(frame):
+    """介绍页上那只身上有没有一圈亮黄的描边。实拍五张：闪光的两只（12-23、12-27）有，异色、星彩的三只没有；普通的长什么样还没有照片，所以只拿来做旁证。
+    黄不黄和它四周比：岩属性的底色本来就是黄的。身上有块黄的不算，要细细一圈、中间是空的。"""
+    view = _view(frame)
+    if view is None:
+        return False
+    part = cv2.resize(view.crop(*MODEL), None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA).astype(np.float32)
+    blue, green, red = cv2.split(part)
+    yellow = np.minimum(green, red) - blue
+    lit = ((yellow > 55) & (yellow - cv2.blur(yellow, (21, 21)) > 18) & (green > 165) & (red > 190)).astype(np.uint8)
+    count, labels, boxes, _ = cv2.connectedComponentsWithStats(cv2.morphologyEx(lit, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8)))
+    for n in range(1, count):
+        x, y, w, h, _ = boxes[n].tolist()
+        if min(w, h) < 50:
+            continue
+        rows, columns = np.nonzero(labels == n)
+        sides = {int(one) for one in np.degrees(np.arctan2(rows - y - h / 2, columns - x - w / 2)) // 30}
+        middle = slice(y + h // 3, y + h - h // 3), slice(x + w // 3, x + w - w // 3)
+        if lit[labels == n].sum() > 1.6 * 2 * (w + h) and len(sides) >= 8 and lit[middle].mean() < .06 and (yellow[middle] > 55).mean() < .3:
+            return True
+    return False
 
 
 def refusal(frame, read):

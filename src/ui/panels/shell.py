@@ -30,9 +30,9 @@ from ok.ui.qt.shell.lazy_page import LazyPage
 from ok.ui.qt.tasks import tasks_page
 from shiboken6 import isValid
 
-from src.kibo import account, chest_book, child_apps, child_logon, consent, data_pack, game_version, launcher_version, place_text, run_recorder, stats_cloud, tested, watch
+from src.kibo import account, chest_book, child_apps, child_logon, consent, data_pack, game_version, launcher_version, place_text, run_recorder, servers, stats_cloud, tested, watch
 from src.kibo.ai import providers
-from src.kibo.game_locale import SERVERS
+from src.kibo.game_launcher import playing
 from src.kibo.kibo_marks import is_confirmed, outcome
 from src.kibo.map_service import MapService
 from src.kibo.plain_words import classify
@@ -58,7 +58,7 @@ from src.ui.panels.shell_guide import Guide
 from src.ui.panels.toasts import Toasts
 from src.ui.panels.tray import Tray, mark
 from src.ui.texts import t
-from src.ui.ui_state import Alert, FULL_ORDER, UiState, nothing_words
+from src.ui.ui_state import Alert, FULL_ORDER, UiState, nothing_words, only
 from src.ui.ui_state import Button as Press
 
 logger = Logger.get_logger(__name__)
@@ -643,7 +643,7 @@ class Shell(Guide, QObject):
         self._shot = "", None                  # 读好的截图：(哪一张, QImage)
         self._places = None, ""                # 今天看过多少：(数到哪了, 那句话)
         self._eggs = None, (), {}, ()          # 哪里有蛋：(数到哪了, ((哪张图, 几处), ...), {图: 这一轮捡到几个}, 软件去不了的 ((图, 为什么), ...))
-        self._chests, self._ground = (None, ()), (float("-inf"), (), "")         # 今天的宝箱：(数到哪了, ((哪张图, Tally), ...))；地形：(几时看的, 哪几张图用不了, 是外服的话叫什么)
+        self._chests, self._ground = (None, ()), (float("-inf"), ())         # 今天的宝箱：(数到哪了, ((哪张图, Tally), ...))；地形：(几时看的, 哪几张图用不了)
         self._retired = {}                     # 换成新样子的旧页面 → 现在去哪一页
         self._disk, self._disk_at, self._asking, self._cleaning = None, None, (), False
         self._leaving = None                   # 点了退出，最晚等到什么时候
@@ -1149,6 +1149,8 @@ class Shell(Guide, QObject):
         pause = ""
         if self.mode.advanced and getattr(task, "KEYS_UP_ON_PAUSE", False) is True:
             pause = "resume" if view.id == "pause" else "pause" if view.id in ("run", "self") else ""
+        if dot == "dot" and facts.link not in ("on", "linking"):
+            dot = "ring"                    # 旁边写着「没连上游戏」，圆点就别是绿的
         return Now(dot, words, ink, view.linked, stop, view.id == "stopping", view.id == "help", pause,
                    facts.hotkey if facts.hotkey_ok else "", agent, paid,
                    next((press.text for press in presses if press.do == "stop_all" and press.arg is True), ""))
@@ -1378,13 +1380,13 @@ class Shell(Guide, QObject):
         """「每天刷新」要的几本账，状态机每一拍来拿（ui_state.Raw 里同名的几项）。文件没变、没过凌晨 4 点就不重读；资料正在展开时先用旧的。"""
         busy, clock, mimic = data_pack.busy(), time.monotonic(), actions.mimic()
         if not busy and clock - self._ground[0] >= LOOK_S:
-            self._ground = clock, tuple(grounds()), SERVERS.get(game_version.server(), "")
+            self._ground = clock, tuple(grounds())
         key = chest_book.READY, chest_book.stamp(), mimic == "leave"
         if key != self._chests[0]:
             self._chests = key, tuple((region, chest_book.tally(region, leave=key[-1])) for region in FULL_ORDER) if chest_book.READY else ()
         left, took = dict(self._eggs_known()), self._eggs[2]
         return dict(stock=self._chests[1], nests=tuple((region, left.get(region, 0), took.get(region, 0)) for region in FULL_ORDER if left.get(region) or took.get(region)),
-                    far=self._eggs[3], bare=self._ground[1], server=self._ground[2], unpacking=busy, mimic=mimic)
+                    far=self._eggs[3], bare=self._ground[1], server=servers.NAMES.get(playing(), ""), unpacking=busy, mimic=mimic)
 
     def _finds(self, today: tuple, twins: frozenset):
         """从以前到现在的每一只。以前的在后台读，文件变了再读一遍；还没读出来是 None。"""
@@ -1726,7 +1728,7 @@ class Shell(Guide, QObject):
 
     def _greet_daily(self) -> None:
         """升级以后第一次打开，说一声捡蛋也放进「每天刷新」了；宝箱开通的那一版再说一次。第一次装的人本来就看得到，不说。"""
-        for key, words, on in (("daily", "toast.daily_new", True), ("chest", "toast.daily_chest", chest_book.READY and game_version.server() not in SERVERS)):
+        for key, words, on in (("daily", "toast.daily_new", True), ("chest", "toast.daily_chest", chest_book.READY and servers.gate(playing() or servers.CN, servers.CHEST) == servers.OPEN)):
             if on and self._seen().get(key) is not True:
                 self.prefs.put(seen={**self._seen(), key: True})
                 if self.state.index.ran_before:
@@ -1787,6 +1789,8 @@ class Shell(Guide, QObject):
         elif why == "first":                                # 「让软件去捡蛋」那次点头后来收回了，再去地图上点一次，那里会先问
             self._do_see_page("map")
             self.toast(t("state.egg.ask"), "warning")
+        elif why == "abroad":
+            self.toast(only(playing()), "warning")
         elif words := {"wait": t("daily.wait"), "soon": t("toast.wait_a_sec"), "busy": t("toast.one_only"), "none": t("toast.not_ready"),
                        "far": t("toast.egg_far"), "owner": t("toast.remote"), "update": t("set.updating_icon" if launcher_version.by_icon else "set.updating"), "day": t("toast.new_day")}.get(why):
             self.toast(words, "warning")
@@ -1795,7 +1799,7 @@ class Shell(Guide, QObject):
         """「每天刷新」的那一趟还差他点头，什么都没开始：翻到那一页，一样一样问出来。首页、状态条、小窗、重连以后按的都到这里。"""
         block = self._lead("daily")
         if not isinstance(block, DailyPanel):               # 那一页没造出来，没有地方问
-            self.toast(t("state.egg.ask" if why == "first_egg" else "state.chest.ask" if why == "first_chest" else "toast.not_ready"), "warning")
+            self.toast(t("state.egg.ask" if why.endswith("_egg") else "state.chest.ask" if why.endswith("_chest") else "toast.not_ready"), "warning")
             return
         self._feed()                                        # 刚翻到的那一页，先让它有东西可画
         block.begin(press)

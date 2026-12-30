@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 import json
 import logging
 import math
@@ -101,6 +102,22 @@ class Run:
         return cls(**{key: tuple(value) if isinstance(value, list) else value for key, value in data.items()})
 
 
+# 换新线（2026-12-26）以前，随包那套自动排的路线每段几个点。停在那一套半路的，段号和现在的对不上
+BEFORE = {"xysg": (15, 10, 13, 11, 24, 5, 6, 12, 5), "fls": (10, 42, 9, 5, 11, 13, 19, 6, 15, 13, 3)}
+
+
+@lru_cache(maxsize=32)
+def _old_set(region, log):
+    """这一趟飞的是不是换新线以前随包的那套。认日志里写的段数、文件名、几个点；日志不在了、飞自己的、飞录制的当不是。"""
+    was = BEFORE.get(region, ())
+    try:
+        text = Path(log).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return any(int(total) == len(was) and (int(k), int(points)) in enumerate(was, 1)
+               for total, k, points in re.findall(rf"第 \d+/(\d+) 段：full-{region}-(\d+)\.json，(\d+) 个点", text))
+
+
 @dataclass(frozen=True)
 class Flown:
     done: bool = False                 # 今天这张图从头到尾飞齐了没有，几趟拼起来算
@@ -146,11 +163,19 @@ class RunIndex:
         return self._mine[:count]
 
     def last(self) -> Run | None:
-        return next(iter(self.recent(1)), None)
+        return self._from_top(next(iter(self.recent(1)), None))
 
     def last_map(self) -> Run | None:
         """最近一趟跑图的。中间去捡过蛋、去过一个地方、反复打过奇波的跳过，它们没动过那张图飞到哪了。"""
-        return next((run for run in self.recent(50) if run.route not in ASIDE), None)
+        return self._from_top(next((run for run in self.recent(50) if run.route not in ASIDE), None))
+
+    def _from_top(self, run):
+        """首页「接着上次跑」照这个段号：停在换新线以前那套半路的，从头。"""
+        return replace(run, seg=1) if run is not None and self._other_order(run) else run
+
+    def _other_order(self, run):
+        """停在半路的这一趟，飞的是换新线以前的那套：段数、每段看哪里都不一样，照老的段号接着跑会漏一大片，所以从头跑。"""
+        return bool(run.whole and run.regions) and run.ended != "done" and (run.seg or 0) > 1 and _old_set(run.regions[-1], self.root / run.id / "log.jsonl")
 
     def flown(self, region, day) -> Flown:
         """这个游戏日里，这张图飞到哪了。停在第 5 段、再从第 5 段接着跑完，也算飞齐；4 点以前开始的不算，那几段已经换了一批。"""
@@ -159,7 +184,7 @@ class RunIndex:
             if run.day != day or not run.whole or run.route or region not in run.regions:
                 continue
             last = region == run.regions[-1]
-            reached = math.inf if run.ended == "done" or not last else run.seg or 0      # 飞完了它前面的那几段
+            reached = math.inf if run.ended == "done" or not last else 1 if self._other_order(run) else run.seg or 0      # 飞完了它前面的那几段
             legs.append((run.first if region == run.regions[0] else 1, reached, run.total if last else None))
             sizes += [run.total] if last and run.total else []
         seg = 1

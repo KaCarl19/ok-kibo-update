@@ -1,6 +1,7 @@
 """留、派、放：给仓库里每一只一个去处，每一只都说得出理由。只算不动手，不读画面、不产生键鼠输入。
 
 先看「永远不放」（forbidden）和「说不准」（unclear）。这两关写死，连规则设置都不接收，所以哪个开关也动不了它们。
+主人 2026-12-26 定的三条也写死：只能孵蛋得到的留；六维有一项 S 以上的留；家园没换好之前一只都不放（Needs.first）。
 再看用户能开关、能调的五条规则。一条留下的理由都没有、又过了前面两关的，才算「可以放生」。约定见 docs/spec/petbox.md。
 """
 from __future__ import annotations
@@ -12,7 +13,7 @@ from typing import NamedTuple
 
 from src.kibo.petbox.data import grows_into
 from src.kibo.petbox.identity import clash, line_of
-from src.kibo.petbox.store import DUTIES, FIELDS, SPECIALS, Pet
+from src.kibo.petbox.store import DUTIES, FIELDS, GRADES, SPECIALS, Pet
 from src.kibo.work_score import TOP, span
 
 KEEP, HOME, RELEASE, CHECK = "keep", "home", "release", "check"
@@ -21,6 +22,7 @@ FRESH_S = 24 * 3600         # 放生不能撤回：读数超过一天就要重�
 CLOCK_SLIP_S = 60
 # 现在的画面上读不到的几样。没看清也能进放生清单，写明白让用户放之前自己看一眼：每一张清单本来就要他点头。看清了该留的照旧留
 MAYBE = {"labour": "在家园的工分", "talents": "家园天赋", "hobby": "爱好", "trained": "养没养过"}
+TOP_LETTER = 7              # 六维字母的 S，1–9 对应 F 到 SSS（store.GRADES）
 DAILY_CAP = 20              # 主人 2026-12-22 定，用户只能往小改。按游戏里的提示文字，它自己只限领奖励的次数，不限只数，指望不上
 
 
@@ -57,6 +59,9 @@ class Needs:
     codex: frozenset | None = None              # 图鉴里已经有的物种；None = 没读过图鉴
     team: dict = field(default_factory=dict)    # 配队点名的物种 → 理由，留最好的一只
     home: dict | None = None                    # 家园方案点名的奇波编号 → 去做什么；None = 还没有方案
+    first: str = "还没看过家园。先在「家园分工」里打开「把 20 间小屋和每座建筑也翻一遍」看一遍、换好，再来挑放生"         # 挑放生以前先要做的事，空 = 可以挑了；下面两样也由 plan.home_first 算
+    hold: dict = field(default_factory=dict)    # 家园说不准用不用得上的奇波编号 → 理由，先留着
+    note: str = ""                              # 家园哪几处没看清，写在单子上
 
 
 @dataclass(frozen=True)
@@ -109,6 +114,10 @@ def forbidden(pet, facts) -> tuple:
     out += ["上了锁"] * bool(said("locked"))
     out += [f"{DUTIES[v]}，正用着" for v in said("duty")[:1]]
     out += ["养过，放了可惜"] * bool(said("trained"))
+    best = max((letter for v in said("potentials") for letter in v), default=0)
+    out += [f"六维里有 {GRADES[min(best, len(GRADES)) - 1]}"] * (best >= TOP_LETTER)
+    out += ["野外抓不到，只能孵蛋这类办法得到"] * any(kind.wild is False for kind in kinds)
+    out += ["没有资料，看不出是不是只能孵蛋得到，先留着"] * any(kind.wild is None for kind in kinds)
     out += ["你给它起过名字"] * bool(said("nickname"))
     out += ["游戏不让放生这一种"] * any(not kind.releasable for kind in kinds)
     return tuple(out)
@@ -260,10 +269,12 @@ def sort_out(snap, facts, settings=None, needs=Needs(), now=None) -> list:
                 why[pid].append(reason)
                 by[name].add(pid)
     workers = by["home"]
-    if needs.home is not None and settings["home"]["on"]:       # 有现成的方案就按方案派，排名靠前的只是先留着
+    if needs.home is not None:                  # 有现成的方案就按方案派，排名靠前的只是先留着。方案点了名的一定留，关了那条规则也一样
         workers = set(needs.home)
         for pid, job in needs.home.items():
             why[pid].append(job)
+    for pid, reason in needs.hold.items():
+        why[pid].append(reason)
     marked, out = marks(snap, facts), []
     for p in snap.pets:
         hard, soft, look = forbidden(p, facts), unclear(p, marked, facts, now), stale(p, now)

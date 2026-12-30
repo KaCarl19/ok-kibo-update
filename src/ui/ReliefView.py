@@ -658,7 +658,7 @@ class ReliefView(QWidget):
             except Exception as problem:
                 self._failed = True
                 self._snapshot = None
-                reason = "未找到匹配的三维网格" if isinstance(problem, FileNotFoundError) else "立体地形不可用，请检查底图和网格版本"
+                reason = (getattr(self.canvas, "why_no_3d", str)() or "未找到匹配的三维网格") if isinstance(problem, FileNotFoundError) else "立体地形不可用，请检查底图和网格版本"
                 self._status(reason, True)
                 return
             else:

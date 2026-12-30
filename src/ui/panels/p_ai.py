@@ -843,7 +843,7 @@ class Trip(Ask):
         self.due = False
         why = "owner" if getattr(og.executor, "exclusive_owner", None) is not None else find("AIControlTask").run_errand(name)
         if why and isValid(self):                                  # 数数的时候这一块可能关掉了
-            tell(self, {"risk": t("first.risk_wait"), "busy": t("ai.read_busy"), "owner": t("toast.remote")}.get(why, t("toast.not_ready")))
+            tell(self, {"risk": t("first.risk_wait"), "busy": t("ai.read_busy"), "owner": t("toast.remote"), "abroad": actions.abroad_words()}.get(why, t("toast.not_ready")))
 
 
 # ---- 接入我的 AI ----

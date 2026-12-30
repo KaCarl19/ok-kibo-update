@@ -32,6 +32,8 @@ deprecation==2.1.0
     # via adbutils
 dulwich==1.2.22
     # via pyappify
+glcontext==3.3.0
+    # via moderngl
 h11==0.16.0
     # via
     #   httpcore2
@@ -53,6 +55,8 @@ mcp==2.3.0
     # via ok-script
 mcp-types==2.3.0
     # via mcp
+moderngl==5.13.0
+    # via ok-script-app (pyproject.toml)
 mouse==0.7.1
     # via ok-script
 numpy==2.5.4

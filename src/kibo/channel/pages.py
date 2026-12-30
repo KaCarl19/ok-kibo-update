@@ -13,9 +13,10 @@ from functools import lru_cache, partial
 import numpy as np
 
 from src.kibo import boss_territory, kicked
-from src.kibo.ai_control import DRAW
+from src.kibo.ai_control import DRAW, own_paid
 from src.kibo.channel import scenes as s
 from src.kibo.game_locale import PRICE, canonical
+from src.kibo.servers import MADE
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class Word:
     text: str
     x: float | None = None      # 中心，0–1；不知道就留 None
     y: float | None = None
+    raw: str = ""               # 没转过的原字，外服查付费、断线用；没有就看 text
 
 
 @dataclass(frozen=True)
@@ -54,7 +56,8 @@ class Seen:
 
 def read(boxes, width, height):
     """识字结果（带 name、x、y、width、height）换成 Word。"""
-    return tuple(Word(box.name, (box.x + box.width / 2) / width, (box.y + box.height / 2) / height) for box in boxes if box.name)
+    return tuple(Word(box.name, (box.x + box.width / 2) / width, (box.y + box.height / 2) / height,
+                      raw if isinstance(raw := getattr(box, "raw_name", None), str) else "") for box in boxes if box.name)
 
 
 def paper(frame):
@@ -127,13 +130,16 @@ class _View:
         self.text = "".join(self.names)
         self.menu = _any(s.MENU, self.names)
         sure = len(self.menu) < 4 and (self.hud or self.minimap and _home(self))       # 查付费的字从严：小地图之外还要认准是大世界或家园，才放过任务栏
-        self.priced = [text for text, _ in (quiet if sure else rows)]
+        self.priced_rows = quiet if sure else rows
+        self.priced = [text for text, _ in self.priced_rows]
         # 已经进了游戏、而且认得是哪种页面。这时单独一个「修复」「确认」不能当成更新提示和提示框
         self.page = bool(near or titled or len(self.menu) >= 4 or any(_same(text, word) for text in self.names for word in _AT_HOME)
                          or any(self.match(mark) for scene in _UNTITLED for mark in s.SCENES[scene].marks))
         self.out = None if look.window != "game" else kicked.read(
-            [(text, word.x, word.y) for text, word in rows if word.x is not None and word.y is not None], self.page)
-        if self.out is not None and self.out.kind == kicked.OTHER and "设置" in self.titles:       # 设置里账户那一页也有「退出登录」，是个按钮
+            [(kicked.native(text, word.raw or word.text, look.lang), word.x, word.y, word.raw or word.text)
+             for text, word in rows if word.x is not None and word.y is not None],
+            self.page, look.lang)
+        if self.out is not None and self.out.kind == kicked.OTHER and self.titles & {"设置", "设定"}:       # 设置里账户那一页也有「退出登录」，是个按钮
             self.out = None
 
     def match(self, mark):
@@ -171,6 +177,10 @@ def _paid(v):
     hits = [word for word in s.PAID if word not in free and word in text]
     if PRICE.search("\n".join(names)) or PRICE.search(text):    # 价格可能被拆成「6」「元」两个框
         hits.append("价格")
+    if v.look.lang != "zh-CN" and not card:                     # 外服另查没转过的原字。没认出是哪个服的，两个服都查
+        langs = (v.look.lang,) if v.look.lang in MADE else MADE
+        raws = [word.raw or word.text for name, word in v.priced_rows if name not in fine]
+        hits += [hit] if (hit := own_paid(raws, *langs)) else []
     if draw := DRAW.search(text):                               # 抽卡按钮，次数有时写成数字
         hits.append(draw.group())
     return hits + [title for title in s.PAID_TITLES if title in v.wide]

@@ -19,8 +19,9 @@ import secrets
 from threading import RLock
 import time
 
-from src.kibo import consent, snap, stats_local as stats, swept
+from src.kibo import consent, game_version, servers, snap, stats_local as stats, swept
 from src.kibo.ai_control import write_json
+from src.kibo.game_launcher import heard, playing
 from src.kibo.records import BEIJING
 
 ADDRESS = "https://stats.kacarl.com"                     # 收的那边的网址。1.1.2 起发布时也留着；清空就全停，一个请求都不发
@@ -35,7 +36,7 @@ PACKET, FORGET, SUMMARY = "/v1/packet", "/v1/forget", "/v1/summary"
 MOST_BYTES = 1 << 20            # 回话最多收这么多
 DROPPED = ("bad", "old", "big")                     # 那边说这几样的，再发多少遍也不收
 TOMORROW = ("enough", "full", "closed")             # 今天收够了、停收了：明天再说
-EMPTY = {"install": "", "since": "", "queue": [], "sent": [], "erase": [], "wrong": {}, "tries": 0, "next": 0., "why": ""}
+EMPTY = {"install": "", "since": "", "queue": [], "sent": [], "erase": [], "wrong": {}, "abroad": "", "tries": 0, "next": 0., "why": ""}
 TRUST = stats.ENOUGH            # 刷新表当成先见过这么多只。和「不到 5 只不下结论」是同一个数：看到的还没这么多时，更信表
 FAR = 3.                        # 和表里差出这么多倍，先不信
 STEPS = .0025, .005, .01, .02   # 网页的颜色在哪几个机会上换一档
@@ -205,13 +206,21 @@ class Sent:
     why: str = ""                       # 那边没收的话，为什么
 
 
+def last_abroad() -> str:
+    """最近一次真的在玩外服是哪个游戏日，没有过是空串。只是设置、记录上还写着外服的不算。"""
+    at = time.time() if (proof := heard()) and proof.lang in servers.NAMES else game_version.abroad_at()
+    return swept.game_day(datetime.fromtimestamp(at, BEIJING)) if at else ""
+
+
 class Share:
     """全软件一份。界面线程和后台线程都能叫，等网络、读盘时不占着锁。
 
-    send 是真往外发的那个函数（web 造的），测试给假的。agreed 每发一次都现问，收回马上生效。"""
+    send 是真往外发的那个函数（web 造的），测试给假的。agreed 每发一次都现问，收回马上生效。
+    abroad 是现在玩的是不是外服：包里没有「哪个服」这一格，混在一起就分不开了，所以在外服的时候一包都不发。
+    met 是最近一次真的在玩外服的那天，那天连同以前还没装的都不装。"""
 
-    def __init__(self, send, path=PATH, agreed=lambda: consent.given(KIND), clock=time.time):
-        self.send, self.path, self.agreed, self.clock = send, Path(path), agreed, clock
+    def __init__(self, send, path=PATH, agreed=lambda: consent.given(KIND), clock=time.time, abroad=lambda: playing() in servers.NAMES, met=last_abroad):
+        self.send, self.path, self.agreed, self.clock, self.abroad, self.met = send, Path(path), agreed, clock, abroad, met
         self.lock, self._rest, self._shut = RLock(), 0., False
         self.book = self._load()
 
@@ -219,7 +228,11 @@ class Share:
     def tidy(self) -> None:
         """和同意对一遍：点过头的开始攒；收回了的，不管在哪里收回的，排着队的马上清空。"""
         on = self.agreed()
+        away = min(self.met(), self._day()) if on else ""
         with self.lock:
+            if self.book["abroad"] < away:
+                self.book["abroad"] = away              # 这一天连同以前还没装的都不要了
+                self._save()
             if on == bool(self.book["since"]) and self.book["since"] <= self._day():        # 比今天还晚的，是电脑的钟往回拨过
                 return
             if on:
@@ -293,7 +306,7 @@ class Share:
         if not any(snap.table_for(region) for region in snap.REGIONS.values()):
             return False                                # 资料包正在重建。当成没跑过图的话，那几天就丢了
         days, packets = gather(max(first, _back(today, KEEP_DAYS)), _back(today, 1), wrong), []
-        for day in sorted({one.day for one in days}):
+        for day in sorted({one.day for one in days if one.day > self.book["abroad"]}):
             try:
                 packets.append(pack(stats.observations([one for one in days if one.day == day]), UNSET))
             except Leak as error:
@@ -310,7 +323,7 @@ class Share:
         while (job := self._next()) is not None:
             path, body = job
             try:
-                status, text = self.send(path, wire(body), (lambda: True) if path == FORGET else self.agreed)
+                status, text = self.send(path, wire(body), (lambda: True) if path == FORGET else self._may_send)
             except Stopped:
                 return
             except OSError as error:
@@ -327,7 +340,7 @@ class Share:
                 return None
             if book["erase"]:
                 return FORGET, {"schema": SCHEMA, "install": book["erase"][0]}
-            while book["queue"] and self.agreed():
+            while book["queue"] and self._may_send():
                 packet = book["queue"][0]
                 try:
                     check(packet)
@@ -380,6 +393,9 @@ class Share:
         return read_summary(text, version) if status == 200 else None
 
     # ---- 里面用的 ----
+    def _may_send(self) -> bool:
+        return self.agreed() and not self.abroad()
+
     def _day(self) -> str:
         """现在的游戏日。"""
         return swept.game_day(datetime.fromtimestamp(self.clock(), BEIJING))

@@ -21,7 +21,7 @@ import numpy as np
 
 from src.kibo import tested
 # 这几样只在 tested.py 里写一份：那边不能导入这里，这里要看图
-from src.kibo.tested import CATCH, CHEST, CONTROL, EGGS, HUNT, JAPANESE, JOBS, KEYPAD, OFF, ON, OTHER, PICTURE, RUN, TABS
+from src.kibo.tested import CATCH, CHEST, CONTROL, EGGS, HUNT, JAPANESE, JOBS, KEYPAD, LOCAL, OFF, ON, OTHER, PICTURE, RUN, TABS
 from src.kibo.records import BEIJING
 
 logger = logging.getLogger(__name__)
@@ -181,15 +181,20 @@ def tell(found):
     return "\n".join(lines)
 
 
+def keys_of(job):
+    """做这件事会按哪些键，给人看：「W、S、空格」。job 是 JOBS 里的。"""
+    return "、".join(dict.fromkeys([_shown(key) for key, jobs in KEYS.values() if job in jobs] + ["1、2、3"] * (job in (RUN, HUNT))))
+
+
 def abroad(lang):
     """外服开跑前说的：(不改就跑不成的几项，一句话；全部要看的，写进日志)。软件不翻外服的设置页，也不核对。国服是两个空串。"""
-    if lang not in ("ja", "zh-TW"):
+    if lang not in LOCAL:
         return "", ""
     must, better = [], []
     for rule in RULES:
-        if rule.want is None or rule.name not in JAPANESE:
+        if rule.want is None or rule.name not in LOCAL[lang]:
             continue
-        tab, name, want = JAPANESE[rule.name] if lang == "ja" else (rule.tab, rule.name, rule.want)
+        tab, name, want = LOCAL[lang][rule.name]
         (must if rule.stop else better).append((rule.maybe, f"{tab} → {name}，选「{want}」"))
     short = "请先自己打开游戏设置改好这几项，软件不会替你核对：" + "；".join(text for maybe, text in must if not maybe) + "。没改过的请先点停止，改好再开始。"
     rows = [text + ("（没接手柄的看不到这一项，不用管）" if maybe else "") for maybe, text in must]

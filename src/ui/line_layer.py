@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLineEdit, QLi
 
 from apmap.bsm.mapdata import REGIONS
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import line_route, line_store, place_text, snap
+from src.kibo import line_route, line_store, no_go, place_text, snap
 from src.kibo.line_route import MAP_PX, Trouble
 from src.kibo.line_store import ROUTED, Line
 from src.ui import actions, look
@@ -46,6 +46,7 @@ ROUTE, OTHER, BAD, DRAWN, LOST = "#1668F0", "#E66A00", "#D61A52", "#FFD167", "#4
 DEEP = {OTHER: "#B45309"}                       # 记号里有白字，橙色深一点才看得清
 LEGEND = {"line": "蓝线 要飞的　橙线 和画的不一样，号码对着右边的清单　细黄线 你画的　红虚线 飞不了　「传」 传送到这里",
           "box": "蓝线 要飞的　虚线框 你框的　× 看不到的刷新点　「传」 传送到这里"}
+FAINT_RED = "淡红的地方，画的线会绕开"          # 没有真实地形时画的那批旧圈（no_go.left_out）：飞别的不理会，大地图上平时也不画
 READING, CHANGED = "正在读地形，第一次要几秒…", "这条是旧版软件算的，或者离地的高度、这一带的禁飞区、首领领地、地形变过"
 REFUSED = {                                     # actions.fly_line 没开始成的原因 → 说什么、带他去哪里
     "risk": ("「我已了解键鼠模拟的封号风险」还没打勾，软件不会替你打。去首页看清楚，同意就自己打上，再回来点「飞这条」。", "risk"),
@@ -232,6 +233,10 @@ class LineLayer(QObject):
     def going(self):
         """图上有画的，或者正在画：图下面那一条要不要出来。"""
         return self.canvas.drawing or self._key is not None
+
+    def shut(self):
+        """画的线还绕着走、图上平时又不画的那些圈。画着、或者图上有算好的路线时才有：不画上，清单说「绕开禁飞区」他找不到在哪。"""
+        return no_go.left_out(self.canvas.region) if self.canvas.region in ROUTED and (self.canvas.drawing or self.shown is not None) else []
 
     def places(self, region):
         """这张图会刷新奇波的每一处：编号 → 点。跑图要扫的、「看过的地方」画红圈的，都是这一批。"""
@@ -591,7 +596,9 @@ class LineLayer(QObject):
 
     def legend(self):
         """图上几种颜色和记号各是什么。图上没有路线就不写。"""
-        return LEGEND["box" if self.shown.line.box else "line"] if self.shown is not None else ""
+        if self.shown is None:
+            return ""
+        return LEGEND["box" if self.shown.line.box else "line"] + (f"　{FAINT_RED}" if self.shut() else "")
 
     def short(self):
         """图下面那一条地方窄，说短一点；整句在右边那一页。"""

@@ -17,13 +17,13 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack, game_version, launcher_version, stats_cloud
+from src.kibo import consent, data_pack, game_version, launcher_version, servers, stats_cloud
 from src.kibo.records import BEIJING
 from src.ui import actions, app_icons, look
 from src.ui.floating import main_window
 from src.ui.panels import Body, Button, Feed, Text, named
 from src.ui.texts import t
-from src.ui.ui_state import Button as Press
+from src.ui.ui_state import Button as Press, able
 
 TEXT_SIZE_WORKS = False        # 字大小要 main.py 在建窗口之前先设好缩放，那一步做了再改成 True。现在露出来点了没反应
 
@@ -479,7 +479,13 @@ def agreed_on(at: str) -> str:
 
 RIDE = "跑图时开启 AI 操控通道"                                 # 跑图任务的一项设置
 NAMES = {"act_ai": "set.consent_ai_for", "send_ai_text": "set.consent_text", "send_ai_image": "set.consent_image",
-         "upload_found": "set.consent_found", "send_phone": "set.consent_phone", "first_r2": "set.consent_first"}
+         "upload_found": "set.consent_found", "send_phone": "set.consent_phone", "first_r2": "set.consent_first", "new_server": "set.consent_new"}
+
+
+def _who(item) -> str:
+    """同意给谁，给人看的写法：外服那一条记的是 ja:egg，写成「日服捡蛋」。"""
+    lang, _, job = item.who.partition(":")
+    return servers.NAMES[lang] + servers.JOBS[job] if item.id == "new_server" and lang in servers.NAMES and job in servers.JOBS else item.who
 
 
 class Row(QWidget):
@@ -535,7 +541,7 @@ class ConsentPanel(Setting):
                         lambda others=others, title=title: self._done(lambda: phone_off(*others), title)))
         for item in items:
             if item.id != "send_phone":
-                title = t("set.consent_hunt") if (item.id, item.who) == actions.HUNTING else t(NAMES[item.id], who=item.who)
+                title = t("set.consent_hunt") if (item.id, item.who) == actions.HUNTING else t(NAMES[item.id], who=_who(item))
                 got.append((title, agreed_on(item.at), back, lambda item=item, title=title: self._end(item, title),
                             *([(t("stats.sent"), self._see_share)] if item.id == stats_cloud.KIND and stats_cloud.opened() else [])))
         if days := self._left_there():
@@ -557,11 +563,12 @@ class ConsentPanel(Setting):
     def _end(self, item, title: str) -> None:
         """正在做的就是这件事，马上停，不等它把眼前这一个也做完。反复打奇波的，停下以前还要把世界等级调回去。"""
         facts, one, errand = self.fed.facts, (item.id, item.who), getattr(find("AIControlTask"), "errand", None)
-        doing = facts is not None and facts.phase != "idle" and (one == actions.PICKING and (facts.picking or facts.egg) or one == actions.HUNTING and facts.flown == "hunt"
-                                                                     or one == actions.CHESTING and (facts.flown == "chest" or facts.chest))
+        job = item.who.partition(":")[2] if item.id == "new_server" else {actions.PICKING: "egg", actions.HUNTING: "hunt", actions.CHESTING: "chest"}.get(one)
+        doing = facts is not None and facts.phase != "idle" and (job == "egg" and (facts.picking or facts.egg) or job == "hunt" and facts.flown == "hunt"
+                                                                     or job == "chest" and (facts.flown == "chest" or facts.chest))
         if doing:
             actions.press_stop()                            # 先叫停再收回。反过来，流程自己查到没同意也会叫一次停，两次叠起来就成了「马上放手」
-        elif one == actions.SENDING and errand is not None and errand.name == "home_dispatch" and errand.report is None:
+        elif one == actions.SENDING and errand is not None and errand.name in ("home_dispatch", "home_swap") and errand.report is None:
             doing = errand.halt = True                      # 只叫停这一件。照上面那样停，会把给别的 AI 用的接口一起关掉，还不让它自己再开
         consent.withdraw(item.id, item.who)
         if doing:
@@ -720,8 +727,8 @@ class ServerPanel(Setting):
         name = {key: t(words) for key, words in self.WAYS}.get(game_version.server(), "")
         if busy or self.failed:
             self.line.tell(t("set.wait_run" if busy else "set.server_failed"), "text2" if busy else "warn", works=not busy)
-        elif lang in ("ja", "zh-TW"):
-            self.line.tell(t("set.server_away_note", server=name))
+        elif lang in servers.MADE:
+            self.line.tell(t("set.server_away_note", server=name, jobs=able(lang)))
         elif lang:
             self.line.tell(t("set.server_cn_note"))
         else:

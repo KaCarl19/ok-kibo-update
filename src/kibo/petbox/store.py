@@ -81,7 +81,7 @@ FIELDS = {
     "level": Field("等级", _span(1, 999), lambda v, _: f"{v} 级"),
     "grade": Field("评分", _span(1, 9), lambda v, _: GRADES[v - 1]),
     "aptitude": Field("资质", _span(1, 5), _listed("aptitude", " 档")),
-    "potentials": Field("潜能", lambda v: type(v) is list and len(v) == 6 and all(type(n) is int and -9 <= n <= 99 for n in v),
+    "potentials": Field("六维", lambda v: type(v) is list and len(v) == 6 and all(type(n) is int and -9 <= n <= 99 for n in v),
                         lambda v, _: "、".join(map(str, v))),
     "factors": Field("因子", _ids, _names("factor")),
     "hobby": Field("爱好", _span(1, 99), _listed("hobby")),

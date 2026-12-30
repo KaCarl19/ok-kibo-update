@@ -11,8 +11,10 @@ import math
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from threading import local
 
 import cv2
 import numpy as np
@@ -37,6 +39,7 @@ FIELD = 6, 48, 1914, 912            # 敌人的血条、锁定的白星在这里
 ALERTS = 150, 48, 1662, 912         # 预警只在这里找，避开四周的界面
 PANELS = (1668, 150, 1914, 462), (1236, 48, 1914, 114), (1650, 630, 1914, 834), (6, 48, 282, 258)      # 队伍栏、右上角图标、按键提示、小地图：不会是敌人
 QUESTS = 6, 258, 432, 402           # 左边的任务：一大片白字，图标也是白的。敌人的血条透得过来，只有认白字、白星时避开
+SPOILS = 20, 600, 90, 900            # 左边那一列掉落的图标，一行隔 41 个像素
 LEFTOVER = 1650, 556, 1914, 630     # 下了坐骑，按键提示顶上有时还留着「提升高度」「降低高度」（12-23 实机）：白键帽上的字母让红花映着，看着就是一颗星。只有认白星时避开，名牌、血条照认
 ICONS = 1278, 1350, 1424, 1495, 1567, 1638, 1710, 1781, 1854        # 右上角图标；打首领时只剩最后两个
 COUNTER, DODGE, KIBO, SKILL, ULTIMATE = (1450.5, 991.5), (1550.2, 991.7), (1643.8, 986.), (1742., 987.), (1839.2, 985.8)
@@ -540,11 +543,13 @@ def _boss_elements(img, small):
 
 # ---------------------------------------------------------------- 场地：头顶血条、预警
 
-def _field(view):
+def _field(view, *, channels=True):
     """中间那块场地，缩到一半；画面本来就小的不动。返回 (图, 每个 1080p 像素合几个小像素, 蓝, 绿, 红, 比绿和蓝多红多少)。"""
     x0, y0, x1, y1 = FIELD
     s = .5 if view.k >= .5 else view.k
     small = view.crop(*FIELD, size=(round((x1 - x0) * s), round((y1 - y0) * s)))
+    if not channels:        # 十字预警只用缩图，血条和锁定才需要各色和红色差
+        return small, s
     b, g, r = cv2.split(small)
     return small, s, b, g, r, cv2.subtract(r, cv2.max(g, b))
 
@@ -815,7 +820,12 @@ def _stub(view, star, foes=()):
     lit[6:-6] = (thick[6:-6] - np.maximum(gray[:-12], gray[12:]) > 10) * np.uint8(1)          # 和 _slotted 一样：比上面、下面都亮
     lines = cv2.morphologyEx(cv2.morphologyEx(lit, cv2.MORPH_CLOSE, np.ones((1, 9), np.uint8)), cv2.MORPH_OPEN, np.ones((1, 80), np.uint8))       # 断开八格以内算连着；不到八十点长的不是
     boxes = [cv2.boundingRect(c) for c in cv2.findContours(lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]]
-    for x, y, w, h in sorted(boxes, key=lambda box: -int(lit[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].sum(axis=1).max()))[:8]:
+    boxes = sorted(boxes, key=lambda box: -int(lit[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].sum(axis=1).max()))[:8]
+    if (one := _stub_elite(part, small, lit, boxes, star[0] - x0, star[1] - y0)) is not None:
+        a, row, wide, hp = one
+        if not any(e.box[0] - 8 <= x0 + a + wide / 2 <= e.box[2] + 8 and abs(e.box[1] - y0 - row) < 14 for e in foes):
+            return Enemy("精英", Seen(max(3., hp), .65), locked=True, box=(x0 + a, y0 + row, x0 + a + wide, y0 + row + max(4, round(.045 * wide))), star=star)
+    for x, y, w, h in boxes:
         row = y + int(lit[y:y + h, x:x + w].sum(axis=1).argmax())
         b, g, r = cv2.split(part[row:row + 4])
         level, middle, red = np.median(thick[row, x:x + w]), x + w // 2, (cv2.subtract(r, cv2.max(g, b)) > 60).any(axis=0)
@@ -830,13 +840,46 @@ def _stub(view, star, foes=()):
         left, top = max(0, round(a + .08 * wide) - 2), max(0, round(row - 27 * sizes[-1]))
         marks = _levels(small[top:max(0, round(row - 14 * sizes[0])) + round(14 * sizes[-1]), left:round(a + .5 * wide + 20 * sizes[-1]) + 2], sizes)
         size = next((size for u, v, size, _ in marks if .08 * wide <= left + u - a <= .5 * wide and 14 * size <= row - top - v <= 27 * size), 0.)          # 最像的那一处
-        if size * 125 / wide < .87:         # 没有；或者照精英的 165 点算更配：精英的不报，报成小怪就会当成要打的
+        if size * 125 / wide < .87:         # 没有；或者照精英的 165 点算更配：报成小怪就会当成要打的，精英看下面那一遍
             continue
         hp = 100 * _run(red[a:z], 4) / wide
         if hp > 20:                     # 红的这么长，平常那样就认得出：没认出来的是别的东西
             continue
         return Enemy("小怪", Seen(max(3., round(hp, 1)), .65), locked=True, box=(x0 + a, y0 + row, x0 + z, y0 + row + max(4, round(.045 * wide))), star=star)
     return None
+
+
+def _stub_elite(part, small, lit, lines, x, y):
+    """只剩一丝血的精英：(槽的左头, 第几行, 多长, 剩百分之几)，没有是 None。x、y 是那颗星在哪。
+    12-28 实机，丝血的精英影蝠就在跟前，锁着它站了四十多秒没挥：槽常让刀光、绿球断开，量不出多长，所以照「Lv.」推：它离左头 .39 个槽长，槽长是字的 165 倍，右上角还写着红色的 ELITE。"""
+    for u, v, w, h in lines:
+        row = v + int(lit[v:v + h, u:u + w].sum(axis=1).argmax())
+        sizes = [size for size in _TAG_SIZES if .45 <= w / (165 * size) <= 1.25]
+        if not sizes or not 12 <= y - row <= 380:
+            continue
+        left, top = max(0, u - 20), max(0, round(row - 27 * sizes[-1]))
+        found = _levels(small[top:max(0, round(row - 14 * sizes[0])) + round(14 * sizes[-1]), left:u + round(.75 * w) + 20], sizes) if row > 14 * sizes[0] else ()
+        for a, b, size, _ in found:
+            wide = round(165 * size)
+            for wide in (wide, round(1.08 * wide)):           # 字只比九档大小，槽长有几个点的出入
+                a0 = left + a - round(.39 * wide)
+                if (14 * size <= row - top - b <= 27 * size and -.1 * wide <= a0 and abs(a0 + wide / 2 - x) <= .5 * wide and _crowned(part, a0, wide, row, size)
+                        and lit[row - 1:row + 2, max(0, a0):a0 + wide].any(axis=0).mean() >= .5):
+                    b_, g, r = cv2.split(part[row:row + 4, max(0, a0):a0 + wide])
+                    hp = 100 * _run((cv2.subtract(r, cv2.max(g, b_)) > 60).any(axis=0), 4) / wide
+                    if hp <= 20:
+                        return max(0, a0), row, wide, round(hp, 1)
+    return None
+
+
+def _crowned(part, a, wide, row, size):
+    """这条槽的右上角写没写红色的 ELITE：和「Lv.」一样高，从槽的七成多一点写到头，亮笔画外面一圈红晕。整片一个颜色的（花、叶子）不算。"""
+    x0, x1, y0, y1 = round(a + .74 * wide), round(a + 1.01 * wide), max(0, round(row - 24 * size)), max(0, round(row - 11 * size))
+    if y1 - y0 < 6 or x0 < 0 or x1 > part.shape[1]:
+        return False
+    b, g, r = cv2.split(part[y0:y1, x0:x1])
+    on = cv2.subtract(r, cv2.max(g, b)) > 45
+    return bool(on.any(axis=0).mean() >= .5 and on.mean() >= .2 and g.std() >= 22)
 
 
 # 以下都在 1/4 大小的图上数：一条臂多长、离开线多远就不该再有颜色、和两侧多远处比亮
@@ -976,7 +1019,7 @@ def _levels(gray, sizes):
         if gray.shape[0] >= glyph.shape[0] and gray.shape[1] >= glyph.shape[1]:
             best.append((cv2.matchTemplate(gray, glyph, cv2.TM_CCOEFF_NORMED), size))
     for _ in range(4 * len(best)):                      # 挨着的几块名牌会圈在一起
-        top, (u, v), k = max((cv2.minMaxLoc(m)[1], cv2.minMaxLoc(m)[3], k) for k, (m, _) in enumerate(best))
+        top, (u, v), k = max((*cv2.minMaxLoc(m)[1::2], k) for k, (m, _) in enumerate(best))
         if top < TAG_SURE:
             break
         size = best[k][1]
@@ -987,25 +1030,66 @@ def _levels(gray, sizes):
     return found
 
 
+_plate_workers = ThreadPoolExecutor(3, thread_name_prefix="battle-plate")
+_plate_scratch = local()
+
+
+def _plate_regions(band):
+    """只复用本线程的三个临时通道。交出去的是新的候选位置表，绝不改截到的画面。"""
+    x0, y0 = TAGS[:2]
+    if band.dtype == np.uint8:
+        if not hasattr(_plate_scratch, "planes"):
+            _plate_scratch.planes = tuple(np.empty(band.shape[:2], np.uint8) for _ in range(3))
+        b, g, r = cv2.split(band, _plate_scratch.planes)
+        cv2.min(b, g, dst=b)
+        cv2.min(b, r, dst=b)
+        cv2.morphologyEx(b, cv2.MORPH_TOPHAT, np.ones((5, 5), np.uint8), dst=g)
+        cv2.inRange(b, 140, 255, dst=r)
+        cv2.inRange(g, 35, 255, dst=b)
+        mark = cv2.bitwise_and(r, b, dst=g)
+        dest = b
+    else:
+        low = _darkest(band)
+        mark = cv2.bitwise_and(cv2.inRange(low, 140, 255), cv2.inRange(cv2.morphologyEx(low, cv2.MORPH_TOPHAT, np.ones((5, 5), np.uint8)), 35, 255))
+        dest = None
+    for a, b, c, d in (*PANELS, QUESTS):
+        mark[max(0, b - y0):max(0, d - y0), max(0, a - x0):max(0, c - x0)] = 0
+    share = cv2.resize(cv2.blur(mark, (19, 13), dst=dest), None, fx=.25, fy=.25, interpolation=cv2.INTER_NEAREST)
+    return cv2.connectedComponentsWithStats(cv2.inRange(share, 36, 255))[2][1:]
+
+
+def _plate_group(band, rows):
+    x0, y0 = TAGS[:2]
+    found = []
+    for i, (x, y, w, h, _) in rows:
+        a, b = max(0, 4 * x - 18), max(0, 4 * y - 12)
+        gray = cv2.cvtColor(band[b:4 * (y + h) + 14, a:4 * (x + w) + 22], cv2.COLOR_BGR2GRAY)
+        hits = [Tag(float(x0 + a + u), float(y0 + b + v), size, sure) for u, v, size, sure in _levels(gray, _TAG_SIZES)]
+        if hits:
+            found.append((i, hits))
+    return found
+
+
 def tags(frame):
-    """画面上没招惹过的奇波的名牌，像的排前面。看了没有是 ()，看不了是 None。一张十几毫秒，别放进快循环。
+    """画面上没招惹过的奇波的名牌，像的排前面。看了没有是 ()，看不了是 None。有排队攻击时也会核对。
 
     先圈出有细白字的地方，再在那里比「Lv.」这三个字符：NPC、采集物的名字都没有它。底色、圆标不看，透出来的背景什么样都有。
     """
     box = frame_box(frame) if getattr(frame, "ndim", 0) == 3 and min(frame.shape[:2]) >= 640 else None
     if box is None:
         return None
-    x0, y0 = TAGS[:2]
     band = _View(frame, box).crop(*TAGS)
-    low = _darkest(band)
-    mark = cv2.bitwise_and(cv2.inRange(low, 140, 255), cv2.inRange(cv2.morphologyEx(low, cv2.MORPH_TOPHAT, np.ones((5, 5), np.uint8)), 35, 255))
-    for a, b, c, d in (*PANELS, QUESTS):
-        mark[max(0, b - y0):max(0, d - y0), max(0, a - x0):max(0, c - x0)] = 0
-    share = cv2.resize(cv2.blur(mark, (19, 13)), None, fx=.25, fy=.25, interpolation=cv2.INTER_NEAREST)
-    gray, found = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY), []
-    for x, y, w, h, _ in cv2.connectedComponentsWithStats(cv2.inRange(share, 36, 255))[2][1:]:
-        a, b = max(0, 4 * x - 18), max(0, 4 * y - 12)
-        found += [Tag(float(x0 + a + u), float(y0 + b + v), size, sure) for u, v, size, sure in _levels(gray[b:4 * (y + h) + 14, a:4 * (x + w) + 22], _TAG_SIZES)]
+    rows = list(enumerate(_plate_regions(band)))
+    groups = min(4, max(1, len(rows) // 12))
+    jobs = [_plate_workers.submit(_plate_group, band, rows[i::groups]) for i in range(1, groups)]
+    try:
+        parts = _plate_group(band, rows[::groups])
+    finally:
+        if jobs:
+            wait(jobs)              # 有一块出错也要先把所有读图工作收完，避免继续读旧图
+    for job in jobs:
+        parts.extend(job.result())
+    found = [tag for _, hits in sorted(parts) for tag in hits]     # 同分也保留串行次序
     found.sort(key=lambda tag: -tag.sure)
     same = lambda one, other, k: abs(one.x - other.x) < 9 * k and abs(one.y - other.y) < 7 * k
     return tuple(tag for i, tag in enumerate(found) if not any(same(tag, other, max(1., tag.size, other.size)) for other in found[:i]))
@@ -1086,6 +1170,36 @@ def _word(size):
     x, y, w, h = cv2.boundingRect(img)
     img = cv2.resize(img[y:y + h, x:x + w], (round(81 * size), round(22 * size)), interpolation=cv2.INTER_AREA)
     return _strokes(cv2.copyMakeBorder(img, 2, 2, 2, 2, cv2.BORDER_CONSTANT))
+
+
+@lru_cache(maxsize=1)
+def _coin():
+    """左边掉落那一列里「尤尼」的样板：深底上一枚斜着的亮银币，自己画的。和真的像到 0.7 到 0.8。"""
+    img = np.full((34, 46), 38, np.float32)
+    cv2.ellipse(img, (19, 15), (14, 11), -22, 0, 360, 205, -1, cv2.LINE_AA)
+    return img
+
+
+def spoils(frame):
+    """左边那一列掉落里，「尤尼」都在第几行（1080p），从上往下；这张画面用不了是 None。每倒一只必出一行，数打倒几只用。
+    只认停稳了的（银币正好在那一列上）：刚滑进来的、往右淡出去的都不算。主人的两段录像（一圈 35 只的那一段）数出来正好 35 行。
+    别的掉落里只有「密文轮盘」也是亮的圆的，它中间是深的、发青，靠颜色分。"""
+    box = frame_box(frame) if getattr(frame, "ndim", 0) == 3 and min(frame.shape[:2]) >= 640 else None
+    if box is None:
+        return None
+    x0, y0 = SPOILS[:2]
+    part = _View(frame, box).crop(*SPOILS)
+    found = cv2.matchTemplate(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY).astype(np.float32), _coin(), cv2.TM_CCOEFF_NORMED)[:, 6:15].copy()
+    soft, rows = cv2.blur(part, (3, 3)), []
+    while True:
+        _, sure, _, (x, y) = cv2.minMaxLoc(found)
+        if sure < .68:
+            return tuple(sorted(rows))
+        found[max(0, y - 16):y + 17] = -1.
+        face = soft[y + 9:y + 22, x + 18:x + 33].reshape(-1, 3).astype(np.int16)          # 银币中间那一块
+        low, high = face.min(axis=1), face.max(axis=1)
+        if (low > 120).mean() >= .8 and np.median(high - low) < 40:
+            rows.append(float(y0 + y + 15))
 
 
 def special(frame, one):
@@ -1208,7 +1322,7 @@ def look(frame, t=0., fast=True, slow=True, names=True):
     if box is None:
         return blank
     view = _View(frame, box)
-    field = _field(view)
+    field = _field(view, channels=slow)
     if field[0][::16, ::16].std() < 4:          # 黑屏、过场的纯色
         return blank
     flashes = _flashes(field) if fast else None
@@ -1319,7 +1433,7 @@ class BattleHud:
     REMEMBER = 12.          # 属性看清过以后，被特效盖住时还能用多久
     CALM = 4.               # 看见过敌人或预警以后，这么久没再看见才说打完了
     WORDS_EVERY = 1.5
-    tags, label, special = staticmethod(plates), staticmethod(label), staticmethod(special)      # 没招惹过的那些的名牌；头上有没有写着是特殊奇波
+    tags, label, special, spoils = staticmethod(plates), staticmethod(label), staticmethod(special), staticmethod(spoils)      # 没招惹过的那些的名牌；头上有没有写着是特殊奇波；左边的掉落
 
     def __init__(self):
         self.hud, self.text, self.text_at = None, {}, -math.inf

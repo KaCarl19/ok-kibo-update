@@ -5,78 +5,85 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 1617.8,
-      "y": 5891.1,
+      "x": 1777.6,
+      "y": 5746.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1575.3,
-      "y": 5998.6,
+      "x": 1612.2,
+      "y": 5990.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1550.5,
-      "y": 6025.0,
+      "x": 1406.5,
+      "y": 6185.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 1472.6,
-      "y": 6027.3,
+      "x": 1323.8,
+      "y": 6252.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 969.6,
-      "y": 6388.3,
+      "x": 1396.8,
+      "y": 6383.5,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 847.0,
-      "y": 6457.1,
+      "x": 1518.9,
+      "y": 6484.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 759.2,
-      "y": 6506.3,
+      "x": 1122.5,
+      "y": 6406.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 648.7,
-      "y": 6527.8,
+      "x": 866.6,
+      "y": 6457.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 563.6,
-      "y": 6709.7,
+      "x": 767.3,
+      "y": 6477.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 747.1,
-      "y": 6802.6,
+      "x": 616.0,
+      "y": 6697.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 894.6,
-      "y": 6797.6,
+      "x": 808.2,
+      "y": 6826.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 889.9,
+      "y": 6801.1,
       "scan": true,
       "stroke_start": false,
       "mount": false

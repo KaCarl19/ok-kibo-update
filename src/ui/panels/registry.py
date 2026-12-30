@@ -13,7 +13,7 @@ from src.kibo import catch_skips, stats_cloud
 from src.ui import newbie
 from src.ui.panels.p_ai import CostPanel, DoorPanel, MinePanel, NodPanel, SentPanel
 from src.ui.panels.p_auto import BootPanel, CalibPanel, HabitsPanel, RoutePanel
-from src.ui.panels.p_box import BoxesPanel, HomeworkPanel
+from src.ui.panels.p_box import BoxesPanel, CrewPanel
 from src.ui.panels.p_catch import CatchPanel
 from src.ui.panels.p_daily import DailyHome, DailyPanel
 from src.ui.panels.p_found import DiskPanel, HistoryPanel, OnePanel, RunsPanel
@@ -122,7 +122,7 @@ TOOLS = _new(
 BOX = _new(
     PageSpec("box", "nav_later_adv.box", "box", modes=ADVANCED, group="run", wide=((6, ("boxes",)), (4, ("homework",)))),
     PanelSpec("boxes", "box.title", BoxesPanel, modes=ADVANCED, min_w=480, min_h=330, grow=True, label="move"),
-    PanelSpec("homework", "homework.title", HomeworkPanel, modes=ADVANCED, min_w=360, min_h=240, grow=True, label="move"))
+    PanelSpec("homework", "homework.title", CrewPanel, modes=ADVANCED, min_w=360, min_h=240, grow=True, label="move"))
 
 # 自动跑图、帮助、设置退回旧样子：把 _ROWS 里的 AUTO、HELP、SETTING 去掉，换成下面三行。跑图的设置在「任务列表」里照样能改
 #     _old("notify", "notification_tab", "set.notify", "bell", "look"),

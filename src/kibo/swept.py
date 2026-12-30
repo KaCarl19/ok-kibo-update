@@ -24,7 +24,7 @@ from threading import Lock
 import numpy as np
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import account, game_data, no_go, place_text, snap, susu
+from src.kibo import account, caves, game_data, no_go, place_text, snap, susu
 from src.kibo.game_data import MAP_PX, NODATA, UNIT_M, WATER
 from src.kibo.records import BEIJING
 
@@ -141,7 +141,7 @@ class Cells:
 
 class Spots:
     """登记点：会刷新奇波的地方，和 coverage.py 用的是同一批（snap.places）。base 是各处奇波脚下多高。
-    pocket 是各处在哪一块空气墙里（no_go.pocket），veil 是每一格在哪一块里、只管有登记点的那几块；一处都没有的，两样都是 None。"""
+    pocket 是各处在哪一块空气墙、山洞里（caves.room），veil 是每一格在哪一块里、只管有登记点的那几块；一处都没有的，两样都是 None。"""
 
     def __init__(self, ids, names, x, y, u, v, base, digest, pocket=None, veil=None):
         self.pocket, self.veil = pocket, veil
@@ -159,9 +159,9 @@ class Spots:
             base = cells.data.surface.sample(*cells.data.world(x, y))
             base[told] = [rows[i][4] for i in told]
         region, pocket, veil = getattr(cells, "region", ""), None, None
-        if any(shut := [no_go.pocket(region, *at) for at in zip(x.tolist(), y.tolist())]):
+        if any(shut := [caves.room(region, *at) for at in zip(x.tolist(), y.tolist(), base.tolist() if cells.data is not None else [None] * len(rows))]):
             middle = (np.arange(cells.size) + .5) * CELL_M / cells.scale
-            pocket, veil = np.array(shut), no_go.pockets(region, sorted({*shut} - {0}), middle, middle)
+            pocket, veil = np.array(shut), no_go.pockets(region, sorted(k for k in {*shut} if 0 < k < caves.ID), middle, middle)       # 格子说的是地面，洞顶上面的照旧涂
         return cls(ids, names, x, y, x * cells.scale, y * cells.scale, base, _digest(rows if told else ids), pocket, veil)
 
 
@@ -249,7 +249,7 @@ class Book:
         u, v = x * cells.scale, y * cells.scale
         self._step(t, u, v)
         reach, size, spots = self.rule.reach, cells.size, self.spots
-        here = 0 if spots.pocket is None else no_go.pocket(self.region, x, y)
+        here = 0 if spots.pocket is None else caves.room(self.region, x, y, z)
         i0, i1 = max(0, int((u - reach) // CELL_M)), min(size, int((u + reach) // CELL_M) + 1)
         j0, j1 = max(0, int((v - reach) // CELL_M)), min(size, int((v + reach) // CELL_M) + 1)
         changed = False

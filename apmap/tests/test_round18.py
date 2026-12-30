@@ -286,7 +286,7 @@ async function paint() {
                 matcher = Mock(levels={"xysg": object()})
                 matcher.local.return_value = local
                 with (patch.object(locator, "minimap_visible", return_value=True),
-                      patch.object(app, "estimate_heading", return_value=None),
+                      patch.object(app, "estimate_heading", return_value=None), patch.object(app, "estimate_view", return_value=None),
                       patch.object(app, "perf_counter", side_effect=[0, 0, 0, delay, delay, delay])):
                     worker.track(capture_mock, matcher, executor)
                 frames = [value for kind, value in worker.drain() if kind == "frame"]

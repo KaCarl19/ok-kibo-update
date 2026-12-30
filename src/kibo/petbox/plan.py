@@ -6,15 +6,22 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from hashlib import sha256
 from typing import Protocol
 
 from src.kibo.petbox import rules
+from src.kibo.records import BEIJING
 
 OPS = {"lock": "上锁", "mark": "要看一眼的", "relocate": "移动", "release": "放生"}
+BATCH = 12                  # 一张放生清单最多几只：最后那张单子一屏四列三行，再多要往下拖，没有样本，对不全就不敢放
 CONFIRM_S = 300             # 点完确认 5 分钟内要开工，过了就重新点
+WHOLE = "把 20 间小屋和每座建筑也翻一遍"       # 「家园分工」里那个开关，和 texts.py 的 homework.c_whole 一样，测试会对
+LOOK = f"先在「家园分工」里打开「{WHOLE}」，再看一遍家园"
+LOOK_HUB = f"在「家园分工」里再看一遍家园就行，不用打开「{WHOLE}」"
 SHOWN = ("level", "grade", "aptitude", "factors", "labour")     # 清单上写给用户看的几项
 
 
@@ -84,9 +91,85 @@ def _item(pet, why, facts, to=None):
     return Item(pet.id, pet.box, pet.slot, name, "，".join(looks), why, to, _stamp(pet))
 
 
-def _hold(snap, facts):
-    """整个仓库还没理清的时候，一只都不放。空 = 可以往下走。"""
+def _moved_in(hub, before, boxed):
+    """看完小屋以后，中枢里换上来过谁没有。hub 是这会儿在中枢里的，before 是看小屋那一趟在中枢里的，boxed 是那一趟在小屋里的。
+    多出来的、那一趟又正好有一样的闲在小屋里，就是它：两份都在，可小屋那一份还当它闲着。只是那一趟没认清、后来涨了分的不算，不然怎么看都过不去。"""
+    def same(one, pet):
+        return (one.species in (None, pet.species) and {labor for labor, *_ in one.labors} == set(pet.labors)
+                and all(score in (None, pet.labors[labor]) for labor, score, _ in one.labors))
+    before = list(before)
+    for one in sorted(hub, key=lambda one: not one.clear):          # 认得清的先对
+        if hit := next((pet for pet in before if same(one, pet)), None):
+            before.remove(hit)
+        elif any(not pet.busy and same(one, pet) for pet in boxed):
+            return True
+    return False
+
+
+def home_first(raw, snap, root=None, now=None) -> rules.Needs:
+    """家园那边的说法：换好了没有，哪几只先留着。Needs.first 空 = 换好了，可以挑放生。
+
+    raw 是上次看到的家园（work.saved_home），snap 是仓库（store.snapshot()）。换谁不在这里算，听 home/crew.py 的 choose()，和「家园分工」那一页是同一份数据、同一个算法：
+    那边劝换，这里就一只都不放，话也照那边的；那边说不用换，这里就不拦。那边没比成的、人不够的几样活，只留住小屋里会干的那几只。
+    小屋里谁闲着只有带着小屋看的那一趟知道：那以后中枢里换过奇波的，也要再看一遍。"""
+    from src.kibo.home import crew, data, model, read
+    if not raw:
+        return rules.Needs()
+    try:
+        kinds = data.load(lambda: data.from_file(data.ROOT if root is None else root))
+        home, seats = model.read_home(raw, kinds), read.seats(raw)
+        age = (time.time() if now is None else now) - datetime.strptime(raw["at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING).timestamp()
+        hub, swaps, thin = raw.get("crew") and crew.Saved.load(raw["crew"]), (), {}
+        if hub:
+            hub.kept = crew.kept(snap.pets)             # 看完家园以后才标的也算
+            swaps, _ = crew.choose(hub, kinds, thin=thin)
+    except (data.NoHomeData, model.BadHome, LookupError, TypeError, ValueError, AttributeError, StopIteration):
+        return rules.Needs(first=f"家园看不明白，不知道要用谁。{LOOK}")
+    boxed = {}
+    for pet in home.pets.values():
+        if spot := re.fullmatch(r"第 (\d+) 间小屋第 (\d+) 行第 (\d+) 只", pet.id):
+            box, row, nth = map(int, spot.groups())
+            boxed[box, (row - 1) * read.BOX.columns + nth] = pet
+    if not boxed:
+        return rules.Needs(first=f"上次看家园没看全，不知道要用谁。{LOOK}")
+    if not -rules.CLOCK_SLIP_S <= age <= rules.FRESH_S:
+        return rules.Needs(first=f"家园是 {max(1, int(age // rules.FRESH_S))} 天前看的，后来的奇波都没比过。{LOOK}")
+    if not hub or hub.at < raw["at"]:           # 两份是一趟里先后看的。中枢那一份更早，就是这一趟没看成
+        return rules.Needs(first=f"还不知道家园中枢里该换谁。{LOOK_HUB}")
+    if raw.get("hole"):
+        return rules.Needs(first=raw["hole"].rstrip("。"))
+    if swaps:
+        return rules.Needs(first=f"家园还有 {len(swaps)} 只换上去更好（{'；'.join(swap.building for swap in swaps[:3])}{'；等' if len(swaps) > 3 else ''}）。"
+                                 f"先在「家园分工」里换好，再打开「{WHOLE}」看一遍家园，然后挑放生。不想换上去的，在「仓库家园」里给它标上「别动」")
+    if _moved_in(hub.hub, (pet for pet in home.pets.values() if pet.id.startswith("中枢")), boxed.values()):
+        return rules.Needs(first=f"看完小屋以后，家园中枢里换过奇波，不知道现在谁闲着。{LOOK}")
+    here = {(pet.box, pet.slot): pet for pet in snap.pets}
+    spare = {place: pet for place, pet in boxed.items() if not pet.busy and not (place in here and here[place].pinned)}
+    keep = {place: (species, "家园里没看清它会干什么、有几分，先留着") for place, (species, busy) in seats.items() if busy != "派驻中" and place not in boxed}
+    for labor, (why, ones) in thin.items():
+        posts = [post for _, post in hub.seats(labor, kinds, all=True)]
+        able = [(pet.labors[labor], place) for place, pet in spare.items() if pet.labors.get(labor) and any(pet.size in post.sizes for post in posts)]
+        able.sort(key=lambda one: -one[0])
+        maybe = {(one.species, frozenset((key, score) for key, score, _ in one.labors)) for one in ones}        # 说不准该不该换上的那几只，分不在前面也留
+        for n, (score, place) in enumerate(able):
+            if n < len(posts) or (spare[place].species, frozenset(spare[place].labors.items())) in maybe:
+                keep.setdefault(place, (spare[place].species, f"会{kinds.labors[labor]}，{score} 分。家园里这样活{why}，先留着"))
+    hold = {}
+    for place, (species, why) in keep.items():
+        pet = here.get(place)
+        if pet and species in (None, pet.known("species") or species):
+            hold[pet.id] = why
+        elif place[0] in snap.boxes:            # 该留的那只不在原处了，不知道现在是哪一只
+            return rules.Needs(first=f"看完家园以后，仓库里有奇波换过位置，要留的那几只对不上了。{LOOK}")
+    half = [line.rstrip("。") for line in raw.get("missing") or () if re.search("小屋看了|小屋只看到前|两屏接不上", line)]
+    note = f"家园有 {len(half)} 处没看清，那里的奇波没算进来（{'；'.join(half[:2])}{'；等' if len(half) > 2 else ''}）" if half else ""
+    return rules.Needs(first="", hold=hold, note=note)
+
+
+def _hold(snap, facts, needs):
+    """整个仓库还没理清、家园还没换好的时候，一只都不放。空 = 可以往下走。"""
     out = [] if facts.version else ["本机没有奇波资料，出不了放生清单"]
+    out += [needs.first] * bool(needs.first)
     if snap.shown is None:
         out.append("还没读到游戏里显示的总数，先把仓库完整读一遍")
     elif snap.shown != len(snap.pets):
@@ -100,10 +183,10 @@ def _hold(snap, facts):
 def make(snap, facts, settings=None, needs=rules.Needs(), now=None) -> dict:
     """出四张清单：{"lock": Plan, "mark": Plan, "relocate": Plan, "release": Plan}。snap 是 store.snapshot()。"""
     settings, now = rules.tidy(settings), time.time() if now is None else now
-    return draw_up(rules.sort_out(snap, facts, settings, needs, now), snap, facts, settings, now)
+    return draw_up(rules.sort_out(snap, facts, settings, needs, now), snap, facts, settings, now, needs=needs)
 
 
-def draw_up(verdicts, snap, facts, settings, now, ops=tuple(OPS)) -> dict:
+def draw_up(verdicts, snap, facts, settings, now, ops=tuple(OPS), needs=rules.Needs()) -> dict:
     """已经用 rules.sort_out 分好了的，直接出清单，不再分一遍。ops 是要哪几张；settings 要先过 rules.tidy。"""
     def sheet(op, rows, left=0, note=""):
         items = tuple(_item(pet, why, facts, *to) for pet, why, *to in rows)
@@ -123,14 +206,19 @@ def draw_up(verdicts, snap, facts, settings, now, ops=tuple(OPS)) -> dict:
     def release():
         worst = sorted((v for v in verdicts if v.group == rules.RELEASE),
                        key=lambda v: (v.pet.known("grade"), v.pet.known("aptitude"), v.pet.known("level"), v.pet.id))
-        hold, room = _hold(snap, facts), max(0, settings["daily"] - snap.released)
-        chosen = [] if hold else worst[:room]
+        hold, room = _hold(snap, facts, needs), max(0, settings["daily"] - snap.released)
+        chosen = [] if hold else worst[:min(room, BATCH)]
         full = f"今天的名额用完了（每天 {settings['daily']} 只，凌晨 4 点换日）" if worst and not room else ""
         blind = [v.look for v in chosen if rules.unseen(v.look)]
-        note = "；".join(hold) or full or rules.unseen({name for look in blind for name in look}, len(blind))
+        note = "；".join(hold) or full or "；".join(filter(None, [needs.note, rules.unseen({name for look in blind for name in look}, len(blind))]))
         return sheet("release", [(v.pet, "；".join(v.reasons)) for v in chosen], len(worst) - len(chosen), note)
     makers = {"lock": lock, "mark": mark, "relocate": relocate, "release": release}
     return {op: makers[op]() for op in ops}
+
+
+def today(sheet, snap, settings):
+    """今天一共还能放几只。一张单子最多 BATCH 只，多的要看过仓库再出下一张。settings 要先过 rules.tidy。"""
+    return min(sheet.count + sheet.left, settings["daily"] - snap.released) if sheet.count else 0
 
 
 def _gather(snap, facts, verdicts, targets):
@@ -147,10 +235,11 @@ def _gather(snap, facts, verdicts, targets):
     return rows, left, "；".join(notes)
 
 
-def accept(plan, approval, store, genuine, now=None) -> tuple:
+def accept(plan, approval, store, genuine, now=None, needs=rules.Needs()) -> tuple:
     """放生开工前唯一的关口。返回空 = 放行，这张确认同时作废、名额先占上；否则是拒绝的理由，一只都不许放。
 
     genuine(approval) 由界面给，只有确实是用户点出来的才返回 True；AI 通道和命令行不许自己传一个。
+    needs 要当场重新算：出清单以后，家园可能又看过一遍了。不给就当家园没看过，不放行。
     放行以后，每一只动手前先问 recheck，放掉了调 store.mark_released，做完或中途停下调一次 store.close_release。"""
     now, facts = time.time() if now is None else now, store.facts
     if approval is None:
@@ -164,6 +253,8 @@ def accept(plan, approval, store, genuine, now=None) -> tuple:
         problems.append("确认过期了，要重新点一次")
     if approval.plan != plan.digest:
         problems.append("点过确认以后，清单改过了")
+    if len(plan.items) > BATCH:
+        problems.append(f"一次最多放 {BATCH} 只")
     if not approval.count == plan.count == len(plan.items) == len({item.pet for item in plan.items}):
         problems.append("数量对不上：确认、清单和清单上的奇波不是一个数")
     if type(approval.nonce) is not str or not approval.nonce or store.used(approval.nonce):
@@ -175,7 +266,8 @@ def accept(plan, approval, store, genuine, now=None) -> tuple:
     if plan.total != len(snap.pets):
         problems.append("出清单以后，仓库里多了或少了奇波")
     here, marked = {p.id: p for p in snap.pets}, rules.marks(snap, facts)
-    problems += [*_hold(snap, facts), *filter(None, (_check(item, here, marked, facts, now) for item in plan.items))]
+    problems += [f"{item.name}（{item.where}）：{needs.hold[item.pet]}" for item in plan.items if item.pet in needs.hold]
+    problems += [*_hold(snap, facts, needs), *filter(None, (_check(item, here, marked, facts, now) for item in plan.items))]
     if not problems and not store.book(approval.nonce, plan.digest, [item.pet for item in plan.items], limit, now):
         problems.append("名额或者这张确认刚刚被别处用掉了")
     return tuple(problems)

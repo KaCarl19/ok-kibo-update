@@ -100,15 +100,18 @@ def safe_edge(a, b, inside, scale, circles, areas=()):
 
 
 def flight_edge_check(region, scale, rocks=True):
-    """建立本次路线共用的硬障碍、禁飞区与红线判定。rocks=False：按真实地形飞，山石有地形数据管着，不查老的障碍图。
+    """建立本次路线共用的硬障碍、禁飞区与红线判定。rocks=False：按真实地形飞，山石有地形数据管着，不查老的障碍图，也不理会以前手画的圈（no_go）。
     障碍图是照地图颜色认的，岩壁边上的群落、蛋巢都圈在里面（2026-12-22：有蛋的巢里五个因此去不了）。"""
     from src.kibo.boundary import inside
     grid = regional(region, scale) if rocks else None
     if rocks and grid is None:
         raise ValueError(f"{region} 缺少障碍地图")
-    areas = zones(region, scale)
-    return lambda a, b: not (rocks and grid.crosses(a, b)) and safe_edge(
-        a, b, lambda x, y: inside(region, x, y, scale), scale, (), areas)
+    areas = zones(region, scale, not rocks)
+
+    def allowed(a, b):
+        return not (rocks and grid.crosses(a, b)) and safe_edge(a, b, lambda x, y: inside(region, x, y, scale), scale, (), areas)
+    allowed.areas = areas          # 选传送点自己还要先筛一遍，得和这里是同一批（route.route_transfer）
+    return allowed
 
 
 def safe_drawing(points, scale, allowed, *, follow_line=False):

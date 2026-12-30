@@ -27,6 +27,7 @@ from ok.ui.qt.widget.CustomTab import CustomTab
 
 from src.kibo.map_service import NOTICE_SECONDS, MapService
 from src.kibo.special_alerts import SpecialAlerts
+from src.kibo.live_height import LiveHeight
 from src.kibo.live_web import LiveWeb
 from src.kibo.mesh_sketch import drafts, from_screen
 from src.kibo import mesh_gaps, world_chests
@@ -38,7 +39,7 @@ from src.kibo.kibo_marks import is_over
 from src.kibo.records import RecordBook
 from src.kibo.sweep_store import SweepStore
 from src.ui.floating import main_window
-from src.ui.line_layer import LineBar, LineLayer, LinePanel, open_door, sketch
+from src.ui.line_layer import FAINT_RED, LineBar, LineLayer, LinePanel, open_door, sketch
 from src.ui.mascot import RouteStatePill
 from src.ui.chest_layer import ChestBar, ChestLayer, ChestPanel, named
 from src.ui.day_chest_layer import DayChestBar, DayChestLayer
@@ -149,6 +150,7 @@ class MapCanvas(QWidget):
     def __init__(self, service: MapService, auto_region=lambda: True):
         super().__init__()
         self.relief = None
+        self._no_3d = {}                    # 哪张图用不上新的立体图、为什么；None 是显卡不行，哪张都不行
         self.preview_route = None
         self.previewing = False
         self.preview_fix = None
@@ -207,18 +209,44 @@ class MapCanvas(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
 
+    def _new_relief(self):
+        """新的立体图（显卡画，完整的碰撞网格）用得上就用它，不行就用原来那套。换了图、显卡开不起来也从这里换。"""
+        from src.ui import map3d_view
+        from src.ui.ReliefView import ReliefView
+        kind = map3d_view.Map3DView if not self.why_no_3d() and map3d_view.usable(self.region) else ReliefView
+        if type(self.relief) is kind:
+            return False
+        old, self.relief = self.relief, kind(self)
+        if kind is map3d_view.Map3DView:
+            self.relief.gave_up.connect(self._drop_3d)
+        if old is not None:
+            self.relief.yaw, self.relief.pitch = old.yaw, max(25., min(80., old.pitch))
+            old.hide()
+            old.dispose()
+            old.deleteLater()
+        return True
+
+    def why_no_3d(self):
+        return self._no_3d.get(None) or self._no_3d.get(self.region, "")
+
+    def _drop_3d(self, empty=False):
+        """显卡不行：这一回开着软件都用原来那套。empty 是这张图的数据没准备好：只停这一张，收起来再点开就重新试。"""
+        self._no_3d[self.region if empty else None] = "游戏数据还没准备好，过一会儿再点开试试" if empty else "这台电脑的显卡开不了立体地图"
+        if self.relief is not None and not self.relief.isHidden():
+            self.set_relief(True)
+
     def set_relief(self, enabled):
         if enabled:
-            from src.ui.ReliefView import ReliefView
             self.edit_sketch(False)
             self._hits.clear()
-            if self.relief is None:
-                self.relief = ReliefView(self)
+            self._new_relief()
             self.relief.setGeometry(self.rect())
             self.relief.show()
             self.relief.raise_()
         elif self.relief is not None:
             self.relief.hide()
+            self._no_3d = {region: why for region, why in self._no_3d.items() if region is None}
+            self.zoom = min(ZOOM_MAX, self.zoom)         # 立体图能凑得更近
         self.update()
 
     def resizeEvent(self, event):
@@ -291,6 +319,8 @@ class MapCanvas(QWidget):
 
     def update(self, *args):
         if self.relief is not None and not self.relief.isHidden():
+            if self._new_relief():
+                return self.set_relief(True)
             self.relief.sync()
             self.relief.update()
         else:
@@ -305,14 +335,22 @@ class MapCanvas(QWidget):
             return
         fix = self.service.state()
         if not fix.fix:
-            self.update()
+            self._look_again()
             return
         if self.follow and self.auto_region() and self.region != fix.region:
             self.region = fix.region
             self._cache_key = None
         if self.follow and self.region == fix.region:
             self.center = (float(fix.x), float(fix.y))
-        self.update()
+        self._look_again()
+
+    def _look_again(self):
+        """来了新位置。新的立体图自己比一比有没有变，人站着不动就一笔都不重画；别的照常重画。"""
+        relief = self.relief
+        if relief is not None and getattr(relief, "live", False) is True and not relief.isHidden() and not self._new_relief():
+            relief.sync()
+        else:
+            self.update()
 
     def ensure_region(self):
         if not self.public and self.auto_region() and self.region not in self.service.maps and self.service.maps:
@@ -418,6 +456,9 @@ class MapCanvas(QWidget):
         return self._players[step]
 
     def _screen(self, x, y):
+        """底图坐标现在画在哪。看立体图时就是立体图上的位置，宝箱、蛋巢、插的针都跟着过去。"""
+        if self.relief is not None and getattr(self.relief, "live", False) is True and self.relief.isVisible():
+            return self.relief.screen(x, y)
         return QPointF(*_render().screen_point(x, y, self.center, self.zoom, self.width(), self.height()))
 
     def _draw_hints(self, painter, marks):
@@ -479,9 +520,9 @@ class MapCanvas(QWidget):
         if self.swept is not None:
             self.swept.paint(painter)
         areas = self.service.no_go(self.region)
-        for area in areas:
+        for area, strong in (*((area, 44) for area in (self.line.shut() if self.line is not None else ())), *((area, 72) for area in areas)):
             painter.save()
-            color = QColor(220, 42, 52, 72)
+            color = QColor(220, 42, 52, strong)
             width = 2*area["margin_m"]*self.zoom/_render().METERS_PER_PIXEL[self.region]
             pen = QPen(color)
             pen.setWidthF(width)
@@ -535,6 +576,7 @@ class MapCanvas(QWidget):
             marker = self._player(fix.heading)
             pos = self._screen(fix.x, fix.y)
             painter.drawPixmap(QPointF(pos.x() - marker.width() / 2, pos.y() - marker.height() / 2), marker)
+            self._draw_height(painter, pos)
         self._draw_today(painter)
         if self.go is not None:
             self.go.paint(painter)
@@ -542,6 +584,21 @@ class MapCanvas(QWidget):
             painter.setFont(QFont("Microsoft YaHei UI", 10))
             painter.setPen(QColor("#ff9297"))
             painter.drawText(12, self.height()-12, "禁飞区（城区，强制下坐骑）")
+
+    def _draw_height(self, painter, pos):
+        """自动飞的时候，人旁边写离地几米。自己飞的时候软件不知道，什么都不写。"""
+        height = getattr(self.service, "height", None)
+        now = height.now(self.region) if isinstance(height, LiveHeight) else None
+        if now is None:
+            return
+        painter.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
+        words = f"离地 {now.above:.0f} 米"
+        box = QRectF(pos.x() + 20, pos.y() - 12, painter.fontMetrics().horizontalAdvance(words) + 16, 24)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(12, 28, 43, 216))
+        painter.drawRoundedRect(box, 7, 7)
+        painter.setPen(QColor("white"))
+        painter.drawText(box, Qt.AlignCenter, words)
 
     def _draw_today(self, painter):
         painter.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
@@ -640,10 +697,17 @@ class MapCanvas(QWidget):
                 if not self._stroke:
                     show_toast(self, "请在地图里面画")
             return
-        if not self.public and event.button() in (Qt.LeftButton, Qt.RightButton) and self.region:
+        if event.button() in (Qt.LeftButton, Qt.RightButton) and self._mark_menu(event.position(), event.globalPosition().toPoint()):
+            return
+        if event.button() == Qt.LeftButton:
+            self._drag = (event.position(), self.center)
+
+    def _mark_menu(self, position, where):
+        """点在特殊奇波的星上就弹出那几样，返回真。"""
+        if not self.public and self.region:
             candidates = []
             for mark in self.service.kibo_marks.marks(self.region):
-                delta = self._screen(*spot(mark)) - event.position()
+                delta = self._screen(*spot(mark)) - position
                 distance = math.hypot(delta.x(), delta.y())
                 if distance <= 14:
                     candidates.append((distance, mark))
@@ -656,7 +720,7 @@ class MapCanvas(QWidget):
                 told = {menu.addAction(words): how for words, how in
                         ((("改回还在", ""),) if is_over(mark) else (("抓到了", "caught"), ("去了没有", "away")))}
                 action = menu.addAction("删除这个特殊奇波标点")
-                chosen = menu.exec(event.globalPosition().toPoint())
+                chosen = menu.exec(where)
                 if go is not None and chosen == go:
                     self.go.pick_mark(mark)
                 elif chosen is not None and chosen in told:
@@ -666,9 +730,8 @@ class MapCanvas(QWidget):
                         QMessageBox.question(self, "删除标点", "删除这个标点？今天这个位置附近不会再记录") == QMessageBox.Yes):
                     self.service.kibo_marks.delete(mark["id"])
                     self.update()
-                return
-        if event.button() == Qt.LeftButton:
-            self._drag = (event.position(), self.center)
+                return True
+        return False
 
     def mouseMoveEvent(self, event):
         if self.drawing:
@@ -698,18 +761,27 @@ class MapCanvas(QWidget):
             return
         tapped = self._drag is not None and (event.position() - self._drag[0]).manhattanLength() < 5
         self._drag = None  # 先放开：下面出了错，地图也不会粘在鼠标上
-        if tapped and self.day_chests is not None and self.day_chests.tap(event.position()):
-            return
         if tapped:
-            p = self.chests.at(event.position()) if self.chests is not None else None
-            p = p or next((p for pos, radius, p in reversed(self._hits) if (pos - event.position()).manhattanLength() <= radius * 1.3), None)
-            if p is not None and (self.chests is None or world_chests.of(p) is None):       # 宝箱的名字和怎么开，下面那一条会说
-                detail = f"{p.name} · {self.categories[p.category].name} · ({p.x:.0f}, {p.y:.0f})"
-                QToolTip.showText(event.globalPosition().toPoint(), escape(detail + (" · " + p.prereq if p.prereq else "")), self)
-            if self.go is not None and self.map_data() is not None:
-                if not self.auto_region():
-                    self.follow = False  # 图是他自己选的：别等定位认出人在另一张图，又把图跳回去、把点好的一处弄没
-                self.go.pick(self.region, *from_screen(event.position().x(), event.position().y(), self.center, self.zoom, self.width(), self.height()), p)
+            self._tapped(event.position(), event.globalPosition().toPoint(),
+                         from_screen(event.position().x(), event.position().y(), self.center, self.zoom, self.width(), self.height()))
+
+    def tap(self, position, where, xy):
+        """立体图上点了一下：点到星先出那几样，别的和平面图一样。xy 是点到的底图坐标，点在天上是 None。"""
+        if not self._mark_menu(position, where):
+            self._tapped(position, where, xy)
+
+    def _tapped(self, position, where, xy):
+        if self.day_chests is not None and self.day_chests.tap(position):
+            return
+        p = self.chests.at(position) if self.chests is not None else None
+        p = p or next((p for pos, radius, p in reversed(self._hits) if (pos - position).manhattanLength() <= radius * 1.3), None)
+        if p is not None and (self.chests is None or world_chests.of(p) is None):       # 宝箱的名字和怎么开，下面那一条会说
+            detail = f"{p.name} · {self.categories[p.category].name} · ({p.x:.0f}, {p.y:.0f})"
+            QToolTip.showText(where, escape(detail + (" · " + p.prereq if p.prereq else "")), self)
+        if self.go is not None and self.map_data() is not None and (xy is not None or p is not None):
+            if not self.auto_region():
+                self.follow = False  # 图是他自己选的：别等定位认出人在另一张图，又把图跳回去、把点好的一处弄没
+            self.go.pick(self.region, *(xy if xy is not None else (p.x, p.y)), p)
 
     def mouseDoubleClickEvent(self, _):
         if not self.drawing:
@@ -1839,15 +1911,16 @@ class MapTab(CustomTab):
         self._show_tab(3, can_draw)
         if relief:
             tip = "切回平面地图后可画路线"
-            help_text = "左拖平移 · 右拖旋转或俯仰 · 滚轮缩放 · 双击回正"
+            help_text = "左键拖动 · 右键旋转 · 滚轮缩放 · 双击回到自己" + (" · 点一处，能让软件飞过去" if self.go_bar.allowed() else "")
         elif not supported:
             tip = "画路线支持新芽山谷和弗利斯城邦"
             help_text = "拖动平移 · 滚轮缩放 · 双击回到自己 · 这页只看画面，不会操作游戏"
         else:
             tip = "左键点选或拖动画线，松手就算出能飞的路线，右键撤销。退出画线后可平移地图。画的线会留着，下次打开还在。"
             if self.draw_route.isChecked():
-                help_text = ("按住左键拖出一块，松手就排 · 右键撤销 · 滚轮缩放 · 想挪地图先点「结束画线」" if self.line.tool == "box" else
-                             "左键画线，松手就算 · 右键撤销一笔 · 滚轮缩放 · 想挪地图先点「结束画线」")
+                faint = f" · {FAINT_RED}" if self.line.shut() else ""
+                help_text = (f"按住左键拖出一块，松手就排{faint} · 右键撤销 · 滚轮缩放 · 想挪地图先点「结束画线」" if self.line.tool == "box" else
+                             f"左键画线，松手就算{faint} · 右键撤销一笔 · 滚轮缩放 · 想挪地图先点「结束画线」")
             elif self.gaps_switch.isChecked():
                 help_text = GAPS_LEGEND + ("（第一次要算几十秒，算好自动显示）"
                                            if gap_pending(self.canvas.region) else "")

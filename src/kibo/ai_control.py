@@ -5,12 +5,16 @@ import re
 import secrets
 import tempfile
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.kibo.channel.scenes import BANNED_KEYS, MENU_PAID, PAID, PAID_TITLES, TITLE_ZONE
 from src.kibo.game_locale import JAPANESE_PAID, PAID_WORDS as WORDS, PRICE, canonical
+from src.kibo.servers import JA, KO, MADE, NOT_MADE, TW
 
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "user_data" / "ai_control"
 DEFAULT_TIMEOUT = 20
@@ -31,6 +35,27 @@ PAGE_WORDS = tuple(word for word in PAID if word not in WORDS)
 DRAW = re.compile(r"观测[\d一二三五十]{1,3}次")  # 抽一次、抽十次的按钮，数字写法不固定
 # 日服「游记等级提升」写成「レベルアップ」，和角色升级一个字不差，分不清是哪一页：整块字就是它的，动手之前一律拦
 JAPANESE_ALONE = ("レベルアップ",)
+
+# 外服付费的字，照官方原文收的，人工核过：(按含有的，可以是式子, 只认整块的)。和国服写得一样的不用收，转成国服的字以后照查。
+# 不能单收的：日文「契約」任务里到处是，募集 是主菜单上的「集结」
+RAW_PAID = {
+    TW: (("購買", "購入", "儲值", "首儲", "課金", "決濟", "付款", "訂閱", "限購", "禮包", "通行證", "簽訂", "飛信訂約", "契約特典", "單次觀測", "定向觀測", "結帳"),
+         ("觀測", "遊記", "星願家居", "星願家私", "角色造型", "角色裝扮", "星臨者造型", "星臨者裝扮", "奇波裝扮", "主角時裝")),
+    JA: (("購入", "決済", "决济", "支払", "クレジットカード", "契约特典", "抽選券", "課金", "有償", "チャージ", "ガチャ", "スカウト", "ショップ", "パック", "プレミアム", "マンスリー",
+          "月パス", "月額パス", "月間パス", "上級パス", "豪華パス", "パス経験値", "漫遊記", "伝書契約", "契約特典", "契約後", "契約の残り日数", "観測特典", "観測結果", "単発観測", "追憶観測",
+          r"\d+回の?観測", r"期間限定:\d", "注文番号", "注文情報", "注文キー", "商品情報を取得", "募集はまだ", "募集中では"),
+         ("観測", "契約", *JAPANESE_ALONE))}
+MENU_ENTRY = {*MENU_PAID, "觀測", "遊記", "ショップ", "観測", "漫遊記"}        # 主菜单上「商城」「观测」「游记」的入口，整块字才算
+COSTS = {TW: ("消耗", "原初之流", "花費"), JA: ("消費", "原初の潮")}      # 写着要花东西的字，去掉空白再比
+PAY_PAGE = re.compile(r"信用卡|(?:TWD|HKD|JPY)\d", re.I)       # 另外弹出来的付款页上才有，价钱的写法在 PRICE 里没有。国服不查这几个
+PAYING, NO_WORDS = "画面上有要花钱的字，软件没有碰它", "这个服的字还没有对照表，先不动手"
+
+
+class Paying(ValueError):
+    """外服画面上有要花钱的字：手已经松了，整趟到此为止，Esc 也不替他按。"""
+
+
+_KANA = str.maketrans("力一工口二ブボツヤユヨ", "カーエロニプポッャュョ")          # 日文里常互相读错的，比之前并成一个
 
 def now():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
@@ -160,8 +185,45 @@ def paid_screen(boxes, *, near_entry=False, size=None):
         return alone
     hit = None if near_entry else next((word for word in WORDS if word in text), None)
     entry = MENU_PAID if near_entry else ()
-    return hit or next((name for b, name in zip(boxes, names) if name in PAID_TITLES
-                        and (name not in entry or size and in_zone(b, size, TITLE_ZONE))), None)
+    hit = hit or next((name for b, name in zip(boxes, names) if name in PAID_TITLES
+                       and (name not in entry or size and in_zone(b, size, TITLE_ZONE))), None)
+    return hit or own_paid([_raw(b) for b in boxes if not (near_entry and _entry(b, size))], *RAW_PAID) or None
+
+
+def _raw(box):
+    """框架和我们都还没转过的字；没有就用现在的。"""
+    return raw if isinstance(raw := getattr(box, "raw_name", None), str) else box.name
+
+
+def _flat(text, lang=""):
+    text = "".join(unicodedata.normalize("NFKC", text).split())
+    return text.translate(_KANA) if lang == JA else text
+
+
+_RAW = {lang: (re.compile("|".join(_flat(word, lang) for word in inside)), {_flat(word, lang): word for word in alone}) for lang, (inside, alone) in RAW_PAID.items()}
+_ENTRY = {_flat(word, lang) for word in MENU_ENTRY for lang in ("", JA)}
+
+
+def own_paid(texts, *langs):
+    """外服的原字里有没有付费的，有就返回是哪个（表里的词，不是画面原文），没有是空串。约定见 docs/spec/servers.md。
+    几块拼起来的，四个字以上才算。短的，里头有一块只有一个字才算：那是一个词被切开了（「購」「買」），不是两个词碰巧挨着。"""
+    for lang in langs:
+        inside, alone = _RAW[lang]
+        flats = [_flat(text, lang) for text in texts]
+        for text in flats:
+            if text in alone:
+                return alone[text]
+            if hit := inside.search(text):
+                return hit.group()
+        single = {sum(map(len, flats[:i])) for i, text in enumerate(flats) if len(text) == 1}          # 只有一个字的块，在拼起来的话里排第几
+        if hit := next((hit for hit in inside.finditer("".join(flats)) if len(hit.group()) >= 4 or single & {*range(*hit.span())}), None):
+            return hit.group()
+    return ""
+
+
+def _entry(box, size):
+    """是不是主菜单上本来就有的付费入口：整块字就是它，又不在写页面标题的地方。"""
+    return not (size and in_zone(box, size, TITLE_ZONE)) and bool({_flat(_raw(box)), _flat(_raw(box), JA)} & _ENTRY)
 
 
 def paid_entry(name):
@@ -169,6 +231,70 @@ def paid_entry(name):
     name = "".join(canonical(name).split())
     word = next((word for word in (*WORDS, *PAGE_WORDS) if word in name), None)
     return word or (name if name.removeprefix("前往") in PAID_TITLES else None)
+
+
+# ---- 外服：付费和动手前后的检查。国服不走这里 ----
+
+def _words(name):
+    """外服词表里的函数，没有词表是 None。"""
+    try:
+        from src.kibo import server_words
+    except ImportError:
+        return None
+    return getattr(server_words, name)
+
+
+@lru_cache(maxsize=4096)
+def _means_paid(word):
+    return bool(paid_screen([SimpleNamespace(name=word)]))
+
+
+def foreign_paid(boxes, size, lang, *, near_entry=False, look=None):
+    """外服画面上有没有付费的字。空串是没有，不然是给他看的缘故。原字、转成国服的字、词表给的几个意思，有一样是就算。
+    lang 是 None 的两个服都查。near_entry 放过主菜单上本来就有的入口。"""
+    if (look := look or _words("look")) is None:
+        return NO_WORDS
+    rest = [b for b in boxes if not (near_entry and _entry(b, size))]
+    texts = [_raw(b) for b in rest]
+    if PAY_PAGE.search(_flat("".join(texts))):
+        return PAYING
+    for one in (lang,) if lang in MADE else MADE:
+        turned = [SimpleNamespace(name=canonical(text, one), x=b.x, y=b.y, width=b.width, height=b.height) for b, text in zip(rest, texts)]
+        if own_paid(texts, one) or paid_screen(turned, size=size) or any(
+                _means_paid(word) for text in texts for word in look(text, one).words):
+            return PAYING
+    return ""
+
+
+def foreign_stop(boxes, size, lang, *, want=(), at=None, look=None, known=None):
+    """外服每按一下前后都问：空串才放行，不然是给他看的缘故。
+    want 是要按的那块字在国服叫什么，at 是要按的地方（0–1）。不给 at，整屏至少有一块对得上；都不给就不对字。"""
+    if lang == KO:
+        return NOT_MADE
+    boxes = [b for b in boxes or () if _raw(b).strip()]
+    if not boxes:
+        return "画面上一个字都没认出来，先不动手"
+    look, known = look or _words("look"), known or _words("known")
+    if look is None or known is None:
+        return NO_WORDS
+    if why := foreign_paid(boxes, size, lang, near_entry=True, look=look):
+        return why
+    langs, want = (lang,) if lang in MADE else MADE, {want} if isinstance(want, str) else set(want)
+    means = [[found for one in langs if (found := look(_raw(b), one)).words] for b in boxes]
+    if not any(means) or sum(any(known(_raw(b), one) for one in langs) for b in boxes) < 2:
+        return "画面上的字大半认不出来，先不动手"
+    if at is None and not want:
+        return ""
+    fits = [bool(found) and all(one.how == "must" and set(one.words) <= want for one in found) for found in means]
+    if at is None:
+        return "" if any(fits) else "没看到要认的那几个字，先不动手"
+    x, y = at[0] * size[0], at[1] * size[1]
+    here = [fit for b, fit in zip(boxes, fits) if b.x <= x <= b.x + b.width and b.y <= y <= b.y + b.height]
+    if not here or not all(here):
+        return "要按的地方写的不是要按的字，先不动手"
+    if foreign_paid([b for b in boxes if near(b, x, y, size[0])], size, lang, look=look):
+        return "要按的地方紧挨着要花钱的入口，先不动手"
+    return ""
 
 
 # 主菜单（Esc）右侧轮换横幅（如「星临旅记」「桃笺为契」）多为卡池/活动入口，文字不固定，整块拦截。

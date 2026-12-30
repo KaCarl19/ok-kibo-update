@@ -17,7 +17,7 @@ from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QBoxLayout, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QScrollArea, QVBoxLayout, QWidget
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import account, consent, data_pack, game_data, tested
+from src.kibo import account, consent, data_pack, game_data, outfit, servers, tested
 from src.kibo.place_text import MAPS
 from src.ui import actions, hunting, look
 from src.ui.panels import Button, Link, Text, p_auto
@@ -27,7 +27,7 @@ from src.ui.panels.p_found import List, ROWS, _Paint
 from src.ui.panels.p_home import BigButton, DeskLeft, StartPanel
 from src.ui.panels.p_set import Ask, Line, Setting, find, flip, going, put, small
 from src.ui.texts import t
-from src.ui.ui_state import Button as Press, FULL_ORDER
+from src.ui.ui_state import Button as Press, FULL_ORDER, lang_of
 
 logger = logging.getLogger(__name__)
 HOURS, SIDE = (1, 2, 4, 8, 12), 44     # 能选打几小时；小图多大
@@ -63,6 +63,7 @@ class Draft:
     tiers: bool = True                 # 先把世界等级调到最低再打。新号大地图左上角还没有那个按钮，就是 False，流程当它在最低那一档
     who: int = 0                       # 几号位上场打，WHO 里的
     raise_first: bool = True           # 出了特殊奇波，抓之前先把世界等级调到最高档；假的就不调
+    dress: bool = True                 # 开跑前替他换编队，跑完换回去。头一回开始时问过才换
 
     @classmethod
     def of(cls, saved) -> "Draft":
@@ -73,13 +74,13 @@ class Draft:
         wants = [Want(one[0], one[1]) for one in (rows if isinstance(rows, (list, tuple)) else ()) if isinstance(one, (list, tuple)) and len(one) == 2
                  and isinstance(one[0], str) and _fair(one[0]) and isinstance(one[1], bool)]
         fits = {"region": lambda v: v in FULL_ORDER, "hours": lambda v: type(v) is int and v in HOURS,
-                "after": lambda v: v in ("stop", "continue"), "tiers": lambda v: isinstance(v, bool), "raise_first": lambda v: isinstance(v, bool), "who": lambda v: type(v) is int and v in WHO}
+                "after": lambda v: v in ("stop", "continue"), "tiers": lambda v: isinstance(v, bool), "raise_first": lambda v: isinstance(v, bool), "dress": lambda v: isinstance(v, bool), "who": lambda v: type(v) is int and v in WHO}
         return cls(wants=tuple({one.code: one for one in wants}.values()),
                    **{key: saved[key] if key in saved and ok(saved[key]) else getattr(plain, key) for key, ok in fits.items()})
 
     def row(self) -> dict:
         return {"region": self.region, "wants": [[one.code, one.family] for one in self.wants], "hours": self.hours, "then": self.after, "tiers": self.tiers, "who": self.who,
-                "raise_first": self.raise_first}
+                "raise_first": self.raise_first, "dress": self.dress}
 
 
 def _name(code: str) -> str:
@@ -147,6 +148,8 @@ def grounds() -> dict:
 
 def barred(region: str, facts, bad: dict) -> tuple:
     """这张图现在为什么不能打：(写什么, 要不要给「回首页去选」)。能打是空串。bad 是 grounds() 看来的。后台和自己的桌面都能打（主人 2026-12-25），只有还没选过的拦住。"""
+    if servers.gate(lang_of(facts.server), servers.HUNT) == servers.SHUT:
+        return t("hunt.abroad", server=facts.server), False
     if region in bad:
         return data_pack.why() or t("hunt.no_ground", map=MAPS[region]), False
     return ("", False) if facts.where in ("back", "desk") else (t("hunt.back_pick"), True)
@@ -316,7 +319,7 @@ def order_of(draft: Draft, told: Guess) -> dict:
     进了游戏不用再问一遍，那时候人可能走开了，没人答它就一直干等。"""
     here = [want for want in draft.wants if (told.of(want) or {}).get(draft.region, (0,))[0]]
     return dict(kinds=[(want.code, want.family) for want in here], region=draft.region, hours=float(draft.hours),
-                after=draft.after, tiers=draft.tiers, who=draft.who, raise_first=draft.raise_first, most=_round(), anyway=True)
+                after=draft.after, tiers=draft.tiers, who=draft.who, raise_first=draft.raise_first, dress=draft.dress, most=_round(), anyway=True)
 
 
 def past_four(now, hours: int) -> bool:
@@ -556,6 +559,9 @@ class HuntPanel(Setting):
             self.who.add_tab(str(n), word).setAccessibleName(word if n else t("hunt.who_0_full"))
         self.who.current_changed.connect(lambda n: self._set(who=int(n)))
         column.addWidget(Line(t("hunt.who"), self.who, t("hunt.who_note"), under=True))
+        self.dress = flip(self._set_dress)
+        self.dress_row = Line(t("hunt.dress"), self.dress, t("hunt.dress_note"))
+        column.addWidget(self.dress_row)
         column.addWidget(Text(t("hunt.special"), "panel"))
         self.call, self.catch = Radio(t("hunt.call"), lambda: None), Radio(t("hunt.catch"), lambda: None)
         self.call.radio.setChecked(True)
@@ -573,7 +579,7 @@ class HuntPanel(Setting):
         self.after = TabStrip()
         for key in ("stop", "continue"):
             self.after.add_tab(key, t(f"hunt.after_{key}")).setAccessibleName(t(f"hunt.after_{key}"))
-        self.after.current_changed.connect(lambda key: self._set(after=key))
+        self.after.current_changed.connect(lambda key: self._set(then=key))
         column.addWidget(Line(t("hunt.after"), self.after, under=True))
         self.tiers = flip(lambda on: self._set(tiers=not on))
         column.addWidget(Line(t("hunt.tiers"), self.tiers, t("hunt.tiers_note")))
@@ -784,19 +790,44 @@ class HuntPanel(Setting):
         self.pressed.emit(Press("", "see_found"))
 
     def _ask_first(self) -> None:
-        """第一次用，先把要做什么说清楚，点了同意才去。那段话写在流程那边，和它真做的事放在一起。"""
+        """第一次用，先把要做什么说清楚，点了同意才去。那段话写在流程那边，和它真做的事放在一起。外服还没人试过的，更早问。"""
+        if who := actions.newcomer(servers.HUNT):
+            self.question.ask(actions.new_words(servers.HUNT), t("new.agree"), t("set.no"), lambda: self._agree(who, self._ask_first), self._back)
+            self.sync()
+            return
         if consent.given(*actions.HUNTING):
-            self._off()
+            self._ask_dress()
             return
         from src.tasks.hunt_hands import FIRST
         facts = self.fed.facts
         more = "\n\n" + t("hunt.first_desk", key=stop_key(facts)) if facts.where == "desk" else ""
-        self.question.ask(FIRST + more, t("hunt.agree"), t("set.no"), self._agree, self._back)
+        self.question.ask(FIRST + more, t("hunt.agree"), t("set.no"), lambda: self._agree(then=self._ask_dress), self._back)
         self.sync()
 
-    def _agree(self) -> None:
-        if consent.agree(*actions.HUNTING):
+    def _set_dress(self, on: bool) -> None:
+        if on:
+            outfit.forget()                        # 上回换不回去、一直拦着的那份账：他自己弄好了，从头来
+        self._set(dress=on)
+
+    def _can_dress(self) -> bool:
+        """这张单子换不换得了编队：点了「谁在场谁打」的，队伍一点都不动；外服那几页的字没核对过，不换。"""
+        return self.draft.who != -1 and lang_of(getattr(self.fed.facts, "server", None)) not in servers.NAMES
+
+    def _ask_dress(self) -> None:
+        """头一回要动他的编队，单独问一句。不让动的也照样开始，那个开关替他关上。"""
+        if not self.draft.dress or not self._can_dress() or consent.given(*actions.DRESSING):
             self._off()
+            return
+
+        def no():
+            self._set(dress=False)
+            self._off()
+        self.question.ask(t("hunt.dress_ask"), t("hunt.dress_yes"), t("hunt.dress_no"), lambda: self._agree(actions.DRESSING), no)
+        self.sync()
+
+    def _agree(self, who=actions.HUNTING, then=None) -> None:
+        if actions.nod(*who):
+            (then or self._off)()
         else:
             self.refused = t("hunt.not_kept")
             self._back()
@@ -878,6 +909,8 @@ class HuntPanel(Setting):
         put(self.region, draft.region)
         put(self.hours, str(draft.hours))
         put(self.who, str(draft.who))
+        put(self.dress, draft.dress)
+        self.dress_row.setVisible(self._can_dress())
         put(self.raising, "top" if draft.raise_first else "stay")
         self.raise_row.setVisible(draft.tiers)                 # 这个号还不能调世界等级的，没有这回事
         put(self.after, draft.after)

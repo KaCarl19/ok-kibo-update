@@ -29,16 +29,20 @@ def dev_tasks(user_data=os.path.join(os.path.dirname(os.path.dirname(os.path.abs
     return [["src.tasks.MeshPlanTask", "MeshPlanTask"]] if os.path.isdir(os.path.join(user_data, 'terrain_local')) else []
 
 def launcher_for(path):
-    """游戏 exe → 官方启动器；找不到启动器就不自动启动（返回 None，ok 会提示手动打开游戏）。"""
+    """游戏 exe → 官方启动器；找不到启动器、玩的是外服、认不出是哪个服的，不自动启动（返回 None，ok 会提示手动打开游戏）。"""
     from pathlib import Path
-    from src.kibo.game_launcher import launcher_path
+    from src.kibo import game_version
+    from src.kibo.game_launcher import launcher_path, refusal
+    from src.kibo.servers import of_game
     if not path or not game_exe(Path(path).name):
         return path
+    if refusal(of_game(path), game_version.chosen()):
+        return None
     found = launcher_path(path)
     return str(found) if found else None
 
 
-version = "v1.2.5"
+version = "v1.2.6"
 #不需要修改version, Github Action打包会自动修改
 
 gui_config = {
@@ -156,7 +160,7 @@ config = {
         '海外 <a href="https://github.com/sponsors/KaCarl19">GitHub Sponsors</a>。'
         '赞助者每月可参与新功能投票，决定下一个做什么。赞助不购买任何功能，软件对所有人免费。</p>'
         '<p>本软件基于 <a href="https://github.com/ok-oldking/ok-script">ok-script</a> 开发；'
-        '以 Apache-2.0 + Commons Clause 发布，禁止出售本软件。</p>'
+        '按 ok-kibo 使用许可发布：免费使用，不能改成别的软件再发布，不能出售。</p>'
     ),
     'screenshots_folder': "screenshots", #截图存放目录, 每次重新启动会清空目录
     'gui_title': 'ok-kibo',  #窗口名

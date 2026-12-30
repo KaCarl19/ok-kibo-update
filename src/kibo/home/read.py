@@ -39,6 +39,7 @@ SHOP_SURE, SHOP_LEAD = .4, .08      # 建筑会动，和静止的图对不齐：
 MINUS = -58, -36                    # 已经在中枢里的，小屋名单上不挂牌子，左上角有个奶白的圆钮，中间一道深色短横。圆心在小图中心的哪里
 # 有几个工种，最下面那个标签离这一行的底边多高：(没挂牌子, 挂着「骑乘小队」这类牌子)。主号 2026-12-23 一趟 736 格次只有这六种，差不到 1 像素；
 # 鼠标停在上面的那一格会往下沉 4 像素
+TINTS = "", "蓝", "紫", "金"        # 评分右边的小图标是家园天赋，颜色就是等级，一级比一级好；空的是没有
 LIFT = {1: (0, 36.5), 2: (0, 46), 3: (9.5, 41)}
 
 
@@ -303,6 +304,7 @@ class Worker:
     labors: dict            # 工种编号 → 评分；数字看不清是 None
     busy: str               # 挂着的牌子：骑乘小队……没有是空的
     at: tuple               # 在画面哪里，0–1
+    tints: dict = field(default_factory=dict, compare=False)        # 工种编号 → 天赋的颜色（TINTS）；没看清是 None
 
 
 @dataclass(frozen=True)
@@ -376,6 +378,23 @@ def _minus(view, x, y):
     return ((part > (200, 228, 235)).all(-1) & (part[..., 2] >= part[..., 0]))[face].mean() > .9 and (part.max(-1) < 110)[bar].mean() > .5
 
 
+def _tint(view, x, y, k):
+    """工种标签上，评分右边的小图标是什么颜色。(x, y) 是工种图标正中，k 是手册比小屋缩小多少。哪种天赋看不出来，要停鼠标看卡。
+
+    先看图标那儿有没有白的（主人录像里三十多条：有的最少 0.17，没有的最多 0.01），再取图标底下那一小条的颜色。
+    """
+    def part(x0, x1, y0, y1):
+        return view.image[max(0, round(y + y0 * k)):round(y + y1 * k), max(0, round(x + x0 * k)):round(x + x1 * k)].reshape(-1, 3).astype(np.int16)
+    icon, strip = part(61, 80, -9, 10), part(58, 75, 7, 13)
+    white, strip = (icon.min(-1) > 170).mean() if icon.size else 0, strip[strip.max(-1) < 190]
+    if white < .06:
+        return ""
+    if white < .12 or len(strip) < 10:
+        return None
+    blue, green, red = np.median(strip, 0)
+    return "金" if red - blue > 15 else "紫" if green - (red + blue) / 2 < -7 else "蓝" if red - blue < -15 else None
+
+
 def _cell(view, side, x, low, stacks):
     cx, cy = x + side.centre[0], low + side.centre[1]
     stack = next((stack for stack in stacks if min(abs(foot - low) for foot in _feet(side, stack)) < 6), ())
@@ -383,6 +402,7 @@ def _cell(view, side, x, low, stacks):
         return None
     left, top, right, bottom = side.digits
     labors = {labor: view.number(x + left, y + top, x + right, y + bottom) for labor, y in stack if labor}
+    tints = {labor: _tint(view, x, y, side.icon / BOX.icon) for labor, y in stack if labor}
     busy = ""
     if side is BOX:                                 # 手册里不挂牌子，圆钮又人人都有，不说明什么
         plain = bool(stack) and abs(_feet(side, stack)[0] - low) < 6
@@ -390,16 +410,20 @@ def _cell(view, side, x, low, stacks):
         # 标签停在挂着牌子的高度，字却没认出来的，也不能说闲着
         busy = tag or ("派驻中" if _minus(view, cx + MINUS[0], cy + MINUS[1]) else "" if tag == "" and (plain or not stack) else UNSURE)
     species, special = _pet(view, cx, cy, side.art, stack[0][1] - 14 if stack else 9999) or (None, False)
-    return Worker(species, special, labors, busy, (round(cx / 1920, 4), round(cy / 1080, 4)))
+    return Worker(species, special, labors, busy, (round(cx / 1920, 4), round(cy / 1080, 4)), tints)
+
+
+def _full(view):
+    """手册右上角的「32/32」：(几只, 几个名额)，看不清两样都是 None。中间那一撇常认成 1，两边都是两位数的，「32132」也认得出。"""
+    found = re.search(r"(\d+)/(\d+)", text := view.ask(1655, 272, 1728, 298)) or re.search(r"(?<!\d)(\d\d)1(\d\d)$", text)
+    return (int(found[1]), int(found[2])) if found and int(found[1]) <= int(found[2]) else (None, None)
 
 
 def read_workers(frame, ocr, icons=None):
     view = _open(frame, ocr, icons, LABOR)
     if view is None:
         return None
-    full = re.search(r"(\d+)/(\d+)", view.ask(1655, 272, 1728, 298))
-    used, room = (int(full[1]), int(full[2])) if full and int(full[1]) <= int(full[2]) else (None, None)
-    return Crew(used, room, _cells(view, HAND), view.ask(95, 1002, 420, 1042), _cells(view, BOX))
+    return Crew(*_full(view), _cells(view, HAND), view.ask(95, 1002, 420, 1042), _cells(view, BOX))
 
 
 # ---- 建筑管理 ----
@@ -720,10 +744,11 @@ def _numbered(lists):
     return known, last, broken
 
 
-def plan_walk(seen, boxes=20):
+def plan_walk(seen, boxes=20, inside=True):
     """还差哪些没看，按顺序列成一步一步；看完了、人也回到家园，就是空的。只说点哪里、按哪个键，这里不动手。
 
     每次只做第一步，seen.take() 说到了，再调一次：有几座建筑、要拖几次，看过才知道。boxes：小屋最多看几间，0 = 只看中枢里的。
+    inside：建筑一座一座点开看；不点开的，只知道是什么、在不在做东西、有没有锁。
     """
     if seen.page is None:
         return (Step("看", HOME, "先让人站在家园里，左上角能看到家园等级", read="read_level"),)
@@ -772,7 +797,7 @@ def plan_walk(seen, boxes=20):
     if not seen.lists and LIST not in seen.stuck:
         go(LIST)
     for number, tile in last:
-        if tile.whole and number not in seen.stations:
+        if inside and tile.whole and number not in seen.stations:
             go(LIST)
             do("点", DETAIL, f"点开第 {number} 座", "read_building", at=tile.at, number=number)
     if last and (last[-1][0] % 4 == 0 or not last[-1][1].whole) and "建筑" not in seen.stuck:       # 最后一行是满的，下面就可能还有

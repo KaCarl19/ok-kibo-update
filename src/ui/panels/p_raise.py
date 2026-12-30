@@ -620,7 +620,7 @@ class BagPanel(Block):
         one = desk()
         one.due, why = None, one.read()
         self.asking = bool(why)
-        self.refused = {"": "", "busy": self._busy() or t("raise.not_yet"), "none": t("toast.not_ready")}.get(why, "")
+        self.refused = {"": "", "busy": self._busy() or t("raise.not_yet"), "none": t("toast.not_ready"), "abroad": actions.abroad_words()}.get(why, "")
         self.sync()
 
     def _stop(self) -> None:

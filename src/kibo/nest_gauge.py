@@ -17,7 +17,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
-from src.kibo import game_data, game_version
+from src.kibo import game_data, server_digits
+from src.kibo.servers import CN, NAMES
 
 # ---- 认图标、读数字。尺寸都按 1080p 的像素写，别的分辨率按高度换算 ----
 OVAL = .325              # 图标只出现在以画面中心为中心的椭圆里，半轴是宽、高的这么多倍；贴边的就停在椭圆上
@@ -74,6 +75,22 @@ def _grid(text, rows):
 
 _EGG = np.dstack([_grid(_EGG[c], 18) for c in "bgr"]) * 255.
 _GLYPHS = {c: _grid(text, 16) for c, text in _GLYPHS.items()}
+_SHIFT = 3               # 外服的数字比国服高、低这么多像素以内都找：字体不同，一行字摆的高低也会差一点，没有真画面可以量
+_OURS = CN, _GLYPHS, _ADVANCE, (TEXT_MIN, TEXT_GAP), 0, 1
+_SAME = *_OURS[:3], (TEXT_MIN, .03), 0, 2        # 和国服同样的字的外服：左右多找一格，还要比第二像的多得多一点。图标认偏将近一个像素的时候，照国服那样找，44 会读成 14
+_set = _OURS             # 现在用哪一套：(哪个服, 字形, 各占多宽, (几分像才算, 要比第二像的多几分, 每一位几分像；没写的照 DIGIT_MIN), 上下多找几个像素, 左右找几格：大图一格半个像素，小图四分之一)。没有的是 None
+
+
+def use_server(lang):
+    """玩的是哪个服。没有样板的，图标照认，米数一律读不出来。None 当国服。"""
+    global _set
+    _set = _book(lang)
+
+
+@lru_cache(maxsize=8)
+def _book(lang):
+    found = server_digits.load(lang, server_digits.NEST)
+    return (_SAME if lang in NAMES else _OURS) if found == CN else found and (lang, dict(zip("0123456789m", found["glyphs"] / 255)), tuple(map(float, found["ratios"])), tuple(map(float, found["match"])), _SHIFT, 2)
 
 
 def _draw(canvas, grid, x, y, zoom):
@@ -113,18 +130,24 @@ def _shells(k):
     return [(fx, fy, _shoot(_egg_canvas(), k, w, h, (15 - (w / 2 + fx) / k) * _FINE, (18 - (h / 2 + fy) / k) * _FINE)) for fx, fy in spots]
 
 
-@lru_cache(maxsize=4)
 def _words(k):
+    """现在这一套的。没有是 None。"""
+    return _set and _written(k, _set[0])
+
+
+@lru_cache(maxsize=4)
+def _written(k, lang):
     """0 到 199 各写出来是什么样：(每个像素分几档, 宽, 高, {落在哪一档: 一行一个数，已减均值、归一})。约占 3 MB。"""
+    _, glyphs, advance, *_ = _book(lang)
     left, top, wide, tall = _TEXT
     n, w, h = 2 if k > .7 else 4, math.ceil(wide * k), math.ceil(tall * k)
     rows = {(i, j): [] for i in range(n) for j in range(n)}
     for metres in range(TOP_M + 1):
         canvas = np.zeros(((tall + 2 * _PAD) * _FINE, (wide + 2 * _PAD) * _FINE), np.float32)
         digits = [int(c) for c in str(metres)]
-        x = -sum(_ADVANCE[d] for d in digits) / 2
-        for name, step in [*((str(d), _ADVANCE[d]) for d in digits), ("m", 0.)]:
-            _draw(canvas, _GLYPHS[name], (x - 1 - left + _PAD) * _FINE, (31 - top + _PAD) * _FINE, _FINE)
+        x = -sum(advance[d] for d in digits) / 2
+        for name, step in [*((str(d), advance[d]) for d in digits), ("m", 0.)]:
+            _draw(canvas, glyphs[name], (x - 1 - left + _PAD) * _FINE, (31 - (len(glyphs[name]) - 16) / 2 - top + _PAD) * _FINE, _FINE)      # 外服的字形格子上下各多两行：日服的字高
             x += step
         for i, j in rows:
             rows[i, j].append(_shoot(canvas, k, w, h, (_PAD - i / n / k) * _FINE, (_PAD - j / n / k) * _FINE).ravel())
@@ -184,14 +207,17 @@ def _alike(a, b):
 
 def _metres(frame, x, y, k):
     """图标下面写着多少米。数字相对图标的位置是固定的，直接拿 0 到 199 的整串去比（蛋就在脚下时写的是 0，原来没有它，会认成 8）；不够像、分不出高下都返回 None。
-    取三个通道里最暗的：字是纯白的，彩色背景在这上面都会变暗。日服的字不一样，不读。"""
-    if game_version.odd_digits():
+    取三个通道里最暗的：字是纯白的，彩色背景在这上面都会变暗。"""
+    known = _set
+    if known is None:
         return None
-    n, w, h, banks = _words(k)
+    n, w, h, banks = _written(k, known[0])
+    _, _, advance, (sure, gap, *each), shift, side = known
+    shift = round(shift * k * n)
     left, top = round((x + _TEXT[0] * k) * n), round((y + _TEXT[1] * k) * n)
     score, first = np.full(TOP_M + 1, -1., np.float32), None
-    for gx in (left - 1, left, left + 1):
-        for gy in (top - 1, top, top + 1):
+    for gx in range(left - side, left + side + 1):
+        for gy in range(top - 1 - shift, top + 2 + shift):
             x0, y0 = gx // n, gy // n
             part = frame[max(0, y0):y0 + h, max(0, x0):x0 + w, :3]
             if part.shape[:2] != (h, w):
@@ -206,17 +232,17 @@ def _metres(frame, x, y, k):
                     first = ink, bank, (gx - x0 * n) / n
                 score = np.maximum(score, here)
     second, best = np.partition(score, -2)[-2:]
-    if best < TEXT_MIN or best - second < TEXT_GAP:
+    if best < sure or best - second < gap:
         return None
     ink, bank, start = first
     metres = int(score.argmax())
     word, digits = bank[metres].reshape(h, w), [int(c) for c in str(metres)]
-    at = start - (_TEXT[0] + sum(_ADVANCE[d] for d in digits) / 2) * k
+    at = start - (_TEXT[0] + sum(advance[d] for d in digits) / 2) * k
     for digit in digits:
-        cell = slice(max(0, math.floor(at)), math.ceil(at + _ADVANCE[digit] * k))
-        if _alike(ink[:, cell], word[:, cell]) < DIGIT_MIN:
+        cell = slice(max(0, math.floor(at)), math.ceil(at + advance[digit] * k))
+        if _alike(ink[:, cell], word[:, cell]) < (each[0] if each else DIGIT_MIN):
             return None
-        at += _ADVANCE[digit] * k
+        at += advance[digit] * k
     return metres
 
 

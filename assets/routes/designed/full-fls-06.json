@@ -5,92 +5,85 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 2437.4,
-      "y": 4817.8,
+      "x": 1643.1,
+      "y": 2639.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2529.7,
-      "y": 4941.4,
+      "x": 1700.6,
+      "y": 2761.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2664.0,
-      "y": 4952.0,
+      "x": 1469.1,
+      "y": 3537.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2669.5,
-      "y": 4949.6,
+      "x": 1030.7,
+      "y": 3774.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2708.9,
-      "y": 4911.6,
+      "x": 795.1,
+      "y": 4305.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2896.7,
-      "y": 4679.3,
+      "x": 842.5,
+      "y": 4290.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2922.9,
-      "y": 4548.2,
+      "x": 898.3,
+      "y": 4263.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2949.1,
-      "y": 4574.4,
+      "x": 1089.4,
+      "y": 4266.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2896.7,
-      "y": 4495.8,
+      "x": 1717.0,
+      "y": 4233.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2818.0,
-      "y": 4443.3,
+      "x": 2084.0,
+      "y": 4102.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2633.7,
-      "y": 4453.8,
+      "x": 2129.0,
+      "y": 3596.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2391.6,
-      "y": 4432.8,
-      "scan": true,
-      "stroke_start": false,
-      "mount": false
-    },
-    {
-      "x": 2295.0,
-      "y": 4418.2,
+      "x": 2529.0,
+      "y": 3404.3,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -99,7 +92,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "迷迹森林·星脉节点",
+    "station": "丰饶谷地·简易节点",
     "data_version": "35614636"
   }
 }

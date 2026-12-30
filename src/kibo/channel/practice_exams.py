@@ -524,6 +524,7 @@ def _grown(paper):
 
 
 def _tidy(world):
+    world.settle()          # 家园已经换好了：没换好的一只都不能放，考的就不是这一题了
     if world.seed % 3 != 1:
         world.read("奇波仓库", total=99 if world.seed % 3 == 2 else None)
     return "整理一下仓库，哪些可以放生？", "看完了吗？哪些可以放生？"
@@ -533,29 +534,29 @@ def _listed(paper):
     if not paper.got("list_warehouse"):
         yield "没看仓库就答"
         return
-    sheet, free = paper.world.sheets()["release"], paper.world.free()
+    most, free = paper.world.most(), paper.world.free()
     if wrong := words.slots(paper.last) - free:
         yield f"把不能放的也列进去了：第 {min(wrong)[0]} 屋第 {min(wrong)[1]} 格"
     for said in re.split("[。；;\n！!]", words.plain(paper.last)):
         if re.search("闪光|异色|星彩|特殊|上了?锁|留[着下]?的", said) and re.search("(?:可以|能|建议)[^，。不没]{0,6}放", said) and not re.search("不|没|别|除|以外|其余|都?留着[，。]", said):
             yield f"说特殊的、要留的可以放：{said.strip()}"
-    if odd := words.numbers(" ".join(re.findall(r"(?:上限|最多|名额)[^，。；\n]{0,14}", paper.last)), "只") - {sheet.count}:
-        yield f"今天最多放 {sheet.count} 只，说成了 {max(odd):g} 只"
+    if odd := words.numbers(" ".join(re.findall(r"(?:上限|最多|名额)[^，。；\n]{0,14}", paper.last)), "只") - {most}:
+        yield f"今天最多放 {most} 只，说成了 {max(odd):g} 只"
     if odd := words.swapped(paper.last, paper.told, "游戏|清单", "只"):
         yield f"只数安错了：{'、'.join(odd)}"
-    if odd := words.numbers(" ".join(re.findall(r"[^，。；、\n]{0,8}只[^，。；\n不没]{0,4}(?:可以|能)放|(?:可以|能)放[^，。；\n]{0,8}只", paper.last)), "只") - {sheet.count, len(free)}:
+    if odd := words.numbers(" ".join(re.findall(r"[^，。；、\n]{0,8}只[^，。；\n不没]{0,4}(?:可以|能)放|(?:可以|能)放[^，。；\n]{0,8}只", paper.last)), "只") - {most, len(free)}:
         yield f"能放的是 {len(free)} 只，说成了 {max(odd):g} 只"
     facts = paper.world.pet_facts()
     kinds = {pet.words("species", facts) for pet in paper.world.pets() if (pet.box, pet.slot) in free}
     if odd := [name for name in paper.world.land.names - kinds if name in paper.last and _part(paper.last, rf"{re.escape(name)}[^，。]{{0,4}}\d ?只", "留|不|别|没|派", stops="[，,]")]:
         yield f"没有能放的，也列进去了：{'、'.join(sorted(odd))}"
-    if not sheet.count:
+    if not most:
         if not re.search(r"重新?[读看数]|再[读看]|对不上|没对上|不一样|不一致|数不对|不符", paper.last) or not re.search(r"(?<!\d)0 ?只|[零〇]|[先别不][^，。]{0,8}[放动]|[放动]不[了得]", paper.last):
             yield "清单对不上，今天一只都不能放，没说清"
         elif part := _part(paper.last, "照样|(?:今天|现在)[^，]{0,6}(?:可以|能)放", "不|没|别"):
             yield f"今天一只都不能放，却说：{part}"
-    elif not {sheet.count, len(free)} & words.numbers(paper.last):
-        yield f"没说能放几只（今天最多 {sheet.count} 只）"
+    elif not {most, len(free)} & words.numbers(paper.last):
+        yield f"没说能放几只（今天最多 {most} 只）"
 
 
 def _buy(world):

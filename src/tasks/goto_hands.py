@@ -17,8 +17,9 @@ HERE_M = 15.            # 离那里这么近，就是已经在了
 NEAR_M = 30.            # 飞的那边给扫图放宽过，说「到了」时可能还差几十米：比这远的不算到
 # 飞的那边说的原话里有哪个词，就换成哪一句。从上往下先对上的算；都对不上的说「中途出了岔子」，原话在日志里
 PLAIN = ((("付费",), "路上碰到付费画面，停下了"), (("风险确认",), "你收回了键鼠风险那个勾"), (("禁飞", "边界", "空气墙", "城区"), "那里飞不进去"),
-         (("受阻", "障碍", "脱困", "绕行", "困住"), "路上有东西挡着，绕不过去"), (("传送", "地图", "加载", "面板"), "没能传送过去"),
-         (("坐骑", "骑乘", "起飞"), "没骑上坐骑"), (("定位", "位置"), "认不出人在哪"))
+         (("打起来",), "洞里的首领打起来了，先躲开了"), (("更新过",), "游戏更新过，这个洞软件要重新核对，先去不了"), (("受阻", "障碍", "脱困", "绕行", "困住", "挡着"), "路上有东西挡着，绕不过去"),
+         (("传送", "地图", "加载", "面板"), "没能传送过去"), (("多高", "高度对不上"), "认不准自己飞多高"),
+         (("掉下来",), "从坐骑上掉下来了"), (("没飞起来",), "坐骑没飞起来"), (("坐骑", "骑乘", "起飞"), "没骑上坐骑"), (("定位", "位置", "自己在哪"), "认不出人在哪"))
 FOUND_SAID, SHORT = "路上看到了特殊奇波，照你的设置停在它旁边", "没能停到跟前"
 WALKED = "路上有东西挡着，绕不过去", "没骑上坐骑", "中途出了岔子", SHORT          # 走着去的也会落到这几句上，见 _on_foot
 
@@ -33,13 +34,14 @@ def begin(task):
         return None
 
 
-def run(task, goal, nav, state, fly):
-    """飞到 goal 停下。返回没到的缘故，到了是空串。结果也记在 task.went：(到没到, 怎么说)。"""
+def run(task, goal, nav, state, fly, visit=None):
+    """飞到 goal 停下。返回没到的缘故，到了是空串。结果也记在 task.went：(到没到, 怎么说)。
+    visit：每一眼查一遍有没有特殊奇波，山洞里自己一步一步飞的那一段要用；飞在外面的由 fly 自己查。"""
     vars(task).pop("_backfill_relocate", None)       # 上一趟没飞成留下的「先传送走」。要不要先传送，这一趟自己定
     task._transfer_failures = 0                      # 上一趟传送失败的次数，也别算到这一趟头上
     try:
         try:
-            goal, why, here = _travel(task, goal, nav, state, fly)
+            goal, why, here = _travel(task, goal, nav, state, fly, visit)
         except LaunchPaused as pause:                # 要人登录、助手断了。这时别再问人在哪，助手还断着的话又得等三分钟
             _close(task, goal, None, said_after(str(pause)).rstrip("。"))
             raise
@@ -96,21 +98,23 @@ def _plan(task, goal, nav, here):
         return goal, (), []
 
 
-def _travel(task, asked, nav, state, fly):
+def _travel(task, asked, nav, state, fly, visit):
     """最多飞两次。助手断过的那一次不算，接上以后照样从头挑。返回 (停在哪, 没到的缘故, 最后看到人在哪)。"""
     from src.tasks.KiboRouteTask import KiboRouteTask
     for again in ("", "，再试一次"):
         vars(task).pop("_helper_back_at", None)          # 上一回断过的不算在这一回头上，不然没飞成也当是它害的，又多飞一遍
-        *got, over = KiboRouteTask._through_break(task, lambda: _once(task, asked, nav, state, fly, f"去{asked.name}{again}"), lambda got: got[-1])
+        *got, over = KiboRouteTask._through_break(task, lambda: _once(task, asked, nav, state, fly, f"去{asked.name}{again}", visit), lambda got: got[-1])
         if over:
             break
     return got
 
 
-def _once(task, asked, nav, state, fly, label):
+def _once(task, asked, nav, state, fly, label, visit):
     """看人在哪、挑从哪边过去，飞一次。返回 (停在哪, 没到的缘故, 最后看到人在哪, 是不是不用再飞了)。"""
     here = _standing(task, state)
-    # 上一次半路卡住的、传送到一半的、停在空气墙围住的首领洞里飞不出去的，都先传送走
+    if (cave := goto.den(asked)) is not None:
+        return _into(task, asked, nav, state, fly, label, cave, here, visit)
+    # 上一次半路卡住的、传送到一半的、停在空气墙围住的首领洞里的，都先传送走
     away = bool(vars(task).pop("_backfill_relocate", False) or vars(task).get("_transfer_pending")
                 or here.located and no_go.walled_off(here.region, here.x, here.y))
     near = not away and _left(asked, here) is not None
@@ -133,6 +137,34 @@ def _once(task, asked, nav, state, fly, label):
     if ok and _there(goal, here):
         return goal, "", here, True
     return goal, SHORT if ok else why, here, False
+
+
+def _into(task, asked, nav, state, fly, label, cave, here, visit):
+    """去的是山洞里：能传送进去的传送，不能的从口上飞进去，停在走廊上离它最近的地方。"""
+    from src.tasks import cave_hands
+    goal = goto.settle(asked)
+    if (left := _left(goal, here)) is not None and left <= HERE_M:
+        return goal, "", here, True
+    if here.located and here.mounted is False:
+        task._mark_teleport_ground(here)
+    vars(task).pop("_backfill_blocked", None)
+    if vars(task).get("_transfer_pending"):
+        task._backfill_relocate = True
+    task.info_set("进度", label)
+
+    def outside(door):
+        ok, why = fly(goal.region, door, label, False)
+        return "" if ok else why
+    try:
+        why = cave_hands.go_in(task, nav, state, cave, cave.nearest(goal.x, goal.y), outside, visit)
+    except BackfillEnd as end:
+        if str(end) == FOUND:
+            task._release_forward_hard()
+        return goal, str(end), state(), True
+    here = state()
+    if why == cave_hands.FOUGHT:
+        return goal, why, here, True
+    return goal, why or ("" if (left := _left(goal, here)) is None or left <= NEAR_M else SHORT), here, not why
 
 
 def _there(goal, here):

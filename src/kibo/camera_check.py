@@ -64,6 +64,21 @@ def horizon(frame):
     return Horizon(y/144, float(agreement * min(1., contrast/55)))
 
 
+def view_yaw(frame):
+    """整张画面里，小地图上那块浅色扇形对着哪边：就是镜头朝哪边（度），看不出来是 None。"""
+    from bsm.calibrate import prior_circle
+    from bsm.heading import estimate_view
+    from bsm.locator import CENTER, FRAME_SIZE, RADIUS
+    if not isinstance(frame, np.ndarray) or not frame.size:
+        return None
+    h, w = frame.shape[:2]
+    x, y, r = prior_circle(w, h)
+    x0, y0, half = max(0, int(x - 1.4 * r)), max(0, int(y - 1.4 * r)), int(2.8 * r)
+    zoom = RADIUS / r
+    affine = np.float32([[zoom, 0, CENTER[0] - (x - x0) * zoom], [0, zoom, CENTER[1] - (y - y0) * zoom]])
+    return estimate_view(cv2.warpAffine(frame[y0:y0 + half, x0:x0 + half, :3], affine, FRAME_SIZE))
+
+
 def _filled_fan(gray):
     # 小尺寸 HUD 上扇边可能只有一个像素。扇内靠近箭头较亮，向外缘渐隐；
     # 同一方位的外环作为局部底图参照，要求三个内环都能看到宽亮区。

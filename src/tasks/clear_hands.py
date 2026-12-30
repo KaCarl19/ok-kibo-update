@@ -12,7 +12,7 @@ from functools import partial
 from math import dist
 from types import SimpleNamespace
 
-from src.kibo import chest_book, consent, egg_pick, hunt_plan
+from src.kibo import chest_book, consent, egg_pick, hunt_plan, server_trial
 from src.kibo.channel import work
 from src.kibo.game_launcher import LaunchPaused
 from src.kibo.hunt_loop import Rules
@@ -68,13 +68,13 @@ def tapped(task):
 
 
 def allowed(task):
-    """现在许不许还手：开关开着、点过头。每打一小段都问，收回了马上停手。"""
-    return task.config.get(CLEAR) is True and consent.given(*CLEARING)
+    """现在许不许还手：开关开着、点过头。每打一小段都问，收回了马上停手。外服、游戏文件像外服的一律不还手，以前在国服点过的头不算。"""
+    return not server_trial.foreign(task) and task.config.get(CLEAR) is True and consent.given(*CLEARING)
 
 
 def ready(task, nav, state, region):
     """去捡以前先造好：地形、领地要读盘，被咬着再读就晚了。开关关着、没点过头的不造；造不成也只是不打，照旧捡。"""
-    if task.config.get(CLEAR) is not True:
+    if task.config.get(CLEAR) is not True or server_trial.foreign(task):
         return
     if not consent.given(*CLEARING):                # 以前只点过「捡蛋」「捡宝箱」的：不拦着，照旧捡，只是不还手
         task.log_info("这一趟被奇波缠上不还手，照旧捡。想让软件先打掉它们，在「每天刷新」点「看说明」")
@@ -100,6 +100,14 @@ def clear(eyes):
     if port is None or not allowed(eyes.task) or eyes.beset() is not True:
         return False
     return port.clear(eyes)
+
+
+def step_back(eyes):
+    """外服：被奇波缠上了、看不清有没有被缠上，都不捡，抛 Beset，下一处先传送走。清清楚楚没有谁在打，返回假，接着捡。"""
+    if (bitten := eyes.beset()) is False:
+        return False
+    eyes.task._backfill_relocate = True
+    raise Beset(BESET if bitten else "看不清有没有奇波在打，没有捡")
 
 
 class ClearPort(route_catch.RoutePort):

@@ -180,6 +180,12 @@ class KiboMarks:
             return [deepcopy(m) for m in self.data["marks"] if (region is None or m["region"] == region)
                     and not m.get("doubt") and not m.get("same_as") and (include_suspect or is_confirmed(m))]
 
+    def latest(self, mark_id, seconds=RECENT_SECONDS):
+        """这几秒里小地图上近处看准的图标在哪（底图坐标，没对刷新点的原样）：它会走开，标记写的是它住的地方。没有是 None。"""
+        with self.lock:
+            at = self._recent_precise.get(mark_id)
+            return at[1:] if at is not None and 0 <= self.clock() - at[0] <= seconds else None
+
     def likely(self, region=None):
         """没近处看准过、但像真的（is_likely）。地图上写「可能还有」，跑图最后专程飞过去看一眼。
         同一只会同时画出两个图标，也会自己走开十来米，所以和一颗星、和另一条分不开的（_apart），只算一只。"""

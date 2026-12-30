@@ -5,78 +5,134 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 4077.0,
-      "y": 2125.3,
+      "x": 4347.6,
+      "y": 5068.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3972.8,
-      "y": 2305.7,
+      "x": 4322.3,
+      "y": 5008.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3947.8,
-      "y": 2387.4,
+      "x": 4384.7,
+      "y": 5196.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3949.9,
-      "y": 2665.8,
+      "x": 4707.9,
+      "y": 5060.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3180.3,
-      "y": 2771.1,
+      "x": 4759.2,
+      "y": 5008.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3145.9,
-      "y": 2760.0,
+      "x": 4915.2,
+      "y": 5008.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3225.4,
-      "y": 2923.0,
+      "x": 4977.6,
+      "y": 5445.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3030.4,
-      "y": 2946.8,
+      "x": 4915.2,
+      "y": 5508.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3011.5,
-      "y": 2949.1,
+      "x": 4696.7,
+      "y": 5695.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3046.7,
-      "y": 3041.1,
+      "x": 4728.0,
+      "y": 5882.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3098.8,
-      "y": 3130.9,
+      "x": 4793.6,
+      "y": 6024.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4915.2,
+      "y": 6038.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5289.2,
+      "y": 6001.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5539.4,
+      "y": 5976.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5446.8,
+      "y": 5966.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5445.7,
+      "y": 5851.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5417.7,
+      "y": 5953.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5133.7,
+      "y": 6350.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 5133.7,
+      "y": 6409.3,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -85,7 +141,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "迹影崖谷·星脉节点",
+    "station": "沐风小径·简易节点",
     "data_version": "35614636"
   }
 }

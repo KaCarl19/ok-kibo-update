@@ -5,106 +5,190 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 4691.7,
-      "y": 1886.0,
+      "x": 3121.4,
+      "y": 6448.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4728.6,
-      "y": 1887.1,
+      "x": 3070.1,
+      "y": 6516.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4448.9,
-      "y": 2613.5,
+      "x": 3105.2,
+      "y": 6506.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4901.0,
-      "y": 2793.1,
+      "x": 2949.1,
+      "y": 6506.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5246.4,
-      "y": 3023.3,
+      "x": 2953.4,
+      "y": 6492.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5522.4,
-      "y": 2866.2,
+      "x": 2877.6,
+      "y": 6394.5,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5633.0,
-      "y": 2886.7,
+      "x": 2885.5,
+      "y": 6267.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5710.2,
-      "y": 2963.7,
+      "x": 2971.9,
+      "y": 5818.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5909.1,
-      "y": 2944.3,
+      "x": 3139.8,
+      "y": 5723.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5757.8,
-      "y": 3510.9,
+      "x": 3456.6,
+      "y": 5860.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5508.1,
-      "y": 3791.7,
+      "x": 3528.8,
+      "y": 5543.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5369.4,
-      "y": 3819.8,
+      "x": 3624.5,
+      "y": 5462.5,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5289.7,
-      "y": 3822.9,
+      "x": 3760.5,
+      "y": 5508.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5223.6,
-      "y": 3829.6,
+      "x": 3841.0,
+      "y": 5520.5,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 5183.7,
-      "y": 3986.3,
+      "x": 3905.8,
+      "y": 5592.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4010.2,
+      "y": 5851.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4041.4,
+      "y": 5820.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4166.2,
+      "y": 5913.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4176.7,
+      "y": 5898.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4199.3,
+      "y": 6059.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 4166.2,
+      "y": 6475.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3829.7,
+      "y": 6547.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3739.5,
+      "y": 6671.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3510.9,
+      "y": 6912.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3519.3,
+      "y": 7262.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3604.5,
+      "y": 7380.6,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3604.5,
+      "y": 7536.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -113,7 +197,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "唤雷遗迹·简易节点",
+    "station": "狼嚎平原·星脉节点",
     "data_version": "35614636"
   }
 }

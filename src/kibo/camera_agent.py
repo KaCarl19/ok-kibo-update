@@ -4,9 +4,9 @@
 ok 的「以管理员运行代理」又会变成 SYSTEM 身份连不上。所以由跑图/AI 操控任务通过 ok 代理把本脚本启动进子会话，
 本脚本自己申请管理员身份（UAC），再按任务的命令发键鼠。
 
-安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / drag / card_page / release_all / quit；
+安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / hover / drag / card_page / launcher_click / launcher_off / release_all / quit；
 card_page 仅在本连接已受限打开 G 时按序核对左栏，不接受任意鼠标位置、方向或滚动量。
-click / drag（拖动地图）只能在游戏窗口客户区内（按 0–1 比例坐标，助手自己找游戏窗口换算）；不能输入文字或启动程序。连接断开、或有键按着但 2 秒没收到命令，就松开所有键。
+click / hover（只把鼠标停过去，不点）/ drag（拖动地图）只能在游戏窗口客户区内（按 0–1 比例坐标，助手自己找游戏窗口换算）；不能输入文字或启动程序。连接断开、或有键按着但 2 秒没收到命令，就松开所有键。
 只由勾选了「我已了解键鼠模拟的封号风险」的任务启动（见 CLAUDE.md 安全分层）。
 
 这里另有一样 OwnInput：游戏开在用户自己的桌面上时，战斗、投卡从它出去。跑在软件自己的进程里，不监听、不起进程、不是管理员助手。
@@ -38,8 +38,8 @@ MAX_TAP = 1.8
 TAP_SLACK = .15
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
-COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "drag", "card_page", "launcher_click", "launcher_off", "release_all", "quit"}
-VERSION = 14  # 帮着关启动器。第 13 版起按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
+COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "hover", "drag", "card_page", "launcher_click", "launcher_off", "release_all", "quit"}
+VERSION = 15  # 能把鼠标停在一处不点：家园里看奇波的卡用；帮着关启动器。第 14 版有过两种，各只会其中一样。第 13 版起按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
 GAME_CLASS = "UnityWndClass"
 
 WALK_TAP_KEYS = {"w", "s"}
@@ -460,6 +460,10 @@ class SendInputBackend:
         u.SetCursorPos(x, y)
         u.mouse_event(0x0001 | 0x8000 | 0x4000, nx, ny, 0, 0)
 
+    def hover(self, nx, ny):
+        """鼠标停在游戏窗口客户区内 (nx, ny)（0–1），不点。"""
+        self._move_abs(*self._game_point(nx, ny))
+
     def click(self, nx, ny, expected_window=None, expires=None):
         """点游戏窗口客户区内 (nx, ny)（0–1）。找不到游戏窗口就报错。expires：真要按下去的那一刻过了它，就不按。"""
         u = self.user32
@@ -763,6 +767,18 @@ class InputServer:
                 if following:
                     self.card_step = (connection, tuple(window), following, self.last, point)
                 return {"ok": True, "card_page_v1": True, "action": action}
+            if cmd == "hover":
+                try:
+                    nx, ny = float(msg["x"]), float(msg["y"])
+                except (KeyError, TypeError, ValueError):
+                    return {"error": "鼠标要停的坐标无效"}
+                if not (0 <= nx <= 1 and 0 <= ny <= 1):
+                    return {"error": "鼠标只能停在游戏窗口内（0–1）"}
+                try:
+                    self.backend.hover(nx, ny)
+                except ValueError as e:
+                    return {"error": str(e)}
+                return {"ok": True}
             if cmd == "click":
                 try:
                     nx, ny = float(msg["x"]), float(msg["y"])

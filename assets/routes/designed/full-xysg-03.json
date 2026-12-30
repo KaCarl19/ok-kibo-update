@@ -5,92 +5,253 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 3914.6,
-      "y": 912.5,
+      "x": 2497.8,
+      "y": 2636.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4499.8,
-      "y": 1095.4,
+      "x": 2352.8,
+      "y": 2824.8,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4444.6,
-      "y": 1208.1,
+      "x": 2293.8,
+      "y": 2855.5,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4384.7,
-      "y": 1295.1,
+      "x": 1763.2,
+      "y": 2761.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4006.4,
-      "y": 1561.8,
+      "x": 1718.1,
+      "y": 2881.6,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3698.1,
-      "y": 1517.5,
+      "x": 1782.7,
+      "y": 2947.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 3384.8,
-      "y": 1578.9,
+      "x": 1834.0,
+      "y": 3353.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2939.0,
-      "y": 2150.9,
+      "x": 1808.5,
+      "y": 3352.4,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2730.7,
-      "y": 2012.9,
+      "x": 1856.9,
+      "y": 3573.3,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2593.6,
-      "y": 1919.5,
+      "x": 1905.8,
+      "y": 3795.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2647.6,
-      "y": 1867.6,
+      "x": 1825.6,
+      "y": 3791.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2585.4,
-      "y": 1737.9,
+      "x": 1375.0,
+      "y": 4010.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 2546.1,
-      "y": 1782.1,
+      "x": 1364.5,
+      "y": 4069.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1385.7,
+      "y": 4346.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1570.0,
+      "y": 4475.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1701.7,
+      "y": 4523.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1825.6,
+      "y": 4540.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 1856.9,
+      "y": 4915.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2512.2,
+      "y": 5383.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2637.0,
+      "y": 5352.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2760.3,
+      "y": 5316.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2867.4,
+      "y": 5186.9,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3260.5,
+      "y": 4962.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3387.5,
+      "y": 4873.1,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3386.0,
+      "y": 4915.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2803.7,
+      "y": 4446.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2668.3,
+      "y": 4353.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2595.5,
+      "y": 4384.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2375.7,
+      "y": 4229.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2499.6,
+      "y": 4291.5,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2605.8,
+      "y": 4166.2,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2580.6,
+      "y": 3979.7,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2622.4,
+      "y": 3834.0,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2651.8,
+      "y": 3623.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2629.1,
+      "y": 3540.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 2577.7,
+      "y": 3335.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -99,7 +260,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "幽湾白陵·简易节点",
+    "station": "帝那图姆·简易节点",
     "data_version": "35614636"
   }
 }

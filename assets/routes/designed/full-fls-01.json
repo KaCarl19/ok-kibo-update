@@ -5,71 +5,92 @@
   "arrive_m": 10.0,
   "waypoints": [
     {
-      "x": 4284.9,
-      "y": 4209.2,
+      "x": 4280.6,
+      "y": 2355.3,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4211.2,
-      "y": 4568.7,
+      "x": 4259.8,
+      "y": 2320.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4386.0,
-      "y": 4679.9,
+      "x": 3945.3,
+      "y": 2346.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4338.5,
-      "y": 5229.8,
+      "x": 3709.3,
+      "y": 2582.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4690.5,
-      "y": 5813.2,
+      "x": 3709.3,
+      "y": 2713.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4429.4,
-      "y": 5986.2,
+      "x": 3758.9,
+      "y": 2781.9,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4392.2,
-      "y": 6149.2,
+      "x": 4050.1,
+      "y": 2896.7,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4233.6,
-      "y": 6383.2,
+      "x": 4079.1,
+      "y": 3037.1,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4216.3,
-      "y": 6472.9,
+      "x": 4050.1,
+      "y": 3080.2,
       "scan": true,
       "stroke_start": false,
       "mount": false
     },
     {
-      "x": 4214.1,
-      "y": 6523.6,
+      "x": 3870.0,
+      "y": 3222.4,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3735.6,
+      "y": 3211.3,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3656.9,
+      "y": 3158.8,
+      "scan": true,
+      "stroke_start": false,
+      "mount": false
+    },
+    {
+      "x": 3604.5,
+      "y": 3185.0,
       "scan": true,
       "stroke_start": false,
       "mount": false
@@ -78,7 +99,7 @@
   "replay": true,
   "mesh_metadata": {
     "planner": "route_design",
-    "station": "贡多洛镇·简易节点",
+    "station": "执言者祭坛·简易节点",
     "data_version": "35614636"
   }
 }

@@ -168,7 +168,7 @@ class World(Orders):
         rng = Random(self.seed)
         if what == "家园":
             data = home_data.load(lambda: home_data.from_file(self.land.packs))
-            self.home = _some_home(data, rng)
+            self.home = _some_home(data, rng) | {"at": f"{datetime.fromtimestamp(self._now, BEIJING):%Y-%m-%d %H:%M:%S}"}
             return f"家园看完了：{len(self.home['buildings'])} 座建筑，{len(self.home['pets'])} 只奇波。"
         if what == "角色和背包":
             data = battle_data.load(self.land.packs)
@@ -414,11 +414,24 @@ class World(Orders):
 
     def sheets(self):
         """该上锁、该看一眼、该放生的几张清单（petbox.plan）。"""
-        return self._shelf("清单", lambda book: petbox_plan.make(book.snapshot(self._now), book.facts, book.settings(), now=self._now))
+        return self._shelf("清单", lambda book: petbox_plan.make(book.snapshot(self._now), book.facts, book.settings(), self._needs(book), self._now))
+
+    def _needs(self, book):
+        return petbox_plan.home_first(self.home, book.snapshot(self._now), self.land.packs, self._now)
+
+    def settle(self):
+        """家园看过了，也已经换好了：中枢里没有一只要换。"""
+        kind, at = home_data.load(lambda: home_data.from_file(self.land.packs)), f"{datetime.fromtimestamp(self._now, BEIJING):%Y-%m-%d %H:%M:%S}"
+        self.home = {"at": at, "crew": {"at": at, "used": 0, "room": 0, "places": [], "hub": [], "lists": {}}, "level": 1, "buildings": [{"name": next(iter(kind.buildings))}],
+                     "pets": [{"id": "第 1 间小屋第 1 行第 1 只", "species": next(iter(kind.species))}]}
+
+    def most(self):
+        """今天一共还能放几只。"""
+        return self._shelf("今天", lambda book: petbox_plan.today(self.sheets()["release"], book.snapshot(self._now), rules.tidy(book.settings())))
 
     def free(self):
         """按规则可以放生的都在哪：{(第几屋, 第几格)}。"""
-        rows = self._shelf("去处", lambda book: rules.sort_out(book.snapshot(self._now), book.facts, book.settings(), now=self._now))
+        rows = self._shelf("去处", lambda book: rules.sort_out(book.snapshot(self._now), book.facts, book.settings(), self._needs(book), self._now))
         return {(row.pet.box, row.pet.slot) for row in rows if row.group == rules.RELEASE}
 
     # ---- 做事的过程。每 yield 一次，是接下来这样子过几秒 ----

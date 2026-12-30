@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QBoxLayout, QCheckBox, QFrame, QHBox
 from ok.ui.qt.kit.layout import FlowLayout
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import chest_book, consent, day_plan, egg_sightings
+from src.kibo import chest_book, consent, day_plan, egg_sightings, side_way
 from src.kibo.day_plan import ALL, CHEST, EGG, RUN
 from src.kibo.place_text import MAPS
 from src.kibo.run_index import BOTH
@@ -303,7 +303,7 @@ class DailyPanel(Setting):
         super().__init__()
         left, _top, right, low = look.PANEL_PAD
         self.box.setContentsMargins(left, 6, right, low)        # 拿成小窗以后上面没有标题那一行，留一点空，字才不贴着边
-        self.unfolded, self.refused, self._drawn = False, "", None
+        self.unfolded, self.refused, self._drawn, self._asked = False, "", None, False
         self.order, self.answers, self.firsts = None, {}, 0       # 正要开始的是哪一趟 (做哪张图, 勾着的几样, again)；几张用卡的清单他怎么答的；第一次要点头的一共几件
         self.settled = actions.Settled()
         self.region = TabStrip()
@@ -559,18 +559,27 @@ class DailyPanel(Setting):
 
     def _ask_first(self, day, firsts: list) -> None:
         kind, f = firsts[0].removeprefix("first_"), self.fed.facts
+        if kind.startswith("ok_"):                              # 外服先试过一个了，还没说做对没有
+            return self._ask_right(kind.removeprefix("ok_"), self._next)
         nth = t("daily.ask_nth", all=self.firsts, n=self.firsts - len(firsts) + 1) + "\n\n" if self.firsts > 1 else ""
-        if kind == CHEST:
+        fresh = kind.removeprefix("new_") if kind.startswith("new_") else ""         # 这个外服还没人试过
+        who = actions.newcomer(fresh) if fresh else actions.CHESTING if kind == CHEST else actions.PICKING
+        if fresh:
+            words = actions.new_words(fresh)
+        elif kind == CHEST:
             rows = [(region, one) for region, one in f.stock if region in day.chest]
-            words = t("daily.first_chest", n=sum(one.left + (one.odd if self.order[2] else 0) for _region, one in rows), mimic=t("daily.first_mimic", what=t(f"daily.mimic_{f.mimic}")) if chest_book.HIT_OR_CATCH else t("daily.first_leave"),
-                      min=max(1, round(sum(PACE[region][f.mimic != "leave"] * one.left for region, one in rows))))
+            ahead = t("daily.first_chest_ahead", n=sum(one.left + (one.odd if self.order[2] else 0) for _region, one in rows),
+                      min=max(1, round(sum(PACE[region][f.mimic != "leave"] * one.left for region, one in rows)))) + "\n\n" if actions.fights() else ""          # 不还手的外服头一回只先开一个，不说要走几处
+            words = ahead + t("daily.first_chest", beset=t("daily.beset_hit" if actions.fights() else "daily.beset_leave"),
+                              far=t("daily.far_chest" if side_way.able() else "daily.far_chest_up"),
+                              mimic=t("daily.first_mimic", what=t(f"daily.mimic_{f.mimic}")) if chest_book.HIT_OR_CATCH and actions.fights() else t("daily.first_leave"))
         else:
             known = [row for row in f.nests if row[0] in day.egg and row[1]]
             words = first_words("和".join(MAPS[row[0]] for row in known), sum(row[1] for row in known))
 
         def yes() -> None:
-            if consent.agree(*(actions.CHESTING if kind == CHEST else actions.PICKING)):
-                consent.agree(*actions.CLEARING)                # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
+            if not who or actions.nod(*who):                    # 空的是摊着的时候在设置里换了服，下一步照新的再算
+                fresh or actions.fights() and consent.agree(*actions.CLEARING)       # 刚看的那段说明里写着。存不下来也照样去捡，只是被缠上不还手
                 self._next()
             else:
                 self._stop(t("daily.not_kept"))
@@ -578,13 +587,42 @@ class DailyPanel(Setting):
         def without() -> None:
             """不肯的这一样去掉勾，别的照做。"""
             name, want, again = self.order
-            self.order = name, tuple(one for one in want if one != kind), again
+            self.order = name, tuple(one for one in want if one != (fresh or kind)), again
             order, firsts_before = self.order, self.firsts
-            self._keep(want=[one for one in self.want if one != kind])
+            self._keep(want=[one for one in self.want if one != (fresh or kind)])
             self.order, self.firsts = order, firsts_before
             self._next()
         more = len(_todo(day)) > 1
-        self._say(nth + words, t(f"daily.agree_{kind}"), yes, t(f"daily.skip_{kind}") if more else "", without)
+        self._say(nth + words, t("new.agree" if fresh else f"daily.agree_{kind}"), yes, t(f"daily.skip_{fresh or kind}") if more else "", without)
+
+    def _ask_right(self, job: str, then) -> None:
+        """先试的那一个做对了没有。没做对的那一样关着，别的照做。then：答完接着做什么。"""
+        if not (doubt := actions.doubt(job)):                   # 就这一下换了服，没有要问的了
+            return then()
+
+        def said(ok: bool) -> None:
+            if actions.judged(job, ok, doubt[1]):
+                then()
+            else:
+                self._stop(t("daily.not_kept"))
+        order = self.order
+        self.question.ask(doubt[0], t("new.right"), t("new.later"), lambda: said(True), lambda: self._stop(""), self.go, t("new.wrong"), lambda: said(False))
+        self.order = order
+        self.sync()
+        self.talk.verticalScrollBar().setValue(0)
+        self.question.no.setFocus()
+
+    def _just_tried(self) -> None:
+        """外服先试的那一个刚做完，停下来了：这一块自己把那句话摆出来，一趟只摆一次。"""
+        f = self.fed.facts
+        doubts = [kind for kind in (CHEST, EGG) if actions.doubt(kind)] if f is not None else []
+        if not doubts:
+            self._asked = False
+        elif not (self._asked or self.asking or working(f) or taken(f)):
+            self._asked, held = True, QApplication.focusWidget()
+            self._ask_right(doubts[0], lambda: self._stop(""))
+            if held is not None:                                # 他可能正在别处打字：键盘不抢过来
+                held.setFocus()
 
     def _ask_cards(self, kind: str) -> None:
         """用卡的清单，每一次开始以前都看。列不出来的写为什么，只能选不抓。"""
@@ -631,6 +669,10 @@ class DailyPanel(Setting):
         self._draw()
         if held is not None and QApplication.focusWidget() is not held:           # 手上的那个变灰了、收起来了
             self.question.no.setFocus() if self.asking else self._stay()
+
+    def feed(self, feed: Feed) -> None:
+        super().feed(feed)
+        self._just_tried()
 
     @property
     def asking(self) -> bool:

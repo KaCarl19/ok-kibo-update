@@ -18,6 +18,7 @@ from typing import NamedTuple
 
 from apmap.bsm.fsutil import discard, replace as replace_file
 from src.kibo.flight_motion import FIXED, HANG
+from src.kibo.servers import CN, JA, MADE, NAMES, TW
 
 logger = logging.getLogger(__name__)
 FILE = Path(__file__).resolve().parents[2] / "user_data" / "tested.json"
@@ -29,7 +30,7 @@ GAME, SOFT, PC, PLACE = "game", "soft", "pc", "place"          # 游戏里的设
 ADAPT, STOP, ASK, WARN, NOTE = "adapt", "stop", "ask", "warn", "note"      # 自己适应、拦下来、先问一句、提醒、只记下来
 LIVE, PLAYER, OFFLINE, CODE, GUESS = "实机", "玩家", "离线", "代码", "推的"        # 不一样会跑坏，凭什么说的
 UNSURE = "说不准"                        # 最近一趟是哪天查不到
-SERVERS = {"zh-CN": "国服", "ja": "日服", "zh-TW": "繁中服"}
+SERVERS = {CN: "国服", **{lang: NAMES[lang] for lang in MADE}}
 BACK, DESKTOP = "后台桌面", "自己的桌面"
 DESK = False                            # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。2026-12-25 实机四页全读对，打开过；12-26 玩家说翻完以后键盘走不动，要重开游戏，没查清以前关着
 
@@ -419,14 +420,21 @@ JAPANESE = {
     "移动方向视角辅助": ("その他", "移動方向カメラアシスト", "OFF（閉じる）"), "野外BOSS登场演出": ("その他", "フィールドボスの登場演出", "OFF（閉じる）"),
     "奇波对决邀请": ("その他", "キボファイトの招待", "OFF（閉じる）"), "亮度": ("グラフィック", "明度", "50"), "饱和度": ("グラフィック", "彩度", "50"),
     "对比度": ("グラフィック", "コントラスト", "50")}
+# 繁中服同样几项，是它自己的选项表，没有真图
+TAIWANESE = {
+    "空中骑乘快捷操作": ("控制", "空中騎乘快捷操作", "長按跳躍"), "小地图锁定模式": ("其他", "小地圖鎖定模式", "鎖定方向"),
+    "柔和镜头": ("控制", "柔和鏡頭", "0"), "隐藏HUD右侧按键提示": ("控制", "隱藏HUD右側按鍵提示", "關閉"),
+    "移动方向视角辅助": ("其他", "移動方向視角輔助", "關閉"), "野外BOSS登场演出": ("其他", "野外BOSS登場演出", "關閉"),
+    "奇波对决邀请": ("其他", "奇波對決邀請", "關閉"), "亮度": ("影像", "亮度", "50"), "饱和度": ("影像", "飽和度", "50"), "对比度": ("影像", "對比", "50")}
+LOCAL = {JA: JAPANESE, TW: TAIWANESE}
 SHEET = 1                               # 单子换了内容就加一：对过旧单子的，请他再对一遍
 
 
 def sheet(lang) -> tuple:
-    """软件看不到游戏设置的人，请他自己对的三样：(在哪一页, 名字, 选什么, 不对会怎样)。日服写选项表里的原名；繁中服没有官方文字，照国服的说。"""
+    """软件看不到游戏设置的人，请他自己对的三样：(在哪一页, 名字, 选什么, 不对会怎样)。外服写那个服自己的写法。"""
     told = {"g.mount": "没改过的都不对，坐骑会叫不出来。", "g.minimap": "不对的话，软件认不出你在哪。", "g.smooth": "不是 0 的话，转向可能不准。"}
     items = {item.id: item for item in ITEMS}
-    return tuple((*(JAPANESE[items[id].name] if lang == "ja" else (items[id].tab, items[id].name, str(items[id].tried[0].value))), bad) for id, bad in told.items())
+    return tuple((*(LOCAL[lang][items[id].name] if lang in LOCAL else (items[id].tab, items[id].name, str(items[id].tried[0].value))), bad) for id, bad in told.items())
 
 
 # ---- 停下来的话 ----

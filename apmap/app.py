@@ -22,7 +22,7 @@ from bsm import capture as capture_api
 from bsm.capture import Capture, configure_process
 from bsm.calibrate import prior_circle, prior_distance
 from bsm.config import load, setup_logging
-from bsm.heading import estimate_heading
+from bsm.heading import estimate_heading, estimate_view
 from bsm.kibo_catch import WinOcr
 from bsm import special_kibo, kibo_screen
 from bsm.automark import (AutoMarkMonitor, EXP_INTERVAL, FIX_MAX_AGE, TOAST_INTERVAL, classify_toasts,
@@ -1156,6 +1156,7 @@ class LiveWorker:
                  "loaded_regions": list(matcher.levels), "search_outcomes": tuple(outcomes)}
             located = frame is not None and fix is not None and state == "已定位"
             heading = estimate_heading(frame) if located else None
+            self.look = (captured_at, estimate_view(frame)) if located else None      # 镜头朝哪边，连同是哪一刻的画面
             recordable = located and not (detail_tracking and tracker.provisional)
             elapsed = (perf_counter()-start)*1000
             fps = 1/(start-last_time) if last_time is not None else 0

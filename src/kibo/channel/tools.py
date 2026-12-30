@@ -343,12 +343,14 @@ def _warehouse(desk, show, name):
     if got is None:
         return _no("用户的奇波仓库清单打不开，可能坏了，要重新读一遍奇波小屋。", "no_data", _unread(desk, "奇波仓库"))
     snap, settings = got
-    rows = [(v, v.pet.words("species", facts) or "没认出是哪一种的") for v in rules.sort_out(snap, facts, settings, now=now)]
-    sheets = petbox_plan.make(snap, facts, settings, now=now)
+    needs = petbox_plan.home_first(desk.home(), snap, desk.packs, now)
+    rows = [(v, v.pet.words("species", facts) or "没认出是哪一种的") for v in rules.sort_out(snap, facts, settings, needs, now)]
+    sheets = petbox_plan.make(snap, facts, settings, needs, now)
+    most = petbox_plan.today(sheets["release"], snap, rules.tidy(settings))
     if show == ALL and not name:
         when = datetime.fromtimestamp(max(snap.boxes.values(), default=now), BEIJING).strftime("%m-%d %H:%M")
         lines = [f"仓库里一共 {len(rows)} 只，{store.rare(snap.pets)}（{when} 读的）。", rules.brief([v for v, _ in rows]) + "。",
-                 f"建议上锁 {sheets['lock'].count} 只，要用户看一眼 {sheets['mark'].count} 只，今天最多能放生 {sheets['release'].count} 只。",
+                 f"建议上锁 {sheets['lock'].count} 只，要用户看一眼 {sheets['mark'].count} 只，今天最多能放生 {most} 只。",
                  sheets["release"].note, "这里只看不动，真要放生，得用户自己在软件里点。"]
         return K.reply(True, "\n".join(filter(None, lines)), {"status": "found"})
     fits = _called(facts, name)
@@ -359,7 +361,7 @@ def _warehouse(desk, show, name):
     chosen = [(v, who) for v, who in mine if show in (ALL, rules.GROUPS[v.group])]
     head = f"仓库里{'' if show == ALL else show + '的'}{f'「{K.say(name)}」' if name else ''}一共 {len(chosen)} 只。"
     if show == rules.GROUPS[rules.RELEASE]:             # 放生找不回来：清单对不上时一只都不该放，不能只给名单
-        head += f"所有种类加起来，今天最多放 {sheets['release'].count} 只。{sheets['release'].note}"
+        head += f"所有种类加起来，今天最多放 {most} 只。{sheets['release'].note}"
     same = {}               # 同一种、同一个缘故的合成一行。一只一行的话，十几只就列不下，剩下的也没处问
     for v, who in chosen:
         why = "；".join(dict.fromkeys((v.reasons[0], *rules.forbidden(v.pet, facts)[:1])))            # 闪光的派去家园干活，也要说清它永远不放

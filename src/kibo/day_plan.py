@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 
 from src.kibo.run_index import BOTH, CODES, Flown
+from src.kibo.servers import SHUT
 
 ALL = RUN, CHEST, EGG = "run", "chest", "egg"            # 先后是定死的：跑图才认得出哪里有蛋
 BOTH_MAPS = "xysg", "fls"
@@ -57,11 +58,12 @@ def plan(left, name, want, here, kinds=ALL):
     return Day(name, want, tuple(region for region, _ in runs), runs[0][1] if runs else 1, chest, egg)
 
 
-def barred(kind, *, ground, abroad, ready):
-    """这一样现在为什么做不了，空串是能做："ready" 没开通、"abroad" 外服、"ground" 没有地形资料。在后台跑、用自己的桌面都一样。"""
+def barred(kind, *, ground, lang, ready, may):
+    """这一样现在为什么做不了，空串是能做："ready" 没开通、"abroad" 这个外服还没做好、"ground" 没有地形资料。在后台跑、用自己的桌面都一样。
+    lang 是 game_version.server()，没碰到过外服是 None，照国服来；may 就是 servers.gate。要先试一个的不灰：按下去再问。"""
     if kind == RUN:
         return ""
-    return next((why for why, no in (("ready", kind == CHEST and not ready), ("abroad", abroad), ("ground", not ground)) if no), "")
+    return next((why for why, no in (("ready", kind == CHEST and not ready), ("abroad", lang and may(lang, kind) == SHUT), ("ground", not ground)) if no), "")
 
 
 def asks(day, given):

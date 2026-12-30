@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 from src.kibo import game_launcher as launch
-from src.kibo.ai_control import DRAW
+from src.kibo.ai_control import DRAW, own_paid
 from src.kibo.channel import pages
 from src.kibo.channel import scenes as s
 from src.kibo.game_locale import PRICE
+from src.kibo.servers import MADE
 
 # 有几块中文字。本机开游戏时存下的画面里，加载的最多 2 块，没见过的整页最少 7 块
 FEW = 4                                 # 不超过这么多，多半是字幕或者加载，不当成一个页面
@@ -85,12 +86,17 @@ def parked(look):
 def paid_words(look):
     """付费画面是凭哪几块字认的：[[字, 横, 竖], …]，位置 0–1。只写进日志，认错了好查。"""
     rows = [(pages.clean(word.text, look.lang), word) for word in look.words]
+    langs = () if look.lang == "zh-CN" else (look.lang,) if look.lang in MADE else MADE
 
     def hit(text):
         return any(word in text for word in s.PAID) or text in s.PAID_TITLES or PRICE.search(text) or DRAW.search(text)
     for size in (1, 2, 3):              # 一块字里就有的先算；都没有，再看相邻几块拼起来像不像
         found = [("".join(text for text, _ in part), part[0][1]) for part in (rows[i:i + size] for i in range(len(rows) - size + 1))
                  if hit("".join(text for text, _ in part))]
+        if not found and langs:         # 外服的看原字
+            raws = [(word.raw or word.text, word) for _, word in rows]
+            found = [("".join(text for text, _ in part), part[0][1]) for part in (raws[i:i + size] for i in range(len(raws) - size + 1))
+                     if own_paid([text for text, _ in part], *langs)]
         if found:
             return [[text[:20], *(None if at is None else round(at, 2) for at in (word.x, word.y))] for text, word in found]
     return []

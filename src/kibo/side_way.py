@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from src.kibo import egg_pick, look_down
+from src.kibo import egg_pick, look_down, servers
 from src.kibo.egg_pick import CALM_S, HOLD_S, LOST, STUCK_SHARE, Miss
 from src.kibo.route import angle_diff, bearing
 from src.kibo.spot_approach import press_seconds
@@ -72,9 +72,15 @@ def _shipped():
         return {}
 
 
+def able():
+    """玩的这个服许不许从旁边进。外服没放开：国服都还没实机飞过。"""
+    from src.kibo.game_launcher import playing
+    return servers.gate(playing() or servers.CN, servers.SIDE) == servers.OPEN
+
+
 def sides(region, version):
-    """这张图上从旁边进得去的：{编号: Side}。表不是照这一版地形算的就是空的。"""
-    table = _shipped()
+    """这张图上从旁边进得去的：{编号: Side}。表不是照这一版地形算的、玩的这个服不许的，就是空的。"""
+    table = _shipped() if able() else {}
     return {int(id): Side(*row) for id, row in table.get(region, {}).items()} if table.get("data") == str(version) else {}
 
 

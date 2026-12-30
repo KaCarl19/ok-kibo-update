@@ -1,5 +1,9 @@
-"""城区几何；地图像素坐标，边界及其米制缓冲带均不可通行。"""
+"""城区几何；地图像素坐标，边界及其米制缓冲带均不可通行。
+
+以前撞过一次墙就画一个圈。现在飞的时候照真实地形绕，那批圈多半用不着了：by_land=True 问的，这台电脑有那一块的真实地形就不理会它们，
+城区换成游戏自己画的城界。约定见 docs/spec/exact-terrain-flight.md「以前手画的圈」。"""
 import json
+import os
 from functools import lru_cache
 from math import cos, dist, sin, tau
 from pathlib import Path
@@ -34,7 +38,82 @@ def _air_walls(path):
         return {}
 
 
-def definitions(region):
+@lru_cache(maxsize=1)
+def _by_hand(path):
+    """以前手画的那批圈：{(哪张图, 线, 余量): 有真实地形时换成什么，None 是不要了}。没写 with_land 的留着。
+    认线不认名字：玩家自己那份多半是以前拷的同一批，名字改没改都算；线挪过的就是他自己画的。"""
+    try:
+        rows = json.loads(Path(path).read_text(encoding="utf-8"))
+        rows = [(region, row) for region, areas in rows.items() for row in areas]
+    except (OSError, ValueError, AttributeError):
+        rows = []
+    rows += [(region, row) for region in ("xysg", "fls") for row in outer_buildings(region)]
+    return {_key(region, row): row["with_land"] for region, row in rows if "with_land" in row}
+
+
+def _key(region, row):
+    return region, tuple(tuple(p) for p in row["polygon"]), row["margin_m"]
+
+
+_land = {}               # {(数据放在哪, 是哪一份, 图): {哪个圈: 那一块的地形全不全}}
+
+
+def forget():
+    """数据刚装上、重装过（data_pack._fresh）：以前看过的都不算了。"""
+    _land.clear()
+    _by_hand.cache_clear()
+
+
+def _which(root):
+    """现在是哪一份数据：各版的地形文件叫什么、多大、什么时候写的。换了版本、缺了、重装过，这里就不一样。"""
+    try:
+        return tuple((one.path, one.stat().st_size, one.stat().st_mtime_ns) for folder in os.scandir(root) if folder.is_dir()
+                     for one in os.scandir(folder.path) if one.name.endswith(".npy") or one.name == "manifest.json")
+    except OSError:
+        return ()
+
+
+def _known(region, key, which=None):
+    """真实地形里这个圈连同余量是不是整块都有。同一份数据看过一次就记着：飞的时候一拍要问好多回。
+    只问已经展开好的数据，不在这里展开，也不留着它：开着的文件换不了。"""
+    from src.kibo import game_data
+    seen = _land.setdefault((str(game_data.ROOT), _which(game_data.ROOT) if which is None else which, region), {})
+    if key not in seen:
+        data = game_data.light(region, game_data.ROOT)
+        if data is None:
+            return False                         # 说不定一会儿就装好了，不记
+        for one in filter(lambda one: one[0] == region, (*_by_hand(BUNDLED), key)):
+            seen[one] = _whole(data, one[1], one[2])
+    return seen[key]
+
+
+def _whole(data, polygon, margin_m):
+    ring = np.array([data.world(*p) for p in polygon], np.float32)
+    (left, low), (right, high) = ring.min(0) - margin_m, ring.max(0) + margin_m
+    spots = [(x, z) for x in np.arange(left, right + 2., 2.) for z in np.arange(low, high + 2., 2.)
+             if cv2.pointPolygonTest(ring, (float(x), float(z)), True) >= -margin_m]
+    return bool(np.isfinite(data.surface.sample(*zip(*spots))).all())
+
+
+def _plain(row):
+    return {name: value for name, value in row.items() if name != "with_land"}
+
+
+def _eased(region, rows):
+    """有真实地形的，去掉手画的圈，或者换成 with_land 写的那一份。外服的地图没和我们的地形核对过，不算有。"""
+    from src.kibo import game_data, game_version
+    old = {} if game_version.server() in ("ja", "zh-TW") else _by_hand(BUNDLED)
+    which = _which(game_data.ROOT) if old else ()
+    for row in rows:
+        key = _key(region, row)
+        if key not in old or not _known(region, key, which):
+            yield row
+        elif old[key]:
+            yield row | old[key]
+
+
+def _rows(region):
+    """手画的圈，没有空气墙。这台电脑自己有一份就用它那一份。"""
     try:
         stamp = CONFIG.stat().st_mtime_ns
     except FileNotFoundError:
@@ -47,7 +126,20 @@ def definitions(region):
             pass
     config = _overrides(path, stamp)
     areas = config.get(region, DEFAULT.get(region, []))
-    return [*areas, *outer_buildings(region), *_air_walls(AIR_WALLS).get(region, ())]
+    return [_plain(row) for row in (*areas, *outer_buildings(region))]
+
+
+def definitions(region, by_land=False):
+    """这张图上哪里不能进。by_land：问的人照真实地形飞（或者是给照真实地形飞的人看的）。"""
+    rows = _rows(region)
+    return [*(_eased(region, rows) if by_land else rows), *_air_walls(AIR_WALLS).get(region, ())]
+
+
+def left_out(region):
+    """照真实地形飞的不理会、画的线（line_route）还绕着走的那些圈，换小了的也算。大地图画线的时候拿它们淡淡地画上。"""
+    rows = _rows(region)
+    kept = list(_eased(region, rows))
+    return [row for row in rows if row not in kept]
 
 
 @lru_cache(maxsize=2)
@@ -101,7 +193,7 @@ def walled_off(region, x, y):
 def outer_buildings(region):
     if region == "xysg":
         return [{"name": "白石神殿进场区", "polygon": [(2840,2634),(2848,2634),(2848,2642),(2840,2642)],
-                 "margin_m": 60, "observed_building": True}]
+                 "margin_m": 60, "observed_building": True, "with_land": None}]
     if region != "fls":
         return []
     # 实跑点局部保护；北部两端之间按连续塔区处理。
@@ -109,8 +201,9 @@ def outer_buildings(region):
                   for x,y in ((3591,3428),(2627,3148),(1908,2506))]
     for (x,y),(u,v) in [((3535,2927),(3490,2800)),((2756,1886),(2969,1436))]:
         footprints.append([(x-4,y),(u-4,v),(u+4,v),(x+4,y)])
-    return [{"name": "外围建筑", "polygon": ring, "margin_m": 60, "observed_building": True}
-            for ring in footprints]
+    # 有真实地形的还留着两处，（1908，2506）和（3512，2864）：照真实地形模拟，往东横穿它们一直撞，见 docs/spec/exact-terrain-flight.md
+    return [{"name": "外围建筑", "polygon": ring, "margin_m": 60, "observed_building": True} | ({} if k in (2, 3) else {"with_land": None})
+            for k, ring in enumerate(footprints)]
 
 
 def projection(p, a, b):
@@ -123,6 +216,7 @@ class Zone:
     def __init__(self, spec, scale):
         self.field_obstacle = spec.get("field_obstacle", False)
         self.observed_building = spec.get("observed_building", False)
+        self.town = spec.get("name", "").endswith("城区")            # 整片城区，边上留得宽（40 米）。别的都是卡死过的岩壁、村落、单独的房子
         self.vertices = [tuple(p) for p in spec["polygon"]]
         self.edges = list(zip(self.vertices, self.vertices[1:]+self.vertices[:1]))
         self.contour = np.array(self.vertices, np.float32)
@@ -164,8 +258,8 @@ class Zone:
                 yield a[0]+r*cos(angle), a[1]+r*sin(angle)
 
 
-def zones(region, scale):
-    return [Zone(s,scale) for s in definitions(region)]
+def zones(region, scale, by_land=False):
+    return [Zone(s,scale) for s in definitions(region, by_land)]
 
 
 def exit_target(areas, p):

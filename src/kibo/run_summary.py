@@ -416,7 +416,7 @@ class RunSummary:
                 yield "本轮无触地配对，未计算中位数和平均绝对误差。"
         # 一行不打扰的赞助提示（主人 2026-12-10 要求软件里放赞助内容）
         yield ""
-        yield "ok-kibo 免费开源。觉得好用可以在「设置」的「更新和关于」里赞助支持（爱发电 / GitHub Sponsors），赞助者每月投票决定下一个功能。"
+        yield "ok-kibo 免费，代码公开。觉得好用可以在「设置」的「更新和关于」里赞助支持（爱发电 / GitHub Sponsors），赞助者每月投票决定下一个功能。"
 
     def write(self, folder, books, names, log):
         lines = list(self.lines(books, names))

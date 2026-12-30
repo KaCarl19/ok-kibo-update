@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QVBoxLa
 
 from src.kibo import account, game_version, tested
 from src.kibo.records import BEIJING
+from src.kibo.servers import MADE, of_game
 from src.kibo.tested import EGGS, RUN
 from src.ui import actions, look as looks
 from src.ui.panels import Link, Text, p_auto
@@ -70,15 +71,15 @@ def keep(old: Looked | None, new: Looked) -> Looked:
 
 
 def tongue(manager) -> str:
-    """现在玩的是哪个外服：先看正开着的程序名，再看上回在画面上认出来的。国服、看不出来的是空的。"""
-    from src.kibo.game_launcher import server_of
+    """现在玩的是哪个外服：先看正开着的那个程序的文件，再看他选的、上回认出来的。国服、看不出来的是空的。"""
     path = str(getattr(getattr(manager, "hwnd_window", None), "exe_full_path", "") or "")
-    return path and server_of(path) or game_version.server() or ""
+    lang = of_game(path).lang if path else None
+    return lang if lang in MADE else "" if lang == "zh-CN" else game_version.server() or ""
 
 
 def blind(lang: str, back: bool, get) -> bool:
     """软件看不到他的游戏设置：外服；用自己的桌面跑；或者把开跑前的核对关了。"""
-    return lang in ("ja", "zh-TW") or not back and not tested.DESK or get(p_auto.CHECK) is False
+    return lang in MADE or not back and not tested.DESK or get(p_auto.CHECK) is False
 
 
 def proved(runs) -> bool:

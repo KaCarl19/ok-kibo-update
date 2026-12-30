@@ -22,7 +22,8 @@ LIFT_M = 4.              # 实际飞得比「至少要飞多高」再高这么�
 AHEAD_M = 90.            # 导航往前看这么远
 SIDE_M, SIDE_COST = 16., .3        # 飞行时会往低处偏；偏 1 米算高 0.3 米
 RISE_S = .05             # 每起伏 1 米多花的时间：斜着飞水平方向慢，太陡还要停下来升
-TAKEOFF_S, HOVER_MPS = .5, 10.     # 从地上原地升起来
+TAKEOFF_S, HOVER_MPS = 1.4, 10.    # 从地上原地升起来：12-22 到 12-26 六趟实飞，骑好到往前动中位 3.3 秒，原来估 2.4
+TRANSFER_S = {"xysg": 19., "fls": 24.}      # 传送一次，从上一块飞完到重新骑好：12-24 以后实飞 46 次，新芽平均 19.3、中位 18.2，弗利斯 24.7、22.3
 CEILING_M = 1.5          # 离限高留这么多，和 terrain_follow 一样
 SPARE_M = 7.             # 离不能进的地方再远一些：转弯会甩出去几米
 
@@ -44,6 +45,11 @@ class Station:
     icon: tuple
     spot: tuple
     z: float
+
+
+def transfer_s(region):
+    """在这张图上传送一次几秒。别的图没量过，照 12-22 两趟的平均。"""
+    return TRANSFER_S.get(region, 26.)
 
 
 def slow_start(metres):
@@ -308,7 +314,7 @@ def open_sky(region, clearance=15., territory=None, avoid=()):
     learned = boss_territory.load(line_route.TERRITORY if territory is None else territory)
     bosses = [(p.x, p.y, boss_territory.radius(learned, region, (p.x, p.y)))
               for p in region_index(data, region).points if p.category == "地区首领"]
-    shut = shut_grid(ground.scale, ground.data.side, load_game_boundary().get(region) or (), zones(region, ground.scale), [*bosses, *avoid])
+    shut = shut_grid(ground.scale, ground.data.side, load_game_boundary().get(region) or (), zones(region, ground.scale, True), [*bosses, *avoid])
     return Sky(region, ground, shut, stations(region, ground, data))
 
 

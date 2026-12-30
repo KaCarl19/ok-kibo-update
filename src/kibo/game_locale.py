@@ -5,17 +5,15 @@ from functools import lru_cache
 import logging
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 import re
 import unicodedata
 
-LANGS = ("zh-CN", "zh-TW", "ja")
-SERVERS = {"zh-TW": "繁中服", "ja": "日服"}
+from src.kibo import server_words
+from src.kibo.servers import CN, JA, KO, MADE, NAMES as SERVERS, TW
 
+LANGS = (CN, *MADE)
 
-def only_runs(lang):
-    """捡蛋、捡宝箱、打群落在这个服能不能做：外服做不成，返回为什么；国服和还没认出来的是空串。
-    飞和下坐骑是跑图自己按的，按 F、读等级、开打要走作业那道外服关，会被拦：不先停下就是一处一处白飞。"""
-    return f"{SERVERS[lang]}现在只能跑图，捡蛋、打群落这些还没做好" if lang in SERVERS else ""
 GAME_PREFIX = "AzurPromilia"
 GAME_EXES = [GAME_PREFIX + suffix + ".exe" for suffix in ("", "JP", "TW", "HK", "Global", "KR", "EN", "SEA")]
 JAPANESE_PAID = tuple("ショップ 課金 课金 購入 购入 チャージ ガチャ スカウト 月パス マンスリー パック 有償 有偿".split())
@@ -114,6 +112,18 @@ def _convert(text):
     return tw.convert(jp.convert(text))
 
 
+@lru_cache(maxsize=4096)
+def _new_form(char):
+    """日文自己的写法（観、続、売），繁中服不这么写。后面这几个繁中服也用。"""
+    return char not in "予秘才台群床痺峰疏痴欠岳" and _cc()[1].convert(char) == char != _cc()[0].convert(char)
+
+
+def _simplify(text, lang):
+    """转成简体。是繁体的不先走日文那一步：它把「連」改成「聯」、「予」改成「豫」，「重新連接」就成了「重新联接」。"""
+    plain = detect(text) != JA if lang == TW else lang is None and detect(text) == TW and not any(map(_new_form, text))
+    return _cc()[1].convert(text).replace("痺", "痹") if plain else _convert(text)
+
+
 def _fold(text):
     return unicodedata.normalize("NFKC", text).translate(str.maketrans("ポプパピペ", "ボブバビベ"))
 
@@ -169,19 +179,56 @@ def _draws(text):
 
 @lru_cache(maxsize=2048)
 def canonical(text, lang=None):
+    """画面上的一块字换成国服的叫法。外服的给原来的字（raw_name），国服和还没认出来的照旧。"""
     if not text or not _cc():
         return text
     # 半角假名和浊音符可能合并成一个字符，先统一长度再按匹配位置替换。
     text = re.sub(r"[ｦ-ﾟ]+", lambda m: unicodedata.normalize("NFKC", m[0]), text)
+    if lang not in SERVERS or not _tables(lang):
+        return _by_phrase(text, lang)[0]
+    found = server_words.look(text, lang)
+    one = found.words[0] if len(found.words) == 1 else ""
+    if one and found.how == "must":
+        return one
+    old, hits = _by_phrase(text, lang)
+    if one and server_words.fold(one, TW) == server_words.fold(old, TW):       # 只差标点的，用画面上的
+        return old
+    # PHRASES 里的说法是软件专门认的（「无法使用坐骑」），国服这一句可能写成「不可以骑坐骑」：照它换出来的词，国服那句里都有，才用国服那句
+    if one and found.how != "part" and all(hit in one for hit in hits) and all(asks(one) or not asks(old) for asks in (_paid, _no_ride)):
+        return one
+    if len(found.words) > 1:                                # 分不清的不替人选，只有一样：里面有花钱的，当它是花钱的
+        return next(filter(_paid, found.words), old)
+    return server_words.swap(old, lang, _convert if lang == JA else str)
+
+
+def _no_ride(text):
+    """上不了坐骑的提示，跑图是找「无法」两个字的。"""
+    return "无法" in text and ("坐骑" in text or "骑乘" in text)
+
+
+def _paid(text):
+    """换字不能把花钱的字换没了。这里只看字，不管在画面上哪里。"""
+    from src.kibo.ai_control import paid_screen
+    return bool(paid_screen([SimpleNamespace(name=text)]))
+
+
+@lru_cache(maxsize=3)
+def _tables(lang):
+    return server_words.ready(lang)
+
+
+def _by_phrase(text, lang):
+    """照上面那张小表换，再转简体：(换好的, 换进去的那几个词)。"""
     # 投票认语言要严（防国服误判），但单个框只要带假名就按日文对照转换：「芽吹の谷」「エモート」本身假名少。Claude
-    if not re.search(r"[ぁ-ヺｦ-ﾟ]", text) and detect(text) not in SERVERS and lang not in SERVERS:
+    if not re.search(r"[ぁ-ヺｦ-ﾟ]", text) and detect(text) not in (JA, TW) and lang not in (JA, TW):
         # 框架按软件语言先转过简体时，「召喚出奇波」已变成「召唤出奇波」，国服不会出现这种写法，照样换成国服用词。
         for source, target in _simplified_phrases():
             text = text.replace(source, target)
-        return _draws(text)
-    result = _draws(_convert(_mend(text)))
+        return _draws(text), ()
+    result = _draws(_simplify(_mend(text), lang))
     if lang == "ja" and (whole := _whole_ja().get("".join(result.split()))):
-        return whole
+        return whole, (whole,)
+    hits = []
     result = re.sub(r"离\s*陆\s*(?:できません|できない|不可)", "无法起飞", result)
     result = re.sub(r"(?:無法|无法|不能|不可)\s*起\s*飞", "无法起飞", result)
     if "円" in text:
@@ -189,11 +236,12 @@ def canonical(text, lang=None):
     for exact, fuzzy, target in _patterns():
         folded = _fold(result)
         if fuzzy and fuzzy.fullmatch(folded):
-            return target
+            return target, (target,)
         if len(folded) == len(result):
             for match in reversed(list(exact.finditer(folded))):
                 result = result[:match.start()] + target + result[match.end():]
-    return result
+                hits.append(target)
+    return result, hits
 
 
 @lru_cache(maxsize=4096)
@@ -254,26 +302,32 @@ def _written_here(text):
 
 
 def observe(task, names):
-    """记一眼画面上的字，认是哪个服，写进 task._game_lang。认不出的留 None：是「还没认出来」，不是国服也不是外服。
-    他自己在设置里选过的，照他选的，不看画面。"""
+    """记一眼画面上的字，认是哪个服。光数票数出来的写进 task._screen_lang；按哪个服读字写进 task._game_lang：
+    游戏文件像韩服的 → 他自己选的 → 文件确凿说是外服的（task._server_proof）→ 数票数出来的。都没有就不写：是「还没认出来」，不是国服也不是外服。
+    文件说是国服的不提前当国服，照旧等画面认出来。约定见 docs/spec/servers.md。"""
     from src.kibo import game_version
-    if lang := game_version.chosen():
+    if "_server_votes" not in task.__dict__:                        # 新的一趟，从头数
+        task._server_votes, task._screen_lang = {}, None
+    _vote(task, task._server_votes, names)
+    proof = task.__dict__.get("_server_proof")
+    lang = KO if proof and proof.lang == KO else game_version.chosen() or (proof.lang if proof and proof.sure and proof.lang in MADE else None) or task._screen_lang
+    if lang:
         task._game_lang = lang
-        return
-    seen = task.__dict__.setdefault("_server_votes", {})            # 字 → 哪个服。一样的字只算一票：名字里带繁体字的人，一直挂在画面上，看三眼就凑够三票，国服被认成繁中服（玩家 2026-12-25）
+
+
+def _vote(task, seen, names):
+    """seen：字 → 哪个服。一样的字只算一票：名字里带繁体字的人，一直挂在画面上，看三眼就凑够三票，国服被认成繁中服（玩家 2026-12-25）"""
     new = {"".join(name.split()): lang for name in names if (lang := detect(name)) and len(seen) < 4000}
     if not new:
         return
     seen.update(new)
     counts = Counter(seen.values())
-    total = len(seen)
-    foreign = [lang for lang in ("ja", "zh-TW")
-               if counts[lang] >= VOTES_MIN and counts[lang] >= VOTES_SHARE * total]
-    if foreign:
-        task._game_lang = foreign[0]                # 有假名就是日服：日文汉字里「報酬」「強化」也算繁体票，常比假名还多
-    elif (counts["zh-CN"] >= counts["ja"] + counts["zh-TW"] and any(detect(name) == "zh-CN" and mainland(name) for name in names)
-          and (getattr(task, "_game_lang", None) not in SERVERS or sum(lang == "zh-CN" and _written_here(name) for name, lang in seen.items()) >= HOME_AGAIN)):
-        task._game_lang = "zh-CN"
+    # 有假名就是日服：日文汉字里「報酬」「強化」也算繁体票，常比假名还多
+    if foreign := [lang for lang in (JA, TW) if counts[lang] >= VOTES_MIN and counts[lang] >= VOTES_SHARE * len(seen)]:
+        task._screen_lang = foreign[0]
+    elif (counts[CN] >= counts[JA] + counts[TW] and any(detect(name) == CN and mainland(name) for name in names)
+          and (task._screen_lang not in MADE or sum(lang == CN and _written_here(name) for name, lang in seen.items()) >= HOME_AGAIN)):
+        task._screen_lang = CN
 
 
 def observe_boxes(task, boxes):
@@ -287,8 +341,10 @@ class LocaleOCR:
             box.raw_name = box.name
         observe(self, [b.name for b in detected_boxes])
         result = super().fix_texts(detected_boxes)
-        for box in detected_boxes:
-            box.name = canonical(box.name, getattr(self, "_game_lang", None))
+        lang = getattr(self, "_game_lang", None)
+        for box in detected_boxes:                                  # 外服的拿原来的字转：电脑是繁体的，框架先走过一遍日文转换，字已经改坏了
+            abroad = lang in SERVERS or lang is None and detect(box.raw_name) in SERVERS
+            box.name = canonical(box.raw_name.strip() if abroad else box.name, lang)
         return result
 
 

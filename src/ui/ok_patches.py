@@ -1160,7 +1160,8 @@ def dress(window):
         from threading import Event, Thread
         from ok import og
         from src.kibo.game_launcher import watch_version
-        Thread(target=watch_version, args=(lambda: og.device_manager, getattr(window, "exit_event", None) or Event()), name="kibo-game-version", daemon=True).start()
+        from src.tasks.AIControlTask import rest_digits
+        Thread(target=watch_version, args=(lambda: og.device_manager, getattr(window, "exit_event", None) or Event(), rest_digits), name="kibo-game-version", daemon=True).start()
 
     from src.ui.mode import install as install_mode
     from src.ui.window_fixes import install as install_fixes

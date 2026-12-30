@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.kibo import boss_territory, game_data, game_version, no_go, side_way
+from src.kibo import boss_territory, game_data, no_go, side_way
 from src.kibo.records import BEIJING
 from src.kibo.swept import started
 
@@ -93,7 +93,7 @@ def _shut(region, data, nests):
     learned = boss_territory.load(TERRITORY)
     near = {int(nest): "在首领的领地里" for nest, bosses in table[region]["bosses"].items()
             if any(metres <= boss_territory.radius(learned, region, (x, y)) for x, y, metres in bosses)}
-    zones, sides, banned = no_go.zones(region, data.scale), side_way.sides(region, data.version), {}
+    zones, sides, banned = no_go.zones(region, data.scale, True), side_way.sides(region, data.version), {}
     for row in nests:
         nest, at = row["id"], data.pixel(row["x"], row["z"])
         way = sides[nest].path(SimpleNamespace(x=at[0], y=at[1]), data.scale) if nest in sides else ()          # 从旁边进的，飞进去的那条线也不许碰着
@@ -126,10 +126,7 @@ def _keep(region, news):
 
 
 def update(run):
-    """看完一趟跑图的记录，把认出来的记下来。返回 {图: (几个有蛋, 几个没有)}；没有记录、没有本机资料就是空的。
-    日服的米数读不出来，图标对不上哪个巢，不能当成没有蛋。"""
-    if game_version.odd_digits():
-        return {}
+    """看完一趟跑图的记录，把认出来的记下来。返回 {图: (几个有蛋, 几个没有)}；没有记录、没有本机资料就是空的。"""
     run, begun = Path(run), started(Path(run).name)
     try:
         rows = [json.loads(line) for line in (run / "log.jsonl").read_bytes().split(b"\n")[:-1]

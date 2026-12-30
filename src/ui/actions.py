@@ -6,7 +6,7 @@
     admin 游戏是用管理员身份开的、软件不是，动不了它。只有用自己的桌面跑才有
     tested 有一样要先问他：选了有人跑坏过的，或者游戏里的三样软件看不到、要他自己对（to_ask）。什么都没开始，问完了再叫一次同一个
     cards 这一趟路上会去抓特殊奇波，用卡的清单还没给人看过。什么都没开始：摊开清单，他点完了，带着 ticket 再叫一次同一个
-    first_chest、first_egg 捡宝箱、捡蛋还没点过头   nothing 要做的都做完了   wait 游戏资料正在展开。这几种只有「每天刷新」（do_daily）会回
+    abroad 玩的外服这一样还没做好   first_chest、first_egg 捡宝箱、捡蛋还没点过头，first_new_ 开头的是这个外服还没人试过   nothing 要做的都做完了   wait 游戏资料正在展开。这几种只有「每天刷新」（do_daily）会回
 ticket 是他点头拿到的凭证（capture_plan.agree），空串是「这次只记不抓」，None 是还没问过。没开始成的，这里把凭证收回。
 asked、ask：to_ask 那几样，开始跑图、接着跑平时都问，asked 是没有地方问、不问了（任务开跑时自己会再看一次）；别的几种由界面说要问（ask）才问，AI 叫的没有人答。
 """
@@ -27,7 +27,7 @@ FILE, FOLLOW, CLIMB, REFILL = "录制文件", "贴地 30 米（试验）", "地�
 REPLAY = "回放我的录制"                 # 「路线来源」里的一个值
 WHOLE, ON_FOUND, CATCH = "整图全覆盖", "发现后", "记录并去抓"       # 跑整张图；「发现后」这一项，和它里头去抓的那个值
 EGGS, PICKING = "去捡蛋", ("first_r2", "捡蛋")          # 也是「路线来源」里的一个值；第一次用要点头，记在 consent 里
-HUNT, HUNTING = "反复打一种奇波", ("first_r2", "打群落")    # 同上。单子怎么写见 docs/spec/hunt.md
+HUNT, HUNTING, DRESSING = "反复打一种奇波", ("first_r2", "打群落"), ("first_r2", "换编队")    # 同上。单子怎么写见 docs/spec/hunt.md
 SENDING = "first_r2", "家园派驻"       # 照单子派驻家园，第一次用要点头。和 home/dispatch.FIRST 是同一个，测试会对
 GOTO, EGGS_AFTER = "去一个地方", "跑完顺便捡蛋"
 CHESTS, ON_MIMIC = "去捡宝箱", "碰到宝箱怪"              # 前一个也是「路线来源」的一个值。这几个和跑图任务里同名的一样，测试会对
@@ -341,22 +341,101 @@ def fly_line(path, window=None, ask: bool = False) -> str:
 
 
 def offers_clear() -> bool:
-    """要不要顺带说一句「被奇波缠上时可以先帮你打掉」：以前点过头去捡、还没看过这一条说明的才说。开关关着的不说。"""
+    """要不要顺带说一句「被奇波缠上时可以先帮你打掉」：以前点过头去捡、还没看过这一条说明的才说。开关关着的、玩的外服不还手的不说。"""
     from src.kibo import consent
-    return ((getattr(_task(), "config", None) or {}).get(CLEAR) is not False and not consent.given(*CLEARING)
+    return (fights() and (getattr(_task(), "config", None) or {}).get(CLEAR) is not False and not consent.given(*CLEARING)
             and any(consent.given(*who) for who in (PICKING, CHESTING)))
 
 
+def fights() -> bool:
+    """玩的这个服，软件会不会动手打。打群落没放开的外服一律不会：捡东西被缠上不还手，碰到宝箱怪只跑开。国服照他自己选的。"""
+    from src.kibo import servers
+    from src.kibo.game_launcher import playing
+    return servers.gate(playing() or servers.CN, servers.HUNT) == servers.OPEN
+
+
+def _peace() -> dict:
+    """去捡东西的这一趟另外借的设置：不会打的服，把还手关掉。"""
+    return {} if fights() else {CLEAR: False}
+
+
+def gate(lang: str, job: str) -> str:
+    """servers.gate，再算上他说过没做对的：那一样先关着。"""
+    from src.kibo import server_trial, servers
+    return servers.SHUT if server_trial.wrong(lang, job) else servers.gate(lang, job)
+
+
+def shut(job: str) -> bool:
+    """玩的外服，这一样还没做好，或者他说过没做对。job 是 servers.JOBS 里的编号。"""
+    from src.kibo import servers
+    from src.kibo.game_launcher import playing
+    return gate(playing() or servers.CN, job) == servers.SHUT
+
+
+def abroad_words() -> str:
+    """玩的外服，软件还不会做刚才点的那件事（run_errand 返回 abroad）：说给他听的那句。"""
+    from src.kibo import servers
+    from src.kibo.game_launcher import playing
+    return t("box.abroad", server=servers.NAMES.get(playing(), "外服"))
+
+
+def doubt(job: str) -> tuple:
+    """玩的外服，这一样先试过一个了，他还没说做对没有：(问他的那句话, 问的是哪个服)。不用问的是空的。"""
+    from src.kibo import server_trial, servers
+    from src.kibo.game_launcher import playing
+    lang = playing()
+    return (t(f"new.done_{job}", who=servers.NAMES[lang]), lang) if lang in servers.NAMES and server_trial.pending(lang, job) else ()
+
+
+def judged(job: str, ok: bool, lang: str) -> bool:
+    """他说先试的那一个做对了没有。lang 是问的时候的那个服（doubt 给的）：摊着的时候他可能换了服。存不下来的返回假。"""
+    from src.kibo import server_trial
+    try:
+        server_trial.answer(lang, job, ok)
+    except OSError:
+        return False
+    return True
+
+
+def newcomer(job: str) -> tuple:
+    """玩的是外服，这样功能做好了、还没有人试过，他也没点过头，或者点过的不算数了：要他点的是哪一条（consent 的编号, 给谁）。不用问的是空的。job 是 servers.JOBS 里的编号。"""
+    from src.kibo import server_trial, servers
+    from src.kibo.game_launcher import playing
+    lang = playing()
+    return ("new_server", f"{lang}:{job}") if lang in servers.NAMES and servers.gate(lang, job) == servers.TRY and not server_trial.agreed(lang, job) else ()
+
+
+def nod(kind: str, who: str = "") -> bool:
+    """他点了同意。newcomer 给的那条要多做一步，别的就是 consent.agree。存不下来是假。"""
+    from src.kibo import consent, server_trial
+    try:
+        return consent.agree(kind, who) and (kind != "new_server" or server_trial.renew(who) is None)
+    except OSError:
+        return False
+
+
+def new_words(job: str) -> str:
+    """问他愿不愿意头一个试的那段话：会按哪些键、只先做一个、不还手、怎么停。"""
+    from src.kibo import consent, game_settings, servers
+    from src.kibo.game_launcher import playing
+    lang = playing()
+    name = {servers.EGG: game_settings.EGGS, servers.CHEST: game_settings.CHEST, servers.HUNT: game_settings.HUNT}[job]
+    return t("new.ask", who=servers.NAMES[lang] + servers.JOBS[job] + t("new.again") * consent.given("new_server", f"{lang}:{job}"), keys=game_settings.keys_of(name), once=t(f"new.once_{job}"),
+             calm="" if job == servers.HUNT or fights() else t("new.calm"))
+
+
 def fetch_eggs(name: str, window=None, ask: bool = False) -> str:
-    """把这张图（或「两图都跑」）上知道有蛋的蛋巢都去捡一遍。第一次用还没点过头返回 first，由界面去问。只借这一趟的设置。"""
+    """把这张图（或「两图都跑」）上知道有蛋的蛋巢都去捡一遍。外服还没做好这一样的返回 abroad。第一次用、这个外服还没人试过，没点过头的返回 first，由界面去问。只借这一趟的设置。"""
     from src.kibo import consent
-    if not consent.given(*PICKING):
+    if shut("egg"):
+        return "abroad"
+    if not consent.given(*PICKING) or newcomer("egg") or doubt("egg"):
         return "first"
     if ask and _unsettled(own=False):
         return "tested"
     if only_far(name):
         return "far"
-    return _start(window, 1, {SOURCE: EGGS, MAP: name, FOLLOW: True, CLIMB: True, REFILL: 0})
+    return _start(window, 1, {SOURCE: EGGS, MAP: name, FOLLOW: True, CLIMB: True, REFILL: 0} | _peace())
 
 
 def only_far(name: str) -> bool:
@@ -388,7 +467,7 @@ def order_of(press) -> tuple:
 def mimic() -> str:
     """碰到宝箱怪真按哪样办，MIMICS 里的。没点过头、点过又收回的，当「不管它」。"""
     from src.kibo import chest_book, consent
-    if not chest_book.HIT_OR_CATCH:
+    if not chest_book.HIT_OR_CATCH or not fights():
         return "leave"
     picked = (getattr(_task(), "config", None) or {}).get(ON_MIMIC)
     key = next((key for key, value in MIMICS.items() if value == picked), "leave")
@@ -398,18 +477,18 @@ def mimic() -> str:
 def day_ahead(name: str, want, again=False) -> tuple:
     """照这一刻的账：(这一趟做什么, 开始以前还要问本人哪几样)。一样都不剩、现在做不了，是 (None, ())。again：跑完了的从头再跑，没看清的宝箱也再去；
     再跑到一半停过的，写明从哪几段接：((图, 第几段), …)。
-    要问的：first_chest、first_egg 第一次用先点头；cards_run、cards_chest 每一次都要先看用卡的清单，前一个是路上抓特殊奇波，后一个是抓宝箱怪。
+    要问的：first_new_chest、first_new_egg 这个外服还没人试过；first_ok_chest、first_ok_egg 先试的那一个做对了没有；first_chest、first_egg 第一次用先点头；cards_run、cards_chest 每一次都要先看用卡的清单，前一个是路上抓特殊奇波，后一个是抓宝箱怪。
     会去读地形：资料正在展开的时候别叫。"""
     from datetime import datetime
     from ok import og
-    from src.kibo import chest_book, consent, day_plan, egg_sightings, game_version
-    from src.kibo.game_locale import SERVERS
+    from src.kibo import chest_book, consent, day_plan, egg_sightings
+    from src.kibo.game_launcher import playing
     from src.kibo.records import BEIJING
     from src.kibo.run_index import day_of
     from src.ui.panels.p_hunt import grounds
     index, today, maps, bad = run_index(), day_of(datetime.now(BEIJING)), day_plan.maps_of(name), grounds()
     safe = [region for region in maps if region not in bad]
-    kinds = tuple(kind for kind in day_plan.ALL if not day_plan.barred(kind, ground=bool(safe), abroad=game_version.server() in SERVERS, ready=chest_book.READY))
+    kinds = tuple(kind for kind in day_plan.ALL if not day_plan.barred(kind, ground=bool(safe), lang=playing(), ready=chest_book.READY, may=gate))
     fits = lambda kind: safe if kind in kinds and kind in want else ()
     chests = {region: chest_book.tally(region, leave=mimic() == "leave") for region in fits(day_plan.CHEST)}
     if again:
@@ -426,7 +505,8 @@ def day_ahead(name: str, want, again=False) -> tuple:
     config = getattr(_task(), "config", None) or {}
     low = bool(day.chest or day.egg) or config.get(FOLLOW) is True and config.get(CLIMB) is True         # 捡蛋、捡宝箱的，这一趟会替他把贴地开起来
     catches = catch_skips.READY and config.get(ON_FOUND) == CATCH and low and any(region in safe for region in day.runs)
-    return day, (*(f"first_{kind}" for kind in day_plan.asks(day, given)), *(("cards_run",) if catches else ()), *(("cards_chest",) if day.chest and mimic() == "catch" else ()))
+    fresh = [f"first_{'new' if newcomer(kind) else 'ok'}_{kind}" for kind in day_plan.asks(day, ()) if newcomer(kind) or doubt(kind)]
+    return day, (*fresh, *(f"first_{kind}" for kind in day_plan.asks(day, given)), *(("cards_run",) if catches else ()), *(("cards_chest",) if day.chest and mimic() == "catch" else ()))
 
 
 def do_daily(name: str, want, window=None, ticket=None, again=False, ask: bool = False) -> str:
@@ -449,17 +529,20 @@ def do_daily(name: str, want, window=None, ticket=None, again=False, ask: bool =
         _take_back(*tickets.values())
         return why
     named = lambda regions: BOTH if len(regions) > 1 else MAPS[regions[0]]
-    low = {FOLLOW: True, CLIMB: True}
+    low = {FOLLOW: True, CLIMB: True} | _peace()
     borrow = ({SOURCE: WHOLE, MAP: named(day.runs)} | (low if day.chest or day.egg else {}) if day.runs else
               {SOURCE: CHESTS, MAP: day.map, REFILL: 0} | low if day.chest else {SOURCE: EGGS, MAP: named(day.egg), REFILL: 0} | low)
     return _start(window, day.seg, borrow, ticket=tickets.get("run") or "", day=day, chests=tickets.get("chest") or "", again=again)
 
 
 def hunt(window=None, ask: bool = False, **order) -> str:
-    """照单子反复打一种奇波，order 是 hunt_hands.write_order 的参数，不给就照上次那一张；单子不对抛 ValueError，写着哪里不对。第一次用还没点过头返回 first。只借这一趟的设置。"""
-    from src.kibo import consent
+    """照单子反复打一种奇波，order 是 hunt_hands.write_order 的参数，不给就照上次那一张；单子不对、玩的外服还没做好这一样，抛 ValueError，写着为什么。第一次用还没点过头返回 first。只借这一趟的设置。"""
+    from src.kibo import consent, servers
+    from src.kibo.game_launcher import playing
     from src.tasks import hunt_hands
-    if not consent.given(*HUNTING):
+    if shut("hunt"):
+        raise ValueError(t("hunt.abroad", server=servers.NAMES.get(playing(), "")))
+    if not consent.given(*HUNTING) or newcomer("hunt") or doubt("hunt"):
         return "first"
     if ask and _unsettled(own=False):
         return "tested"
@@ -523,7 +606,7 @@ def resume_run(seg: int | None = None, window=None, ticket=None, asked: bool = F
     if chosen == BOTH and name:
         order = stopped, *(region for region in BOTH_MAPS if region not in last.regions and (last.choice == BOTH or not run_index().flown(region, today).done))
     borrow = {MAP: name} if name and name != chosen and len(order) < 2 else None
-    return _start(window, int(seg), borrow, ticket=ticket or "", order=order if len(order) > 1 else ())
+    return _start(window, 1 if last.seg == 1 else int(seg), borrow, ticket=ticket or "", order=order if len(order) > 1 else ())
 
 
 def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=None, chests="", again=False, order=()) -> str:

@@ -42,7 +42,7 @@ class Round28Tests(unittest.TestCase):
         matcher = Mock(levels={"xysg": None})
         matcher.local.return_value = fix
         with (patch.object(app, "perf_counter", side_effect=count(step=.1)),
-              patch.object(app, "estimate_heading", return_value=None),
+              patch.object(app, "estimate_heading", return_value=None), patch.object(app, "estimate_view", return_value=None),
               patch.object(locator, "minimap_visible", return_value=True)):
             worker.track(source, matcher, Mock(**{"submit.return_value": future}))
         self.assertIs(source.circle, circle)

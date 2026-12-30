@@ -12,6 +12,7 @@ from collections.abc import Callable
 import json
 import logging
 import math
+import time
 from statistics import mean, median, quantiles, stdev
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -173,7 +174,8 @@ def route_transfer(data, region, x, y, max_m=150, *, allowed=None, next_legal=Fa
     from src.kibo.teleport import nearest_transfer, METERS_PER_PIXEL
 
     original = data
-    areas = zones(region, METERS_PER_PIXEL[region])
+    areas = getattr(allowed, "areas", None)            # 照真实地形飞的不理会以前手画的圈，筛的要和 allowed 是同一批
+    areas = zones(region, METERS_PER_PIXEL[region]) if areas is None else areas
     if areas:
         points = [p for p in data.points if p.region == region and p.category == "transfer"
                   and (p.sub == "sceneBorderTransfer"
@@ -474,6 +476,7 @@ def distance_m(x: float, y: float, tx: float, ty: float, m_per_px: float) -> flo
 
 FROZEN_FRAMES = 3
 LOST_SECONDS = 25         # 连续这么久没有定位（中途已请求重启定位）→ 按被困处理，传送重来
+VIEW_LAG_S, VIEW_KEEP_S = .08, 2.5  # 转完镜头以后隔这么久拍的画面，扇形才是新方向；这么久没再量到的不信了
 DIRECTION_SETTLE_S = 1.0  # 转镜、重新前进后，至少连续直行这么久才复核方向
 TRACK_MIN_M = 4
 HEADING_TRUST_DEG = 75   # 无镜头参照时保留原箭头与位移复核阈值
@@ -488,6 +491,8 @@ class MotionDirection:
     def __init__(self):
         self.samples = deque()
         self.spun = 0.  # 我们让镜头一共转了多少度，换段也不清
+        self.view = None  # 小地图上那块扇形量出来的镜头方向，加上量完以后自己又转的；没量到过、太久没量到是 None
+        self.view_at = self.spun_at = -math.inf  # 量的是哪一刻的画面；最近一回转镜头是什么时候转完的
         self.reset()
 
     def reset(self, region=None, offset=None):
@@ -504,10 +509,27 @@ class MotionDirection:
         self.stale = True
         self.last_seen = None
 
-    def turn(self, degrees):
+    keen = False                    # 用不用小地图上量出来的镜头方向。现在只有打群落的开（HuntPort）：跑图、捡蛋天天在用，还没一样样实机过
+
+    def glance(self, now, state):
+        """看一眼镜头真的朝哪边。转完以后拍的才作数：转之前拍的那张，方向还是老的。"""
+        if not self.keen:
+            return None
+        view, at = getattr(state, "view", None), getattr(state, "view_at", None)
+        if view is not None and at:
+            taken = now - max(0., time.time() - at)
+            if taken >= max(self.view_at, self.spun_at + VIEW_LAG_S):
+                self.view, self.view_at = float(view), taken
+        if self.view is not None and now - self.view_at > VIEW_KEEP_S:
+            self.view = None
+        return self.view
+
+    def turn(self, degrees, now=None):
         if not degrees:
             return
         self.spun += degrees
+        self.spun_at = self.spun_at if now is None else now
+        self.view = None if self.view is None else (self.view + degrees) % 360
         self.interrupt()
         self.turned = True
         self.offset = None
@@ -515,9 +537,12 @@ class MotionDirection:
             self.yaw = (self.yaw + degrees) % 360
 
     def correct(self, fallback):
+        if self.view is not None:
+            return self.view
         return self.yaw if fallback is not None and self.turned and self.yaw is not None else fallback
 
     def observe(self, now, state, forward):
+        self.glance(now, state)
         if (not state.located or not state.m_per_px or state.m_per_px <= 0
                 or not all(math.isfinite(v) for v in (now, state.x, state.y, state.m_per_px))):
             self.interrupt()
@@ -1417,11 +1442,11 @@ class TabooZones:
         return min(choices, key=lambda choice: bool(water(*choice[0])), default=None)
 
 
-def detour_edge(region, scale):
+def detour_edge(region, scale, by_land=False):
     from src.kibo.boundary import inside
     from src.kibo.no_go import zones
     from src.kibo.planner import safe_edge
-    areas = zones(region, scale)
+    areas = zones(region, scale, by_land)
     return lambda a, b: safe_edge(a, b, lambda x, y: inside(region, x, y, scale), scale, (), areas)
 
 
@@ -1951,6 +1976,7 @@ class Navigator(ExactFollow):
                  record_flight=None, straight_controls=None, pitch_relevel=None,
                  owner_side_selector: OwnerSideSelector | None = None):
         self.vmg_enabled, self.taboo_enabled = vmg_enabled, taboo_enabled
+        self.vmg, self.taboo, self.speeds, self.owner_replay = None, None, [], False           # 开飞才填。没经过 run 自己飞的（传送进山洞的走廊）也会来记账，得先有
         self.over_water, self.record_flight = over_water, record_flight
         self.straight_controls = straight_controls
         self.pitch_relevel = pitch_relevel
@@ -2315,7 +2341,7 @@ class Navigator(ExactFollow):
             return None
         back_xy = back.x, back.y
         choice = self.taboo.choose(self.clock(), stuck, back_xy, (goal.x, goal.y), scale, radius,
-                                   detour_edge(route.region, scale),
+                                   detour_edge(route.region, scale, self._exact() is not None),
                                    lambda x, y: self.over_water(route.region, x, y))
         self._detour_event("选点" if choice else "无可行侧", stuck=stuck, back=back_xy,
                            detour_m=radius, side=choice[1] if choice else None,
@@ -2330,7 +2356,7 @@ class Navigator(ExactFollow):
         self.turn(degrees)
         if self.pixels_per_degree:
             degrees = round(degrees * self.pixels_per_degree) / self.pixels_per_degree
-        self.direction.turn(degrees)
+        self.direction.turn(degrees, self.clock())
 
     def _retreat(self, route, state, msg="窄缝无法骑乘，沿来路步行退出", event="narrow"):
         x, y, scale = state.x, state.y, state.m_per_px

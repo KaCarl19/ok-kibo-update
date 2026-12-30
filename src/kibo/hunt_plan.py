@@ -16,12 +16,12 @@ from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache, partial
 from hashlib import sha1
-from math import dist, exp, inf, isfinite, log
+from math import atan2, ceil, cos, degrees, dist, exp, inf, isfinite, log, radians, sin
 from pathlib import Path
 
 import numpy as np
 
-from . import game_data
+from . import caves, foot_lane, game_data, skim
 from .boss_territory import DEFAULT_M, MARGIN_M
 from .game_data import WATER
 from .lineage import attackable, lineage
@@ -34,18 +34,32 @@ SPAWNS, LEVELS, CITY = ("gapfill/world/world/spawn_points.json", "tables/local/t
                         "tables/local/tables/world_difficulty_city.json")     # 刷新点；每档几级；哪一档起才出现
 GROUP_M = 30.                          # 同一群里隔这么近的几个刷新点当一处打
 FLAT_M, ROUGH_M = 1., 2.5              # 落点周围高低差：这以内算平；超过后一个数就不去
-LAND_NEAR_M, LAND_FAR_M = 12., 25.     # 落点离最近一只多远：太近一落地就开打，太远走不过去
+LAND_NEAR_M, LAND_FAR_M, CLOSER_M = 12., 25., 6.     # 落点离最近一只多远：太近一落地就开打，太远走不过去。远处没有平地的（水中间的一小块），排计划时近到这里也行
+BESIDE_M, PER_M = 8., .12               # 群落循环在半空就下坐骑、边落边看：落点近到这里，少跑几步；每远一米算多不平这么多米（别的照旧 .05）。BESIDE_M 填 12 就是老样子
 HERE_M = 2.                            # 已经停在那里了：近这么一点也算，挑好的落点本来就贴着边，滑过去一两米就进来了
 HEADS_M = 7.                           # 离别的奇波也不能比这还近；到 12 米以内都算不好
 STEEP = 1.                             # 从落点走过去，每 1 米升降超过这么多就算走不过去
 COVER_M = 3.                           # 地面比它脚下高出这么多：在洞里、屋檐下，从天上下不去
 CLEAR_M, STEP_M, TALL_M = 2., .6, 2.   # 落点四周这么宽、比地面高出这么多的东西都算挡着；人有这么高
 SIGHT_M = 12.                          # 站在一个站位上，这么近的都看得到名牌。实机上隔十三米看得清
+PERCH_M, PERCH_UP, PERCH_DEG = (14., 12., 16.), (4.5, 3., 6.), 25.       # 骑着投停在哪：离它平着几米、比它高几米，好的排前面；看下去的俯角最多这么多度，再陡它的名牌就被准心和成功率盖住
+WIDE_M = 18., 20.                        # 它自己站在城区边上：旁边许停的地方离得远一些也行，进去以后再往前挪几米
+SIDES, FULL_M, LONE_M = 12, 4., 60.    # 绕着它看几个方向；悬着的人头顶要空出这么高；旁边的离得比这还远，就当没有
+HAND_M, CHEST_M, NOSE_M, GRAZE_M = 1.2, .8, 1.5, .3                # 卡从人身上这么高飞出去，朝它身上这么高；到它跟前这么近的东西不算挡着；离那条线这么近就算擦着
+OWN_M = 4.                             # 离它这么近的站位就是它自己的，不算旁边那些
+OFF_BY_M = 3.                          # 停下来离挑好的站位会差这么多：差这么多也看得见它的排前面
+AROUND = (0., 0.), (CLEAR_M, 0.), (-CLEAR_M, 0.), (0., CLEAR_M), (0., -CLEAR_M)             # 人和翅膀占的这一圈
+TOWARD_M = .5                          # 落点偏到来路的另一侧，算多不平这么多米，正好反着的算两倍：落在来的这一侧，下坐骑正朝着它们
 TRIES = 200                            # 看着平的落点里，最多查这么多个有没有东西挡着
 PRIOR_S = 1800.                        # 出发前的估计抵多少秒实测；跑得越久越听实测的
 SEEDS, MOST = 6, 24                    # 从几处最划算的地方各试一次；一圈最多几处
 LAP_S = 600.                           # 一圈最多忙这么久，不算等重生的：打完十分钟就重生，转得再慢，先打的那几处就白站着了
 SPARE = 1.6                            # 带不进去的，也先排好位置放着，排到一圈的这么多倍：打得比估计快，转完一圈就加回来
+RUN_FAR_M, DASH_MPS = 75., 6.8          # 直着跑不过去、绕几步就行的（foot_lane），最多跑这么远；闪着跑，一秒几米
+SKIM_M, SKIM_MPS, SKIM_S = 175., 8.5, 3.8          # 贴着地骑过去（skim）：最远这么多米；一秒几米；边跑边召坐骑、到了跳下来一共几秒
+DEN_FAR_M = 170.                        # 同一个洞里最多跑这么远：洞里上不了坐骑、飞不快，再远也是跑过去快（20261229_154854：隔着 79 米，飞进飞出花了 83 秒还没到）
+STROLL_M, RUN_MPS, TURN_S = 60., 4.5, 1.        # 一路上没有单子外的，离这么近的下一处跑过去，不上坐骑；跑一秒几米；转过去、起步。主人自己最远跑 56 米，跑着的记录一秒四米上下
+DEN_ROOM_M = 12.                       # 洞里从走廊落下来，离地这么高以内没有东西就行，再上面是洞顶
 CRUISE_M, SLANT, CLIMB_MPS = 15., .5, 6.                       # 平时离地这么高；往前一米能顺便升降几米；原地一秒升降几米
 PAIRS = 10_000                         # 直着飞过去要爬多高，一共最多算这么多对，从近的算起：一对约 0.1 毫秒，全算满一秒左右。实际用不到：最多的 24 种，要算的不到六千对
 CLASH = "和别的凑不到同一个世界等级，单独开一单能去"        # 去不了的缘故里的一种，后面接「几处」
@@ -203,6 +217,10 @@ class Spot:
     port_climb: float = 0.             # 从最近的传送点飞过来，也是这个
     stands: tuple = ()                 # 每只站在哪：((x, z, 脚下多高或 None), ...)，世界米
     cave: bool = False                 # 挑不出落点，是因为它们在洞里：头顶全盖着
+    den: str = ""                      # 在哪个飞得进去的洞里（caves.py），空的不在洞里。climbs、port_climb 里连走廊上要飞多久也算了
+    port_run: float | None = None      # 传送到最近的传送点以后，跑过去、贴着地骑过去要几秒（起步、转身也算）。None 是都不行，得飞
+    timed: tuple = ()                  # 从哪几处过来，路上实测几秒（leg_times）：((那一处的 key, 几秒), ...)
+    walks: tuple = ()                  # 从旁边哪几处跑过来就行，不上坐骑：((那一处的 key, 几秒), ...)
 
     @property
     def count(self):
@@ -268,7 +286,7 @@ def _unfit(spot, want, rates, keep_out, avoid, can_fight):
             return "等级太高"
     if spot.cave:                                            # 洞常常也在首领领地底下：说落不下去，比说首领更像他在游戏里看到的
         return CAVE
-    if any(dist((spot.x, spot.z), (x, z)) <= r for x, z, r in keep_out):
+    if not spot.den and any(dist((spot.x, spot.z), (x, z)) <= r for x, z, r in keep_out):          # 飞得进去的洞，离首领多远照洞那张表
         return "在首领领地里"
     if avoid is not None and avoid(spot.x, spot.z):
         return "在不能去的地方"
@@ -347,10 +365,10 @@ class Pace:
     """每一段花多少秒。12-23 量的（小浮蝶加小夜蝠）：起落是 18:40 那一圈改快以后的，找和打是 16:43 那一圈的。再改快了，飞过再改这里。
     宁可估慢：估慢了，转完一圈会照实测把放着的几处加回来（HuntPlan.later）；估快了，头一圈就超过十分钟。"""
     fly_mps: float = 8.5
-    hop_s: float = 16.                 # 起飞加落地，平地上的；要爬多高另算（climb）
+    hop_s: float = 9.                  # 起飞加落地，平地上的；要爬多高另算（climb）。12-29 改成边升边放平、到了直接跳下去以前是 16
     station_s: float = 13.3            # 传送一次：开地图、选点、加载
-    look_s: float = 12.                # 走近、找、看清有没有特殊奇波，等飞得高的降下来
-    kill_s: float = 9.7                # 打倒一只普通的，连走到它跟前
+    look_s: float = 6.                 # 走近、找、看清有没有特殊奇波，等飞得高的降下来
+    kill_s: float = 4.                 # 打倒一只普通的，连走到它跟前
     rough_s: float = 10.               # 落点不太平，多花的时间
 
 
@@ -389,8 +407,16 @@ def leg(here, spot, pace):
     gap = dist(here, spot.where)
     if gap < 1.:
         return 0.                      # 本来就在这里，不用起飞
+    if before is not None and (real := dict(spot.timed).get(before.key)) is not None:
+        return real                    # 走过的听实测的
     time = gap / pace.fly_mps + (dict(spot.climbs).get(before.key, 0.) if before else 0.)
-    return min(time, _ported(spot, pace)) + pace.hop_s + (pace.rough_s if spot.rough is not None and spot.rough > FLAT_M else 0.)
+    if before is not None and before.den and before.den != spot.den and spot.station is not None:
+        time = inf                     # 从洞里出来的都是传送走：洞里召不出坐骑、飞到口上又慢（20261229_160449：照直着飞出来估 34 秒，真走了 74 秒）
+    ride = min(time, _ported(spot, pace)) + pace.hop_s + (pace.rough_s if spot.rough is not None and spot.rough > FLAT_M else 0.)
+    if spot.port_run is not None:
+        ported = pace.station_s + spot.port_run
+        ride = ported if spot.den and (before is None or before.den != spot.den) else min(ride, ported)          # 洞里的都是传送进去、再跑过去：从口上飞进去的常常认不出位置
+    return min(ride, dict(spot.walks).get(before.key, inf)) if before else ride
 
 
 def _stay(spot, pace):
@@ -865,39 +891,172 @@ def with_stands(spots, table, data):
     return [replace(spot, stands=tuple(at.get(int(spot.key.split(":")[1]), ()))) for spot in spots]
 
 
-def with_ground(spots, data, *, shut=None, others=(), ports=(), ground=None, pace=Pace()):
+def with_ground(spots, data, *, shut=None, others=(), ports=(), ground=None, pace=Pace(), strangers=None, near=LAND_NEAR_M):
     """按本机地形给每一处挑落点（landing），顺便算最近的传送点多远。没有数据包就原样返回。shut(x, z) 说那里不许落，others 是这张图上所有奇波的站位。
     ports 是真能传过去的点（世界米）；没给才用资料里的落点，那里头有一大半其实传不了。
-    ground 是 ExactGround：给了就连要爬多高也算好。平地上直着飞都没有先传送快的（照 pace 算），翻不翻山用不上，不算。"""
+    ground 是 ExactGround：给了就连要爬多高也算好。平地上直着飞都没有先传送快的（照 pace 算），翻不翻山用不上，不算。
+    strangers：单子外的都站在哪 [(x, z, …)]，给了才算从哪几处跑过来就行（stroll）。
+    near：落点离最近一只至少多远；群落循环的给 BESIDE_M，那么近都没有平地的（水中间的一小块）再近一点也行。
+    飞得进去的洞里的（caves.py），落点挑在走廊旁边；过来、过去要多久照走廊算。"""
     if data is None:
         return list(spots)
-    out, others = [], np.array([at[:2] for at in others], float).reshape(-1, 2)
+    out, others, dens = [], np.array([at[:2] for at in others], float).reshape(-1, 2), {}
     ports = [tuple(at[:2]) for at in ports] or [(p.x, p.z) for p in data.places]
     for spot in spots:
-        land, rough = landing(data, spot.stands or ((spot.x, spot.z, None),), shut=shut, others=others)
-        spot = replace(spot, land=land, rough=rough, cave=land is None and _roofed(data, spot.stands or ((spot.x, spot.z, None),)))
+        stands = spot.stands or ((spot.x, spot.z, None),)
+        cave = den_of(data, *stands[0])
+        land, rough = landing(data, stands, near=near, shut=shut if cave is None else lambda x, z, cave=cave: bool(shut and shut(x, z)) or lane_to(data, cave, (x, z)) is None,
+                              others=others, roof=inf if cave is None else DEN_ROOM_M)
+        if land is None and cave is None and near < LAND_NEAR_M:
+            land, rough = landing(data, stands, shut=shut, others=others, near=CLOSER_M)
+        spot = replace(spot, land=land, rough=rough, cave=land is None and _roofed(data, stands))
+        if cave is not None and land is not None:
+            dens[spot.key] = cave, lane_to(data, cave, land)
+            out.append(replace(spot, den=cave.name, **_den_port(data, *dens[spot.key], land, pace),
+                               port_run=None if strangers is None or cave.boss_port is None else _run_s(data, data.world(*cave.boss_port.land), spot, None, den_off(data, cave), DEN_FAR_M)))
+            continue
         port = min(ports, key=lambda at: dist(spot.where, at), default=None)
-        out.append(spot if port is None else replace(spot, station=dist(spot.where, port), port_climb=climb(ground, port, spot.where) if ground else 0.))
+        out.append(spot if port is None else replace(spot, station=dist(spot.where, port), port_climb=climb(ground, port, spot.where) if ground else 0.,
+                                                     port_run=None if strangers is None else _off_port_s(data, port, spot, shut)))
+    if strangers is not None:
+        out = _walks(out, data, shut, strangers, {spot.key: dens[spot.key][0] for spot in out if spot.key in dens})
     if ground is None:
         return out
     at, over = np.array([spot.where for spot in out], float).reshape(-1, 2), [[] for _ in out]
     first, second = np.triu_indices(len(out), 1)
     gaps, ported = np.hypot(*(at[first] - at[second]).T), np.array([_ported(spot, pace) for spot in out])
-    used = np.flatnonzero(gaps / pace.fly_mps < np.maximum(ported[first], ported[second]))
+    den = np.array([spot.key in dens for spot in out], bool)
+    used = np.flatnonzero((gaps / pace.fly_mps < np.maximum(ported[first], ported[second])) | den[first] | den[second])
     for k in used[np.argsort(gaps[used], kind="stable")][:PAIRS]:
         i, j = int(first[k]), int(second[k])
-        if more := round(climb(ground, out[i].where, out[j].where), 1):          # 升多少降多少，从哪头飞过去都一样
+        inside = [(out[a], *dens[out[a].key]) for a in (i, j) if den[a]]
+        more = _den_way(data, ground, inside, out[j if den[i] else i], pace) - gaps[k] / pace.fly_mps if inside else climb(ground, out[i].where, out[j].where)
+        if more := round(float(more), 1):          # 升多少降多少，从哪头飞过去都一样
             over[i].append((out[j].key, more))
             over[j].append((out[i].key, more))
     return [replace(spot, climbs=tuple(rows)) for spot, rows in zip(out, over)]
 
 
-def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND_NEAR_M, far=LAND_FAR_M, walk=True):
+def den_of(data, x, z, feet=None):
+    """这里是哪个飞得进去的洞里面（世界米）。不是、手上的地形和洞那张表不是同一版的，是 None。"""
+    if (version := getattr(data, "version", None)) is None:
+        return None
+    return caves.way_in(data.region, *data.pixel(x, z), feet, version)
+
+
+def lane_to(data, cave, at):
+    """洞里从走廊上最近的点能不能直着飞到这里：是第几个点，不行是 None。"""
+    k = cave.nearest(*data.pixel(*at))
+    x, y, feet = cave.nodes[k]
+    return k if caves.free(data, data.world(x, y), at, feet) else None
+
+
+def _den_port(data, cave, k, land, pace):
+    """点首领图标直接传送进洞里，再照走廊飞过来：填进 station、port_climb 的两样。没有这样的首领，就当传送不到。"""
+    if (port := cave.boss_port) is None:
+        return dict(station=None)
+    x, y, _ = cave.nodes[k]
+    return dict(station=dist(land, data.world(x, y)), port_climb=cave.seconds(cave.path(cave.nearest(*port.land), k)))
+
+
+def _den_way(data, ground, inside, other, pace):
+    """两处里至少一处在洞里，从一处飞到另一处要多久。inside：在洞里的 [(哪一处, 哪个洞, 走廊第几个点)]，other：不在洞里的那一处。"""
+    spot, cave, k = inside[0]
+    near = lambda s, k: dist(s.where, data.world(*cave.nodes[k][:2])) / pace.fly_mps
+    if len(inside) == 2 and inside[1][1] is cave:
+        return near(spot, k) + cave.seconds(cave.path(k, inside[1][2])) + near(inside[1][0], inside[1][2])
+    out = [(cave.seconds(cave.path(k, m)), data.world(*cave.nodes[m][:2])) for m in cave.mouths]
+    return near(spot, k) + min(seconds + dist(at, other.where) / pace.fly_mps + climb(ground, at, other.where) for seconds, at in out)
+
+
+def den_off(data, cave):
+    """洞里跑着走，离首领至少这么远：[(x, z, 几米)]。主人来回走过五趟，最近二十六米，都没惊动它。"""
+    return ((*data.world(*cave.boss), cave.boss_m - 2.),) if cave.boss else ()
+
+
+def _run_s(data, here, spot, shut, avoid=(), most=RUN_FAR_M):
+    """从 here 绕几步跑到这一处最近的一只那里要几秒；跑不过去、太远的是 None。"""
+    goal = min((at[:2] for at in spot.stands or ((spot.x, spot.z),)), key=lambda at: dist(here, at))
+    way = foot_lane.lane(data, here, goal, shut=shut, avoid=avoid, most=most)
+    return round(foot_lane.length(here, way) / DASH_MPS + TURN_S, 1) if way else None
+
+
+def _off_port_s(data, port, spot, shut):
+    """传送到 port 以后，跑过去、贴着地骑过去要几秒，哪样快算哪样；都不行的是 None。"""
+    run = _run_s(data, port, spot, shut)
+    goal = min((at[:2] for at in spot.stands or ((spot.x, spot.z),)), key=lambda at: dist(port, at))
+    if not skim.ON or not 1. < dist(port, goal) <= SKIM_M or (got := skim.lane(data, port, goal, shut=shut, avoid=(), most=1.3 * SKIM_M)) is None:
+        return run
+    return min(run or inf, round(SKIM_S + float(got[1][-1]) / SKIM_MPS, 1))
+
+
+def _walks(spots, data, shut, strangers, dens={}):
+    """从哪一处打完，跑过去就到下一处。人打完站在哪说不准，从那一处离得最近的站位算起。"""
+    def feet(spot):
+        return spot.stands or ((spot.x, spot.z, None),)
+    out, rides = [], {}
+    for spot in spots:
+        rows = []
+        for before in spots:
+            den = dens.get(spot.key)
+            if before is not spot and den is dens.get(before.key) and (ride := _ride(data, before, spot, None if den is not None else shut, () if den is None else den_off(data, den), rides)) is not None:
+                rows.append((before.key, ride))
+            if before is spot or dist((before.x, before.z), (spot.x, spot.z)) > (STROLL_M if den is None else DEN_FAR_M) + 2 * GROUP_M:
+                continue
+            here = min((at[:2] for at in feet(before)), key=lambda at: min(dist(at, to[:2]) for to in feet(spot)))
+            if spot.key in dens or before.key in dens:          # 洞里的：同一个洞才跑得过去，绕开首领
+                run = _run_s(data, here, spot, None, den_off(data, den), DEN_FAR_M) if den is not None and den is dens.get(before.key) else None
+                rows += [(before.key, run)] if run is not None else []
+            elif metres := stroll(data, here, feet(spot), shut, strangers):
+                rows.append((before.key, round(metres / RUN_MPS + TURN_S, 1)))
+            elif (run := _run_s(data, here, spot, shut)) is not None:
+                rows.append((before.key, run))
+        best = {}
+        for key, seconds in rows:                   # 跑过去、骑过去，哪样快算哪样
+            best[key] = min(seconds, best.get(key, inf))
+        out.append(replace(spot, walks=tuple(best.items())) if best else spot)
+    return out
+
+
+def _ride(data, before, spot, shut, avoid, known):
+    """从 before 打完，贴着地骑到 spot 要几秒，骑不过去的是 None。来回走同一条线，算过一头就不再算；known 记着算过的。"""
+    if not skim.ON:
+        return None
+    ends = min(((a[:2], b[:2]) for a in before.stands or ((before.x, before.z),) for b in spot.stands or ((spot.x, spot.z),)), key=lambda pair: dist(*pair))
+    if not 1. < dist(*ends) <= SKIM_M:
+        return None
+    pair = frozenset((before.key, spot.key))
+    if pair not in known:
+        got = skim.lane(data, *ends, shut=shut, avoid=avoid, most=1.3 * SKIM_M)
+        known[pair] = None if got is None else float(got[1][-1])
+    if (metres := known[pair]) is None:
+        return None
+    low, high = (data.surface.at(*at) or 0. for at in ends)
+    return round(SKIM_S + metres / SKIM_MPS + max(0., high - low - .5 * metres) / CLIMB_MPS, 1)
+
+
+def stroll(data, here, stands, shut, strangers, beside=0.):
+    """从 here 跑过去就到得了这一群，不用上坐骑：头一个站位有几米，去不了是 0。飞一程光起落就要十几秒。
+    隔着坎、隔着水上不去的不去；往下跳可以，没有摔落伤害。比 beside 远的，路要有一人宽，十二米内不能有单子外的奇波，免得卡住、半路惹上。"""
+    gap = min(dist(here, at[:2]) for at in stands)
+    way = posts(data, here, stands, shut=shut, edge=False, drop=True) if gap <= STROLL_M else ()
+    if not way or gap <= beside:
+        return gap or .1 if way else 0.
+    there, far = way[0], dist(here, way[0])
+    along = lambda at: max(0., min(1., sum((a - b) * (c - b) for a, b, c in zip(at, here, there)) / far ** 2))
+    ux, uz = ((c - b) / far for b, c in zip(here, there))
+    lane = [(here[0] + ux * m - uz * side, here[1] + uz * m + ux * side) for m in range(2, max(3, int(far) - 4)) for side in (-.7, .7)]          # 人有这么宽
+    clear = _clear(data, lane) and all(dist(at[:2], [b + (c - b) * along(at) for b, c in zip(here, there)]) >= LAND_NEAR_M for at in strangers)
+    return far if clear else 0.
+
+
+def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND_NEAR_M, far=LAND_FAR_M, walk=True, roof=inf, keep=0., come=None):
     """这几只旁边最好的落点：(位置, 周围高低差)，没有合适的是 (None, inf)。给了 here 就只看这一点合不合适。
 
     离最近一只 near 到 far 米，脚下平、没有水，头顶没有东西。落地以后人只会直着走过去、不绕路，
     所以从落点到最近那只中间也不能有水、坎、墙。others 是旁边别的奇波站在哪：不落在它们头上，能远就远。
-    far：最远离它几米。walk=False：不用软件自己走过去的（用户来抓），中间隔着什么不管。
+    come：从哪里飞过来，给了就尽量落在那一侧（TOWARD_M）。
+    far：最远离它几米。walk=False：不用软件自己走过去的（用户来抓），中间隔着什么不管。roof：头顶这么高以内没有东西就行，洞里才给。keep：至少离 others 这么远。
     """
     stands = [(x, z) for x, z, feet in stands if feet is None or (data.surface.at(x, z) or 0.) - feet <= COVER_M]
     if not stands:
@@ -920,10 +1079,13 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND
     heights = _heights(data, way)
     steep = np.abs(heights[:, 2:] - heights[:, :-2]).max(axis=1) / 2. if walk else np.zeros(len(spots))
     fit = np.isfinite(rough) & (steep <= STEEP)              # 途中有水、没有数据的，steep 是 nan，也过不了
-    score = np.where(fit, rough + .5 * steep + .05 * gap, inf)
-    if len(rest := _nearby(at, others)):
+    score = np.where(fit, rough + .5 * steep + (.05 if near >= LAND_NEAR_M else PER_M) * gap, inf)
+    if come is not None:                                     # 飞过来的方向，和从落点走过去的方向差多少
+        flown, on = spots - np.asarray(come[:2], float), goal - spots
+        score = score + TOWARD_M * (1. - (flown * on).sum(axis=1) / np.maximum(1e-6, np.hypot(*flown.T) * np.hypot(*on.T)))
+    if len(rest := _nearby(at, others, max(2 * LAND_FAR_M, far + keep))):
         clear = np.hypot(spots[:, None, 0] - rest[None, :, 0], spots[:, None, 1] - rest[None, :, 1]).min(axis=1)
-        score = np.where(clear < HEADS_M, inf, score + np.maximum(0., near - clear))
+        score = np.where(clear < max(HEADS_M, keep), inf, score + np.maximum(0., near - clear))
     tries = 0
     for i in np.argsort(score, kind="stable"):
         x, z = map(float, spots[i])
@@ -932,9 +1094,92 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND
         if shut is not None and shut(x, z):
             continue
         tries += 1
-        if _open(data, (x, z), way[i][metres < gap[i] - CLEAR_M] if walk else ()):
+        if _open(data, (x, z), way[i][metres < gap[i] - CLEAR_M] if walk else (), roof):
             return (x, z), float(rough[i])
     return None, inf
+
+
+def perches(data, stand, *, shut=None, others=(), wide=False):
+    """骑着停在哪几处投得到它：[(横, 竖, 人在多高)]，一个方向最多一处。上面一直到天都没有盖的才算（人是从上面降下来的，有树冠、石头盖着的多半停不进去），处处都有盖的只给一处试试。
+    停偏几米也看得见它的排前面，再是离旁边那些（others）远的。wide：近处没有的，远到 WIDE_M 也行。一处都没有是空的；看不出中间挡没挡着的（没有碰撞体、没有地面）是 None。
+    2026-12-27 实机四次都中的站位：平着离它 11 到 18 米、比它高 0 到 6 米。停在它头顶上的，名牌被准心和「100%」盖住，套着也认不出是它。"""
+    x, z, feet = stand
+    feet = data.surface.at(x, z) if feet is None else feet
+    if data.solids is None or feet is None:
+        return None
+    rest = _nearby(np.array([[x, z]], float), others)
+    rest, out = rest[np.hypot(rest[:, 0] - x, rest[:, 1] - z) > OWN_M], []
+    for k in range(SIDES):
+        way, best = radians(360. * k / SIDES), None          # best：((上面没盖, 停偏了也行), 离旁边多远, 站位)
+        for flat in PERCH_M + WIDE_M * wide:
+            at = x + flat * sin(way), z + flat * cos(way)
+            alone = min(LONE_M, float(np.hypot(rest[:, 0] - at[0], rest[:, 1] - at[1]).min(initial=inf)))
+            if alone < HEADS_M or best and best[0] == (True, True) and alone <= best[1] + 3. or shut is not None and shut(*at):
+                continue
+            for up in PERCH_UP:
+                spot = *at, feet + up
+                if degrees(atan2(up, flat)) > PERCH_DEG or not _throws(data, spot, (x, z, feet)):
+                    continue
+                rank = _bare(data, *spot), _loose(data, spot, (x, z, feet))
+                if best is None or rank > best[0] or rank == best[0] and alone > best[1] + 3.:
+                    best = rank, alone, spot
+                if rank == (True, True):
+                    break
+        if best:
+            out.append(best)
+    out.sort(key=lambda one: one[:2], reverse=True)
+    return [spot for (bare, _), _, spot in out if bare] or [spot for *_, spot in out[:1]]
+
+
+def _throws(data, spot, stand):
+    """停在 spot（横、竖、人在多高）碰不着东西，又看得见站在 stand 的那只。"""
+    return _hangs(data, *spot) and _sees(data, (*spot[:2], spot[2] + HAND_M), (*stand[:2], stand[2] + CHEST_M))
+
+
+def _bare(data, x, z, high):
+    """这么高往上，一直到天都没有东西盖着。"""
+    return not any(top > high for dx, dz in AROUND for _, top in data.solids.intervals(x + dx, z + dz))
+
+
+def _loose(data, spot, stand):
+    """停下来会差几米：往八个方向各偏 OFF_BY_M，八处里至少七处照样投得到。"""
+    missed = 0
+    for k in range(8):
+        way = radians(45. * k)
+        missed += not _throws(data, (spot[0] + OFF_BY_M * sin(way), spot[1] + OFF_BY_M * cos(way), spot[2]), stand)
+        if missed > 1:
+            return False
+    return True
+
+
+def _hangs(data, x, z, high):
+    """人悬在这么高，四周有没有碰着什么：脚底下空出两米多，头上空出 FULL_M。"""
+    for dx, dz in AROUND:
+        ground = data.surface.at(x + dx, z + dz)
+        if ground is None or ground > high - CLEAR_M or any(top > high - CLEAR_M and low < high + FULL_M for low, top in data.solids.intervals(x + dx, z + dz)):
+            return False
+    return True
+
+
+def drift(data, spot, way, far, shut=None):
+    """悬在 spot（横、竖、人在多高）照 way（弧度）直着平挪，一米一看，最多挪几米：不碰着东西、不进不许去的地方。看不出有没有东西挡着的是 0。"""
+    if data.solids is None:
+        return 0.
+    for n in range(1, ceil(far) + 1):
+        at = spot[0] + min(n, far) * sin(way), spot[1] + min(n, far) * cos(way)
+        if not _hangs(data, *at, spot[2]) or shut is not None and shut(*at):
+            return n - 1.
+    return float(far)
+
+
+def _sees(data, a, b):
+    """从 a 直着看到 b（都是横、竖、高），中间没有地面、碰撞体挡着。半米一站。"""
+    flat = dist(a[:2], b[:2])
+    part = np.arange(1., max(1., flat - NOSE_M), .5) / max(flat, 1e-6)
+    xs, zs, high = (p + (q - p) * part for p, q in zip(a, b))
+    ground = data.surface.sample(xs, zs)
+    return (bool(np.all(ground < high - GRAZE_M))           # 没有数据的地方是 nan，算挡着
+            and not any(low < line + GRAZE_M and top > line - GRAZE_M for x, z, line in zip(xs.tolist(), zs.tolist(), high.tolist()) for low, top in data.solids.intervals(x, z)))
 
 
 def _roofed(data, stands):
@@ -948,14 +1193,21 @@ def _roofed(data, stands):
     return sum(looks) >= ROOFED * len(looks)
 
 
-def posts(data, start, stands, *, shut=None, edge=True):
+def posts(data, start, stands, *, shut=None, edge=True, drop=False, around=0., avoid=()):
     """人在 start，要依次走到哪几个站位、各看一圈，才看得全这一群：先去离正中最近的，再去还没看到的里面最近的。
-    人只会直着走，中间有水、有坎、有东西挡着、经过不许去的地方的，不去。一个都走不到跟前的，走到离它最近、看得到它名牌的干地；edge=False 就不去。"""
-    left, out, here = [tuple(at[:2]) for at in stands], [], tuple(start[:2])
+    人只会直着走，中间有水、有坎、有东西挡着、经过不许去的地方的，不去。一个都走不到跟前的，走到离它最近、看得到它名牌的干地；edge=False 就不去。
+    drop：往下的坎直接跳，不算挡着。around：直着走不到、绕几步（最多这么多米）走得到的也去，绕着走的时候离 avoid 里的远一点。"""
+    here = tuple(start[:2])
+    if not all(map(isfinite, here)):
+        return []
+    left = [tuple(at[:2]) for at in stands if all(map(isfinite, at[:2]))]
+    out = []
     middle = [sum(axis) / len(left) for axis in zip(*left)]
     while left:
         near = sorted(left, key=lambda at: dist(at, here if out else middle))
-        go = next((at for at in near if _walkable(data, here, at, shut)), None)
+        go = next((at for at in near if _walkable(data, here, at, shut, drop)), None)
+        if go is None and around:
+            go = next((at for at in near if foot_lane.lane(data, here, at, shut=shut, avoid=avoid, most=around)), None)
         if go is None and edge:
             go = next((spot for at in near if (spot := _short(data, here, at, shut)) is not None), None)
         if go is None:
@@ -976,12 +1228,20 @@ def _short(data, a, b, shut):
     return None
 
 
-def _walkable(data, a, b, shut):
-    """从 a 直着走得到 b 旁边。一米一站，隔两站比一次高低，和 landing 里走过去那一段一样算。人已经站着的地方不查。"""
+def _walkable(data, a, b, shut, drop=False):
+    """从 a 直着走得到 b 旁边。一米一站，隔两站比一次高低，和 landing 里走过去那一段一样算。人已经站着的地方不查。drop：往下跳可以，只看上不上得去。"""
     gap = dist(a, b)
-    way = np.array(a) + (np.array(b) - np.array(a)) * np.minimum(1., np.arange(CLEAR_M, gap + 2.) / max(gap, 1e-6))[:, None]
+    if not isfinite(gap):
+        return False
+    if gap <= CLEAR_M:
+        way = np.asarray([b], dtype=float)  # 脚下不用重查，选来站的地方仍要是干地
+    else:
+        way = np.array(a) + (np.array(b) - np.array(a)) * np.minimum(1., np.arange(CLEAR_M, gap + 2.) / gap)[:, None]
     heights = _heights(data, way)
-    return (bool(np.all(np.abs(heights[2:] - heights[:-2]) <= 2. * STEEP)) and not (shut is not None and any(shut(x, z) for x, z in way.tolist()))
+    if not np.isfinite(heights).all():       # 不足三站时高差数组为空，也会有水面或缺失高度
+        return False
+    steps = heights[2:] - heights[:-2]
+    return (bool(np.all((steps if drop else np.abs(steps)) <= 2. * STEEP)) and not (shut is not None and any(shut(x, z) for x, z in way.tolist()))
             and _clear(data, way[np.arange(len(way)) < gap - 2 * CLEAR_M]))
 
 
@@ -992,10 +1252,9 @@ def flat(data, at):
     return bool(_spread(data, ring[None])[0] <= 2.)
 
 
-def _nearby(at, others):
+def _nearby(at, others, reach=2 * LAND_FAR_M):
     """落点范围里可能碰上的别的奇波。"""
     rest = others if isinstance(others, np.ndarray) else np.array([stand[:2] for stand in others], float).reshape(-1, 2)
-    reach = 2 * LAND_FAR_M
     inside = ((rest >= at.min(axis=0) - reach) & (rest <= at.max(axis=0) + reach)).all(axis=1)
     return rest[inside]
 
@@ -1015,11 +1274,11 @@ def _spread(data, places):
     return np.where(np.isnan(spread), inf, spread)
 
 
-def _open(data, spot, way):
-    """从天上直着降到这里、再走过去，有没有树、柱子、墙挡着。地形图上只看得出宽的石头，窄的要查碰撞体。"""
+def _open(data, spot, way, roof=inf):
+    """从天上（洞里是从 roof 米高）直着降到这里、再走过去，有没有树、柱子、墙挡着。地形图上只看得出宽的石头，窄的要查碰撞体。"""
     x, z = spot
     sides = ((0., 0.), (CLEAR_M, 0.), (-CLEAR_M, 0.), (0., CLEAR_M), (0., -CLEAR_M))
-    return _clear(data, [(x + dx, z + dz) for dx, dz in sides], inf) and _clear(data, way)
+    return _clear(data, [(x + dx, z + dz) for dx, dz in sides], roof) and _clear(data, way)
 
 
 def _clear(data, places, tall=TALL_M):
@@ -1091,7 +1350,7 @@ def load(region, root=None):
 
 
 def _spot_back(row):
-    pairs = {name: tuple(map(tuple, row[name])) for name in ("members", "levels", "stands", "climbs") if name in row}
+    pairs = {name: tuple(map(tuple, row[name])) for name in ("members", "levels", "stands", "climbs", "timed", "walks") if name in row}
     return Spot(**{**row, **pairs, "land": None if row["land"] is None else tuple(row["land"])})
 
 

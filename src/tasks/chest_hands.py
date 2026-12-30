@@ -16,7 +16,8 @@ from ok.task.exceptions import CaptureBusyException, CaptureException, WaitFaile
 import cv2
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import boss_territory, chest_book, chest_pick, consent, egg_pick, egg_tour, look_down, no_go, side_way
+from src.kibo import boss_territory, chest_book, chest_pick, consent, egg_pick, egg_tour, look_down, no_go, server_trial, servers, side_way
+from src.kibo.ai_control import Paying
 from src.kibo.battle import play
 from src.kibo.battle.hud import BattleHud
 from src.kibo.channel import work
@@ -24,7 +25,6 @@ from src.kibo.chest_book import FAILED, MAYBE, MIMIC, MIMIC_ONLY, NONE, OPENED, 
 from src.kibo.egg_pick import (AHEAD, AIMS, BLANKS, CALM_S, DOWN, EARLY_S, GATHER, HIGH_M, OFFER_S,
                                SPECIAL, STRAYED, TAKES, TURNS, UPS)
 from src.kibo.game_launcher import LaunchPaused
-from src.kibo.game_locale import only_runs
 from src.kibo.route import Waypoint, angle_diff, bearing
 from src.kibo.run_index import COSTS, SHUT, day_of
 from src.kibo.run_summary import FOUND, BackfillEnd
@@ -37,7 +37,7 @@ FIRST = CHESTING                 # 第一次用要点头，记在 consent 里
 PRESSED, PAID, UNREAD, LATE = "按了", "付费", "没认清", "没按"
 THERE = "有"                     # chest_look.judge 说的另外两种就是 NONE、UNSURE
 LOST_HEIGHT = "人有多高算不准，没敢下去"
-SEALED = "边界或禁飞区限制", "空气墙", "挡着，进不去"       # 飞不进去的，传送走再来也一样
+SEALED = "边界或禁飞区限制", "空气墙", "挡着，进不去", "没飞进去", "没有进去"         # 飞不进去的，传送走再来也一样。后三句是 side_way.py 说的，里头已经试过两回
 FLICKER = "先看到有，再看又没有了"
 UNCLEAR = "到了上面，没看清有没有"
 LEAVES, TOO_FAR = "宝箱头上有树，没看清有没有", "够不着宝箱"
@@ -138,6 +138,8 @@ def barred(task) -> str:
 
 def mimic(task):
     """碰到宝箱怪怎么办：leave 不管它、hit 打掉、catch 抓。每去一处以前现读；没点过头的、条件不够的，都当「不管它」。"""
+    if vars(task).get("_game_lang") in servers.NAMES:           # 外服先试的时候只跑开
+        return "leave"
     picked = next((code for code, name in MIMICS.items() if name == task.config.get(ON_MIMIC)), "leave")
     able = {"leave": True, "hit": consent.given(*HITTING), "catch": bool(task._chest_cards) and consent.given(*CATCHING)}
     return picked if FIGHTS and able[picked] else "leave"
@@ -157,6 +159,7 @@ class ChestHands(_EggHands):
     """捡宝箱用的眼睛和手。飞、转、下坐骑、认右边那几行和捡蛋是同一套；按键自己分清付费、没认清，不像捡蛋那样吞成一句日志。
     一处用一双：从拿起来到现在停过的，不管继续了没有，等一下、动一下都会抛 Halted。"""
     place = "宝箱旁边"
+    JOB, PICKED = servers.CHEST, ("宝箱", "银质宝箱")
     tapped = False                              # 这一处按过 F 了：跳出来的可能是宝箱怪
 
     def __init__(self, task, nav, state, region, look):
@@ -322,8 +325,9 @@ class ChestHands(_EggHands):
         return bool(self.task._still_in_world()) and bool(self.offers())
 
     def words(self):
-        """整屏的字，一块一块的。"""
-        return [box.name for box in self.task.ocr(frame=self.task.next_frame()) or ()]
+        """整屏的字，一块一块的。外服的连原来的字一起给，查要不要花东西用（chest_look.costs）。"""
+        boxes = self.task.ocr(frame=self.task.next_frame()) or ()
+        return [box.name for box in boxes] + [getattr(box, "raw_name", "") for box in boxes if self.abroad]
 
     def press(self, key, same=None):
         """按一下，返回 PRESSED、PAID、UNREAD。停止、号被退出来的照样往外抛。
@@ -332,10 +336,16 @@ class ChestHands(_EggHands):
             self.awake()
             return same(self.offers(frame=frame))
         self.awake()
+        self.task._went = False
         try:
-            said, receipt = self.task._guarded_key(key, **({"still": still} if same else {}))
+            said, receipt = self.task._guarded_key(key, **({"still": still} if same else {}) | self.aim(key, same and (lambda rows: self.awake() or same(rows))))
+        except Paying as error:
+            self.say(str(error))
+            return PAID
         except ValueError as error:
             self.say(f"按 {key.upper()} 时：{error}")
+            if self.abroad and not self.task._went:                    # 外服拦在按下去以前的，都是没按
+                return LATE
             return PAID if "检测到「" in str(error) or "氪金" in str(error) else UNREAD
         if receipt.get("late"):
             return LATE
@@ -791,7 +801,7 @@ def _press(port, look, same, seen=None):
         port.sleep(.4)
     if port.foes() is not False:
         raise Fighting("旁边在打架，或者看不清，没有按", FAILED)
-    if look.costs(port.words()):
+    if _costs(port, look):
         raise Miss("画面上写着要花东西，没有按", FAILED)
     before = getattr(port, "tapped", False)
 
@@ -808,15 +818,22 @@ def _press(port, look, same, seen=None):
         bar = seen is not None and _after(port, seen, .3)       # 宝箱怪的血条常常一闪就没，等不到认完整屏的字
         if seen is None:
             port.sleep(.3)
-        if look.costs(port.words()):
+        if _costs(port, look):
             raise Spend(_shut_box(port, look))
         if bar:                                         # 看见血条就不多看了，可是框弹没弹总要看过一眼
             break
     return True
 
 
+def _costs(port, look):
+    """画面上是不是写着要花东西。"""
+    return look.costs(port.words(), lang) if (lang := getattr(port, "abroad", "")) else look.costs(port.words())
+
+
 def _shut_box(port, look):
-    """关掉要花东西的框。看清它还在才按一次 Esc，不在了再按会打开主菜单。返回看没看到回到大世界。"""
+    """关掉要花东西的框。看清它还在才按一次 Esc，不在了再按会打开主菜单。返回看没看到回到大世界。外服不替他关，留给他自己看。"""
+    if getattr(port, "abroad", ""):
+        return False
     if look.costs(port.words()) and port.press("esc") == PAID:
         raise Paid
     for _ in range(BACK_LOOKS):
@@ -851,11 +868,12 @@ def trip(task, regions, nav, state, fly):
         task._mark_teleport_ground(here)
     if vars(task).get("_transfer_pending") or here.located and no_go.walled_off(here.region, here.x, here.y):
         task._backfill_relocate = True                   # 高度不能用，或者停在空气墙围住的洞里：先传送走
+    stop = ""                                            # 外服先试的那一个做完了，停下来说的话
     task._chest_mimic = None                             # 站在哪只宝箱怪旁边：(图, 哪一处)。飞走了就清掉
     try:
         for region in regions:
-            if not summary.chest_shut:
-                _round(task, region, nav, state, fly)
+            if not (summary.chest_shut or stop):
+                stop = _round(task, region, nav, state, fly) or ""
         if task._chest_mimic and state().mounted is not True:
             _leave(task, fly)
     except BackfillEnd as end:
@@ -864,7 +882,7 @@ def trip(task, regions, nav, state, fly):
         return str(end)
     finally:
         count(task, regions)
-    return ""
+    return stop
 
 
 def _leave(task, fly):
@@ -900,15 +918,15 @@ def _mind(task):
     """每一处之前、按键之前都问：收回了马上停；开头没认出来、路上才认出是外服的也停。"""
     if not consent.given(*FIRST):
         task._run_summary.stop(f"你收回了「{FIRST[1]}」的同意")
-    if why := only_runs(vars(task).get("_game_lang")):
+    if why := server_trial.why(task, servers.CHEST):
         task._run_summary.stop(why)
 
 
 def _land(task, region, nav):
     """这张图上哪里不许去、哪里有奇波，都按底图像素。"""
     scale, table = METERS_PER_PIXEL[region], boss_territory.load(TERRITORY_FILE)
-    return Land(nav.exact_source(region), no_go.zones(region, scale),
-                [(xy, boss_territory.radius(table, region, xy) / scale) for xy in task._boss_points(region)], task._colony_points(region))
+    return Land(nav.exact_source(region), no_go.zones(region, scale, True),
+                [(xy, boss_territory.radius(table, region, xy, KiboRouteTask._boss_room(task)) / scale) for xy in task._boss_points(region)], task._colony_points(region))
 
 
 def _due(task, region, tried, more, again):
@@ -944,7 +962,8 @@ def _say_owed(task, region, closed):
 
 
 def _round(task, region, nav, state, fly):
-    """一张图上该去的一处一处去。一圈走完再问一次账上还有没有，到空了为止。过了凌晨 4 点，照新的一天从头来，只来一次。"""
+    """一张图上该去的一处一处去。一圈走完再问一次账上还有没有，到空了为止。过了凌晨 4 点，照新的一天从头来，只来一次。
+    外服先试的那一个做完了，返回停下来说的话。"""
     place, scale, summary = REGION_NAMES[region], METERS_PER_PIXEL[region], task._run_summary
     if not KiboRouteTask._exact_ready(nav, region):
         task.log_info(f"{place}：没有这张图的地形资料，不敢降到宝箱旁边，不捡了", notify=True)
@@ -1021,6 +1040,9 @@ def _round(task, region, nav, state, fly):
             if summary.chest_shut:
                 task.log_info(f"这里的宝箱{COSTS}，没有开。这一趟不再捡宝箱", notify=True)
                 return
+            if stop := server_trial.rest(task, servers.CHEST, got == NONE):          # 外服先试的那一个开过了，或者连着几处都没弄成
+                task.log_info(stop, notify=True)
+                return stop
 
 
 def _order(region, spots, doors, scale, here):
@@ -1085,6 +1107,10 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
             if isinstance(halt, LaunchPaused):                   # 号被退出来了：一个键都不许再发
                 raise
             _wait(task, hands, str(halt))
+            if server_trial.using(task, vars(task).get("_game_lang"), servers.CHEST):          # 外服先试的那一个已经按过了：不再来第二回
+                got, why = UNSURE, "按了 F，中间停过一下，没看清怎么样"
+                gots.append(got)
+                break
             runs.insert(0, again)
             if (here := state()).mounted is False:               # 站在地上：从脚下重新算高度。他可能走开了，不当还在箱子旁边
                 task._mark_teleport_ground(here)
@@ -1124,7 +1150,7 @@ def _fetch(task, region, spot, label, direct, nav, state, fly, tries=2):
             task._backfill_relocate = True                       # 骑着卡在半路，或者说不准自己多高：下一程先传送走
         if spot.side:
             task._backfill_relocate = True                       # 头顶盖着，在这里召坐骑会顶上去
-        if not more:
+        if not more or server_trial.using(task, vars(task).get("_game_lang"), servers.CHEST):         # 外服先试的那一个按过了，成不成都不再来第二回
             break
     if (why in (LEAVES, UNCLEAR, FLICKER) or spot.side and gots[-1:] == [UNSURE]) and not more or gots == [UNSURE] * 2:              # 头上有树的飞几回都一样；从旁边进不去的，里头已经试过两回；到了上面看过两回的，一圈完了再去也一样（2026-12-24 实机补了 5 处、7 分钟，一处都没多开）。没开成的（够不着换一处落、旁边在打架）还值得去
         task._chest_enough.add(spot.id)
