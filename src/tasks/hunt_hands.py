@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 from ok.task.exceptions import CaptureBusyException, CaptureException, FinishedException, TaskDisabledException, WaitFailedException
 
+from apmap.bsm.kibo_screen import RIM_MIN
 from src.kibo import account, camera_check, capture_plan, catch_skips, consent, foot_lane, game_settings, hunt_plan, leg_times, outfit, servers, skim
 from src.kibo.battle import data as battle_data
 from src.kibo.battle import play, roster
@@ -36,6 +37,8 @@ from src.kibo.channel.scenes import TIER_NAMES, WORLD
 from src.kibo.game_launcher import LaunchPaused, try_again
 from src.kibo import server_trial
 from src.kibo.hunt_loop import BROKEN, CHASED, DEN, HANDS, LEVEL_SAYS, SOME, UNSURE, HuntLoop, Limits, Look, Result, Rules, Store
+from src.kibo.hunt_loop import NEAR_M as BY_ONE_M
+from src.kibo.kibo_marks import CROSSED, CROSSED_M, METRED, RIM_M, SIDE_M, SIGHT_M
 from src.kibo.records import BEIJING
 from src.kibo.route import MotionDirection, Waypoint, angle_diff, bearing
 from src.kibo.run_summary import BackfillEnd
@@ -92,6 +95,9 @@ DARK_S = 1.5            # 战斗界面不见了这么久，才去认是哪一屏
 FAR_S = 1.              # 画面上的标记这么久没查过，就算看不清
 SEEN_S, SEEN_M = 60., 150.      # 这么久以内、这么近看准过的标记，就是眼前这只。150 米和跑图记特殊奇波时一样
 SAME_M = 40.            # 两个标记离这么近就是同一只，定位线程自己也这么算
+BLINK_S, POINT_S = 3., 30.      # 说好先不管的那只，照方向认：定位断了这么久以内，拿断之前站的地方算；要交给他的那只，这么久以内看到的都指着一处，才说它就在那里
+ALONE_S = 60.           # 小地图上的图标一灭两到四秒（2026-12-31 实机），打着的时候也不画，头顶的标记却在：这么久以内定位线程看到的都指着说好先不管的那只，米数又对得上，这个标记就还是它的
+UNREAD_M = 100. - SIDE_M        # 小的标记读不出米数，多半是一百米外写着三位数：只对得上离人这么远以外的
 HOVER_M, REACH_M, OFF_M = 5., 3., 2.5       # 挪到落点上空时离地这么高、偏这么远以内；离地这么高就下坐骑
 SUNK_M = 20.            # 说碰到过一次、账上也到底了的，再往下按这么多米，一定踩到地了
 NEAR_M = 12.            # 停下来的地方离落点这么近，就看看能不能就地落
@@ -558,7 +564,7 @@ def run(task, order, nav, state, fly):
     if others := _others(order, going):
         record.say(why := f"这几处还混着{'、'.join(others)}，挡在跟前的才顺手打。见到特殊的，不管是哪一种都停手。")
         task.log_info(f"打群落：{why}")
-    port = HuntPort(task, nav, state, fly, plan, land, order=order, record=record, told=_told(), level=team_level(), purse=purse, arms=Arms(REACH) if RANGED else None)
+    port = HuntPort(task, nav, state, fly, plan, land, order=order, record=record, told=_told(), sights=_sights(), level=team_level(), purse=purse, arms=Arms(REACH) if RANGED else None)
     from src.kibo.map_service import MapService
     with MapService.icons_only():
         task.hunt = loop = loop_for(task, order, plan, port)
@@ -644,6 +650,13 @@ def _told():
     from src.kibo.map_service import NOTICE_SECONDS, MapService
     service = MapService.instance()
     return lambda: 0 <= service.clock() - service.special_kibo_at < NOTICE_SECONDS
+
+
+def _sights():
+    """返回一个问法：定位线程这几拍在小地图上看到的特殊奇波，一拍一行：(多久以前, 看准了位置的几只, 只看到方向的几只)。格式见 MapService.kibo_sights。"""
+    from src.kibo.map_service import MapService
+    service = MapService.instance()
+    return lambda: [(service.clock() - at, sure, edges) for at, sure, edges in tuple(service.kibo_sights)]
 
 
 class Record(play.Diary):
@@ -827,12 +840,15 @@ class HuntPort:
     last_on = "", -math.inf                                      # 最近一次认出人在哪张图上、什么时候
     dens = True                                                  # 去不去飞得进去的山洞里
     no_ride = None                                               # 这一趟在哪几处没召出坐骑。空着的（跑图路上去抓的那个端口）召不出来不挪，照跑图的老办法
+    sights = None                                                # 定位线程这几拍看到了什么（_sights）。空着的不认「说好先不管的那只」，看到了一律停
 
-    def __init__(self, task, nav, state, fly, plan, land, *, order, record, told=lambda: False, level=None, hands=None, wings=None,
+    def __init__(self, task, nav, state, fly, plan, land, *, order, record, told=lambda: False, sights=None, level=None, hands=None, wings=None,
                  senses=None, marks=None, clock=time.perf_counter, purse=None, arms=None):
         from src.kibo.kibo_marks import KiboMarks
         self.task, self.nav, self.state, self.fly, self.plan, self.land, self.data = task, nav, state, fly, plan, land, land.data
-        self.order, self.record, self.told, self.level, self.clock, self.purse = order, record, told, level, clock, self._lend(purse)
+        self.order, self.record, self.level, self.clock, self.purse = order, record, level, clock, self._lend(purse)
+        self.heard, self.sights, self.told = told, sights, self._notice
+        self.blink, self.left_seen, self.left_said = (-math.inf, None), 0, 0           # 最近一次认出人在哪：(什么时候, 在哪)；认出过是说好先不管的那只的时候一共有几只、说过的时候有几只
         self.hands, self.senses, self.marks = hands or RouteHands(task, record), senses or Senses(), marks or KiboMarks.shared()
         self.wings, self.arms = wings or self._wings, arms          # 队里谁够得着远处，一趟一份
         if isinstance(getattr(nav, "direction", None), MotionDirection):
@@ -852,7 +868,7 @@ class HuntPort:
         self._know(order.kinds)
         self.number = self.room = 0                                 # 第几场；这一处有几个刷新点，数到打倒几只不会比它多（够数以后又找到的另算）
         self.seen_t = self.ui_at = self.got_at = -math.inf
-        self.eyes, self.sentry = self.senses.reader(), self.senses.watch(told, keep=False)
+        self.eyes, self.sentry = self.senses.reader(), self._watch(keep=False)
         self.known = {mark["id"] for mark in self._today() or ()}   # 开刷之前就标过的
         self.hinted = set()                                         # 打的时候弹过提示的是哪几种话，一趟一种只弹一次
         self.said, self.passed = [], []                             # 告诉过流程的特殊奇波都在哪；为它掉过一次头的，飞着的时候不再拦
@@ -926,7 +942,7 @@ class HuntPort:
             self.task.sleep(.1)
         self._renew()
         self.aim, self.last_on = None, ("", -math.inf)          # 他可能自己传到别的图去了
-        self.sentry = self.senses.watch(self.told, keep=False)
+        self.sentry = self._watch(keep=False)
 
     def enough(self, error):
         """不能再动手了，连收尾都不做：下一步当场放手，把话说清楚。"""
@@ -953,6 +969,8 @@ class HuntPort:
             self.waiting = False
             self._card("等你回答", "")
             self.afresh()
+            if self.loop.run["left"]:               # 刚说了先不管的，先前看到它的那几眼不作数了
+                self.sentry = self._watch(keep=False)
         mine = self.loop.run["special"]
         if mine and mine["place"] and not mine.get("guess") and not self._heard(dict(zip("xz", mine["place"]))):
             self.said.append(tuple(mine["place"]))      # 流程接手了才算说过：正忙着别的、还在等回答时看到的，不能就这么漏掉
@@ -970,6 +988,9 @@ class HuntPort:
             look = replace(look, frame=self.clock() + self.zero)
         else:
             look, frame = self._close_up() if keen else self._glance()
+        if self.left_seen > self.left_said:
+            self.left_said = self.left_seen
+            self.notify("小地图边上那只是刚才说先不管的那只，接着打")
         if look.found:
             self._note_special()
         self.record.look(self.loop.phase, look, frame)
@@ -1470,7 +1491,7 @@ class HuntPort:
                 return "它旁边没有能落脚的平地，请你自己过去"
         elif NEAR_SIDE:
             place = self._near_side(place, stands)
-        self.sentry, began = self.senses.watch(self.told, keep=False), self.clock()
+        self.sentry, began = self._watch(keep=False), self.clock()
         why = self._fly(place, "第 {}/{} 处「{}」".format(*self.loop.at, group.name) if group else "特殊奇波旁边")
         why = why or self._land(place, stands)
         self.scouted = not why and group is not None and self.clock() - began >= SCOUT_S and self._bare_of_specials()
@@ -2541,13 +2562,14 @@ class HuntPort:
         """站在地上。刚下坐骑那几秒，定位那边还说骑着、说不准，按已经下来算。"""
         return self.state().mounted is False or self.clock() - self.off_at < LATE_S
 
-    def _today(self):
+    def _today(self, **also):
         """今天看准过的特殊奇波：标记里的 id、最近看到的时刻、最近在近处看准的时刻，加上世界坐标 x、z。"""
         from src.kibo.snap import where
         out = []
-        for mark in self.marks.marks(self.plan.region):
+        for mark in self.marks.marks(self.plan.region, **also):
             x, z = self.data.world(*where(mark["x"], mark["y"], mark.get("snap")))
-            out.append(dict(id=mark["id"], x=x, z=z, last=mark["last"], near=mark.get("near_at", -math.inf)))
+            out.append(dict(id=mark["id"], x=x, z=z, last=mark["last"], near=mark.get("near_at", -math.inf),
+                            crossed=mark.get("source") == CROSSED and mark.get("radius", math.inf) <= CROSSED_M))
         return out
 
     def _heard(self, mark, told=None):
@@ -2592,6 +2614,103 @@ class HuntPort:
         place = fresh or self._near(marks)
         return place, any(mark["id"] in self.known and (mark["x"], mark["z"]) == place for mark in marks)
 
+    # ---- 说好先不管的那只，在小地图边上又露了个方向 ----
+
+    def _watch(self, **more):
+        """一个新的放哨。边上那只是说好先不管的，它当没看到。"""
+        watch = self.senses.watch(self.told, **more)
+        watch.left = self._left_there
+        return watch
+
+    def _ours(self):
+        """说好先不管、位置说得准的那几只在哪。没看出在哪、先当在这一处的不算：照它认，会把真的另一只当成它。
+        过了凌晨 4 点，奇波换过一批，那一处也不再封着：还是不是它说不准，也不算。"""
+        return [at for at in self.loop.run["left"] if self.loop._barred(at) and any(dist(at, told) <= 1. for told in self.said)]
+
+    def _left_there(self):
+        """有没有说好先不管、只在边上露个方向的。没有是 None，有就是 _only_left。手上正有一只要处理的时候，看到的都算。"""
+        loop = self.loop if self.sights is not None else None
+        return self._only_left if loop is not None and loop.run["left"] and not loop.run["special"] and self._ours() else None
+
+    @beside_the_point
+    def _only_left(self, icons, metres=None):
+        """小地图上这几个图标是不是一个对一只，都是说好先不管的。icons 是离圆心往右、往下几个半径；metres 是同一张画面上的标记写着几米，读不出来的是 None，读不出来可看得出在三十多米开外的是 inf。
+        图标进到小地图里头来的（离人 43 米以内）一律不算：不是它，就是它自己走近了。
+        只剩标记、图标正好灭着的：定位线程刚才还看到它，米数也对得上，就还是它。"""
+        here, now = self._at(), self.clock()
+        if here is not None:
+            self.blink = now, here
+        elif now - self.blink[0] <= BLINK_S:
+            here = self.blink[1]
+        if here is None or not (icons or metres) or any(math.hypot(*icon) < RIM_MIN for icon in icons):
+            return False
+        ours = self._ours()
+        if icons:
+            found = self._matched([partial(self._toward, here, math.atan2(right, -down)) for right, down in icons], ours)
+        else:
+            found = [at for at in ours if BY_ONE_M < dist(here, at) <= SIGHT_M] if self._points_at(ours, ALONE_S) else []
+        if not found or metres is not None and (None in metres or not self._matched([lambda at, m=m: dist(here, at) > UNREAD_M if m == math.inf else abs(dist(here, at) - m) <= SIDE_M for m in metres], found)):
+            return False
+        self.left_seen = len(ours)
+        return True
+
+    def _notice(self):
+        """定位线程在提醒，而且不全是为了说好先不管的那几只。它的提醒要留八秒，人早走开了也还在（2026-12-31 实机：一只放着没抓的，每圈都为它停一回）。"""
+        from src.kibo.map_service import NOTICE_SECONDS
+        if not self.heard():
+            return False
+        if self._left_there() is None or not self._points_at(ours := self._ours(), NOTICE_SECONDS + 1.):
+            return True
+        self.left_seen = len(ours)
+        return False
+
+    @beside_the_point
+    def _points_at(self, places, seconds):
+        """定位线程这几秒看到的，是不是一个图标对一只，都在 places 里。一拍都没有的说不准，是假。
+        刚传送过来还没认出自己在哪就响了的那一拍说不出方向，后来认出来了、看到的都对得上，也算。"""
+        rows = [(*sure, *edges) for ago, sure, edges in self.sights() if ago <= seconds]
+        return bool(rows) and bool(rows[-1]) and all(self._matched([partial(self._sighted, one) for one in row], places) for row in rows if row)
+
+    def _sighted(self, one, at):
+        """定位线程看到的这一个（格式同 special_kibo_seen）是不是 at 那只。"""
+        region, x, y, edge, _, source, _, ray = (*one, None, None, None)[:8]
+        where = self.data.world(x, y)
+        if region != self.plan.region or edge and ray is None:
+            return False
+        if not edge:
+            return dist(where, at) <= SIDE_M
+        here = self.data.world(*ray[:2])
+        return self._toward(here, ray[2], at, RIM_M) and (source != METRED or abs(dist(here, where) - dist(here, at)) <= SIDE_M)
+
+    @staticmethod
+    def _toward(here, way, at, near=BY_ONE_M):
+        """站在 here，小地图边上朝 way（弧度，北是 0、往东转为正）有个图标，会不会是 at 那只：它离人 50 米以外、看得到图标以内，方向线从它旁边十来米里过。
+        刚才路过时看到的放宽到 near（图标离人 43 米就夹在边上了）：那是认它是哪一只，不是问现在能不能打。"""
+        gap, off = dist(here, at), math.remainder(way - math.atan2(at[0] - here[0], at[1] - here[1]), math.tau)
+        return near < gap <= SIGHT_M and abs(off) < math.pi / 2 and gap * abs(math.sin(off)) <= SIDE_M
+
+    @staticmethod
+    def _matched(tests, places):
+        """一个对一只，返回对上的那几只；有一个对不上就是空的。同一个方向上有两个图标、只放着一只的，多出来的那个就对不上。"""
+        free, found = list(places), []
+        for test in tests:
+            if (one := next((at for at in free if test(at)), None)) is None:
+                return []
+            free.remove(one)
+            found.append(one)
+        return found
+
+    @beside_the_point
+    def _pointed(self):
+        """要交给他的这一只，图标只在小地图边上，没有近处看准过；可是一路上几个方向早交在了一处，刚才看到的又都指着那里：它就在那里，不在人站的这一处。
+        2026-12-31 实机：第一只其实在 79 米外，记成了就在脚下，后来认不出是它，还把没有它的三处、连着旁边两处一起放掉了。说不准的是 None，照旧先当在这一处。"""
+        mine = self.loop.run["special"]
+        if self.sights is None or not mine or mine["place"] and not mine.get("guess") or self.loop.phase not in ("locate", "confirm", "act"):
+            return None
+        now, left = self.marks.clock(), self.loop.run["left"]
+        places = [(mark["x"], mark["z"]) for mark in self._today(include_suspect=True) if mark["crossed"] and now - mark["last"] <= SEEN_S]
+        return next((at for at in places if all(dist(at, p) > SAME_M for p in left) and self._points_at([at], POINT_S)), None)
+
     # ---- 平常的一眼 ----
 
     def _glance(self):
@@ -2629,6 +2748,7 @@ class HuntPort:
         if says == play.FOUND or fresh is not None:
             icon = far = SOME
             place, old = self._which(fresh) or (fresh, False)
+            place = place or self._pointed()
         elif says != play.NONE:
             icon = far = UNSURE
         else:
@@ -2777,7 +2897,7 @@ class HuntPort:
         """快手已经在手上，摆好这一场。哪种场合都一样的几样在这里：只普攻、不挑种类、放哨、记录写进这一趟的文件夹。"""
         team, policy = play.careful()
         self.trail, self.lied = (), None
-        self.fight = play.Play(self.quick, team, policy, level=self.level, lookout=self.senses.watch(self.told), reader=self.senses.reader(),
+        self.fight = play.Play(self.quick, team, policy, level=self.level, lookout=self._watch(), reader=self.senses.reader(),
                                diary=_Page(self.record, self.record.t(), self.number), names=self.anyone, alone=True,
                                tall={SPECIES[code][0]: metres for code, metres in self.tall.items() if code in SPECIES}, gaze=camera_check.view_yaw if self.no_ride is not None else None, pet=self.along, loyal=self._loyal(self.who), **more)          # 小地图上量镜头朝哪边，只有打群落的用：捡蛋、宝箱被缠上的还是老样子
         self.ui_at = self.clock()

@@ -34,6 +34,10 @@ class UpdateRequired(LaunchPaused):
         super().__init__(message)
 
 
+class PageUnclear(LaunchPaused):
+    """启动器上有没见过的字，不敢点。多半是新闻标题只读出半截，多看几眼（start_via_launcher）；登录、付费、弹窗不算，当场停。"""
+
+
 class SignedOut(LaunchPaused):
     """游戏自己把号退出来了（kicked.py）。那句话已经说全了，别再往后添字。"""
 
@@ -842,14 +846,23 @@ def _news_headlines(names, regions):
     return rows
 
 
-_STOP_NOTICE = re.compile(r"\d{1,2}月\d{1,2}日(?:更新维护停机|停机维护更新|停机更新维护)公告")
+# 「几月几日……公告」整句。旧约定只认三种写死的停机公告；2026-12-31 官方换了标题（「1月5日版本更新停机维护公告」「12月31日外挂违规行为处理公告」），
+# 旁边两个页签颜色又淡，读不出来，「启动游戏」就没点。像是叫人做什么的那几个字在里面的不算；「预下载」只是说有这回事。
+_ASKS = re.compile(r"立即|点击|需要|请|(?<!预)下载|安装|登录|充值|支付|购买|付费|确认|确定|同意|正在|检查")
+_STOP_NOTICE = re.compile(r"\d{1,2}月\d{1,2}日(?!.*(?:立即|点击|需要|请|(?<!预)下载|安装|登录|充值|支付|购买|付费|确认|确定|同意|正在|检查))[\u4e00-\u9fff]{2,20}公告")
 
 
 def _stop_notices(names, regions, button):
-    """「几月几日更新维护停机公告」这种标题，页签没认全时也认得出。2026-12-24 四次：三个页签只读出一两个，它就被当成要更新。
-    三样都要：整句一字不差；同一行右边不远有「月.日」；在画面左半边、和按钮差不多高的那几行（弹窗在正中，更新按钮在右边）。"""
+    """「几月几日……公告」这种标题，页签没认全时也认得出。2026-12-24 四次：三个页签只读出一两个，它就被当成要更新。
+    三样都要：整句一字不差；同一行右边不远有「月.日」；在画面左半边、和按钮差不多高的那几行（弹窗在正中，更新按钮在右边）。
+    「新闻」页签读得出来、就在它上头的，不管标题怎么写、是不是只读出半截，都是新闻：官方的标题常换写法（「……预下载公告」「……处理情况」）。叫人做什么的照旧不算。"""
     east, south = button
-    return {i for i, name in enumerate(names) if _STOP_NOTICE.fullmatch(name)
+    tabs = [at for name, at in zip(names, regions) if name == "新闻"]                    # 整页只许有一块，有两块就说不准哪块是页签
+
+    def listed(i):
+        return (len(tabs) == 1 and 0 < regions[i][1] - tabs[0][1] <= .16 and 0 <= regions[i][0] - tabs[0][0] <= .15 and len(names[i]) >= 4
+                and not _ASKS.search(names[i]) and not any(word in names[i] for word in RESOURCE_PROMPTS))
+    return {i for i, name in enumerate(names) if (_STOP_NOTICE.fullmatch(name) or listed(i))
             and regions[i][0] < min(.5, east - .3) and -.12 <= regions[i][1] - south <= .03
             and any(_NEWS_DATE.fullmatch(names[j]) and x < .5 and abs(y - regions[i][1]) <= .012 and 0 < x - regions[i][0] <= .30
                     for j, (x, y) in enumerate(regions))}
@@ -873,7 +886,7 @@ def _tell_why_not(boxes, names, regions, raw, unknown, button):
 
     def kind(i):
         if _STOP_NOTICE.fullmatch(names[i]):
-            return "停机公告"
+            return "带日期的公告"
         x, y = regions[i]
         if any(_NEWS_DATE.fullmatch(names[j]) and abs(v - y) <= .012 and 0 < u - x <= .30 for j, (u, v) in enumerate(regions)):
             return "带日期的标题"
@@ -1075,7 +1088,7 @@ def block_sensitive(names: list[str], *, launcher: bool = False) -> None:
                             (_modal(text), "弹窗遮挡"), (_ambiguous_entry(names, launcher=launcher), "按钮或页面不明确")):
         if blocked:
             logger.info("启动核验暂停，原因=%s，界面=%s", reason, "启动器" if launcher else "游戏")
-            raise LaunchPaused("需要人工确认登录、付费或弹窗")
+            raise (PageUnclear if launcher and reason == "按钮或页面不明确" else LaunchPaused)("需要人工确认登录、付费或弹窗")
 
 
 def _waiting_window(info: dict[str, object], *, foreground: bool = True) -> tuple[int, ...]:
@@ -1270,7 +1283,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                     _keep_block_shot(frame, names)
                 try:
                     _check_launcher_page(names, frame, shot=names != pictured, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
-                except UpdateRequired:
+                except (UpdateRequired, PageUnclear):
                     if not still_loading():
                         raise
                     sleep(2)

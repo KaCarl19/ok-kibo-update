@@ -365,8 +365,10 @@ class Lookout:
     「有」是要跑开的，而连着两帧几乎是同一瞬间，草木、花丛闪一下就会认错。反正「像有」的时候一下都不打。
     打起来以后，图标和标记游戏都不显示，只剩头上的字；草木闪不出字来，看到两次就是有。
     认不出小地图的那一眼说「看不清」，不能说成没有。keep 填假的不记仇：图标不见了一秒半，就又说没有，给抓完以后再看一眼用。
+    left 是一个问法：有没有说好先不管、只在小地图边上露个方向的那几只。没有的给 None；有就再给一个问法：这几个图标（连同画面上的标记有多远，见 screen_marker.away）是不是都是它们。是的就当没看到。见 HuntPort._left_there。
     """
     HOLD, STAY, AGAIN, BLUR = 1.5, 1., 10., 1.5
+    left = staticmethod(lambda: None)
 
     def __init__(self, told=lambda: False, keep=True):
         self.told, self.keep = told, keep           # told：定位线程自己也在认，它说有就是有
@@ -402,7 +404,9 @@ class Lookout:
 
     def far(self, frame, t):
         """在别的线程里做。没看到不说明什么：标记会被身子挡住。"""
-        if seen := screen_marker.find(frame, self.circle):
+        judge = self.left()
+        seen = (screen_marker.find if judge is None else screen_marker.look)(frame, self.circle)
+        if seen and not (judge is not None and self.circle is not None and judge(self._icons(crop_roi(frame, roi_bounds(*self.circle)), [])[1], [screen_marker.away(one) for one in seen])):
             scale = frame.shape[0] / screen_marker.REFERENCE_H
             self.clue = "画面标记", seen[0].score, (round(seen[0].x * scale), round(seen[0].y * scale)), frame
             self.marked.append(t)
@@ -449,11 +453,25 @@ class Lookout:
                 self.circle, part, clear = found[:3], there, True
         if part is None:
             return None
-        (x, y), (cx, cy, radius) = roi_bounds(*self.circle)[:2], self.circle
-        found, score, spot = special_kibo.detect_location(part, self.template, scaled_templates=self.scaled, circle=(cx - x, cy - y, radius))
+        judge = self.left()
+        (found, score, spot), icons = self._icons(part, None if judge is None else [])
+        if found and judge is not None and not self._under(part, icons) and judge(icons):
+            found = False
         if found:
+            x, y = roi_bounds(*self.circle)[:2]
             self.clue = "小地图图标", score, (round(x + spot[0]), round(y + spot[1])), frame
         return found or (False if clear else None)
+
+    def _under(self, part, icons):
+        """哪个图标底下还压着一个，在同一个方向、离人更近的：单看认不出来。"""
+        (x, y), (cx, cy, radius) = roi_bounds(*self.circle)[:2], self.circle
+        return any(special_kibo.one_under(part, self.template, (right * radius + cx - x, down * radius + cy - y), (cx - x, cy - y, radius)) for right, down in icons)
+
+    def _icons(self, part, more=None):
+        """小地图这一块里的图标：最像的那个，和每一个离圆心往右、往下几个半径。more 给一张空表，旁边别的几个也认；不给就只有最像的那个。"""
+        (x, y), (cx, cy, radius) = roi_bounds(*self.circle)[:2], self.circle
+        best = special_kibo.detect_location(part, self.template, scaled_templates=self.scaled, extra=more, circle=(cx - x, cy - y, radius))
+        return best, [((x + u - cx) / radius, (y + v - cy) / radius) for u, v in (best[2], *(at for _, at in more or ()))] if best[0] else []
 
 
 # ---- 数打倒了几只 ----
@@ -3628,7 +3646,7 @@ class Play:
             return False
         full = enough and (t - self.full_at >= EXTRA_S or self.chased())          # 找得够久了，或者有谁在追：看一眼没有就走
         idle = t - max(self.fell_at, self.fit_at) if self.tally.kills and not enough and not self.peace and QUIT_S < math.inf else 0.          # 打倒过、没够数，这么久没看到够得着的了
-        if self.search is None and self.heading and (not enough or self.homing) and t >= self.again_at and self._toward(t, ready):
+        if self.search is None and self.heading and self.goals and (not enough or self.homing) and t >= self.again_at and self._toward(t, ready):
             return False
         stale = min(idle, t - self.came_at) > QUIT_S and self.round_at > self.fell_at         # 正往下一个站位走着的，让它走到、看一圈；最后一只倒下以后还没转过一圈的，也先转完
         self.chase, self.chased_at = self.chase if t - self.chased_at < BLIND else None, t         # 找到过又丢了的，下回照样从头找一圈

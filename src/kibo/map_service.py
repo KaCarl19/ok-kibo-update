@@ -303,6 +303,7 @@ class MapService:
         self.loading: str | None = None
         self.fps = 0.0
         self.special_kibo_at = 0.0
+        self.kibo_sights = deque(maxlen=64)         # 最近几拍在小地图上看到的特殊奇波：(什么时候, 看准了位置的几只, 只看到方向的几只)，每一只的格式和 special_kibo_seen 一样。响了可没看出在哪的，两样都空着
         self._mark_feedback = None
         self._alert_unlocated = False
         self._rings = Rings()
@@ -712,6 +713,7 @@ class MapService:
         day = self._check_day()
         if not self._same_day(day, generation, stamp):
             return
+        self.kibo_sights.append((self.clock(), tuple(precise), _edges(edge)))
         alerts = self.special_alerts
         pairs = []                                              # 这一拍每个图标：(看到什么, 算到了哪条标点上)
         if alerted:
@@ -907,6 +909,7 @@ class MapService:
                 return mark
             elif event == "special_kibo":
                 self._alert_unlocated = False
+                self.kibo_sights.append((self.clock(), (), ()))
                 self.special_kibo_at = self.clock()
                 feedback = self._mark_feedback
                 if (not feedback or not 0 <= self.clock() - feedback[2] <= 1

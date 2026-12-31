@@ -4,7 +4,7 @@
 十几张一张都没认出来；字幕、树叶、立绘倒认成过「4 米」「93 米」。换了以后四百多张里，真的最少 0.80 分，像的最多 0.70。
 """
 from functools import cache
-from math import hypot
+from math import hypot, inf
 from pathlib import Path
 from typing import NamedTuple
 
@@ -101,6 +101,11 @@ def look(frame, minimap_circle=None):
     return [seen._replace(metres=_metres(whole, seen)) for seen in found]
 
 
+def away(seen):
+    """这一处标记有几米。读不出来、可是画得小的，是 inf：三十多米以内的都画得大（存下的六十四处，小的最近 37 米）。别的读不出来的是 None。"""
+    return seen.metres if seen.metres is not None or seen.text != SIZES[1][3] else inf
+
+
 _set = CN, 0, CLEAR, AHEAD               # 现在用哪一套数字：(哪个服, 上下多找几个像素, 几分像才算, 比第二像的多几分)。没有的是 None
 
 
@@ -137,7 +142,8 @@ def _metres(frame, seen):
         if rows[0][0] < sure or rows[0][0] - rows[1][0] < ahead:
             return None
         number = 10 * number + rows[0][1]
-    return number if number >= 10 else None
+    # 扫到以后飞远了，标记照样跟着，写 103、109，这样读出来是 13、19（2026-12-31 实机）。真的十几米画的是大图标，远处的小图标不会
+    return number if number >= (20 if seen.text == SIZES[1][3] else 10) else None
 
 
 def locate(frame, template=None, recognize=None, minimap_circle=None):

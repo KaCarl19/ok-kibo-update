@@ -37,6 +37,8 @@ SPOT_S = 25., 12., 12.      # 一处最多耗这么久：开头这么多秒，�
 MAKE_UP_FIGHT_S = 15.        # 回去补一处，打的那一会儿估这么久
 LATER_S = 120.               # 到了要比后面最早到点的那处多等这么久才重生的：先去后面，这一处等转完这一圈再来
 MAKE_UP, MAKE_UP_S, MAKE_UP_LAP_S = True, 12., 470.          # 这一圈里没打够的几处，转完以前再去一回（填假就是老样子：等下一圈）
+LESS, WORTH, STOOD_S = 3, 1.03, 10.          # 任何时候最多比开头少去这么多处（主人 2026-12-30）；少去一处，每小时真能多打这么多倍才先不去；一圈里站着等重生超过这么多秒的才算等过。LESS 填 0 就是一处都不减
+BLANK_LAPS, LOOK_LAPS = 3, 5   # 连着这么多圈一只都没打到的先不去；放下的过这么多圈再去试一次
 STALL_S = 3.                           # 两眼之间隔了这么久，是电脑或者画面卡住了：没在看，不能算「看不清」，也不算在打。平时最多两秒看一眼
 STRAYS = 3                              # 瞄着的时候他切走了：同一只最多白送这么多回
 BACK_S = 90.                            # 等重生的时候没打成的，离重生还有这么久以内就回去接着等，不走
@@ -347,6 +349,11 @@ class HuntLoop:
         self._fell = -inf
         self._rested = 0.
         self._rest()                                         # 以前等掉的，不算到这一趟头上
+        for i, key in enumerate(key for key in self.run["out"] if key not in plan.later):          # 以前的检查点没记过几圈再去试
+            self.run["away"].setdefault(key, LOOK_LAPS + i)
+        going = {s.key for s in self.tour.spots}
+        if self._full(going):                                # 以前减掉了不止 LESS 处的，接着做以前先补回来
+            self._take(going)
 
     def _rest(self) -> float:
         """上回问过以后，端口又停着等了他几秒。等他的时间不算在刷、不算一圈的用时，也不算「多久没看清」。几时重生照旧，那是游戏里的钟。
@@ -377,7 +384,7 @@ class HuntLoop:
                  "meter": asdict(Meter()), "parts": [], "downs": 0, "special": None, "known": None, "left": [], "caught": 0, "found": [], "rounds": 0, "cards": 0,
                  "met": 0, "bare": [],                      # 碰到过几只早先标过的；这一趟走到跟前看清过、没有特殊奇波的几处
                  "lap": None, "here": 0., "last": None, "pace": 1., "took": {}, "out": [*self.plan.later], "size": 0, "stood": {},         # 这一圈忙了几秒，头一程还没走完的是空的；这一处花了几秒；上一圈忙了几秒、是估计的几倍；最近两回各处花了几秒；先不去的几处；上一圈几处；上回走的时候各处还剩几只站着
-                 "usual": {},                               # 最近一回没打成的几处，照平常该花几秒：走得快是白捡的，下一回不一定
+                 "plain": {}, "wait": 0., "whole": 0., "blank": {}, "away": {},          # 哪几处去、哪几处先不去照这几样算：最近两回各处花了几秒，补打的不算，没打成的照平常该花的；这一圈站着等了几秒；上一圈站着等过的，连等带忙几秒（没等过是 0）；连着几圈一只都没打到；放下的还要过几圈再去试
                  "again": "", "beside": None}               # 刚处理完一只，还没再看一眼就停下了：接着来先看，按说好的停还是接着打；旁边另外那一只在哪
         if isinstance(saved, dict) and "size" in saved and (saved.get("plan"), saved.get("day"), saved.get("hours", fresh["hours"])) == (fresh["plan"], today, fresh["hours"]):
             try:
@@ -411,12 +418,16 @@ class HuntLoop:
         return self.tour.forecast.updated(self.meter)
 
     def lap_text(self):
-        """一圈几处、几只、忙多久、在不在十分钟以内，带不进去的是哪几处。转完过一圈的照实测说。"""
+        """一圈几处、几只、忙多久，去得了、先不去的是哪几处。转完过一圈的照实测说。"""
         last, size = self.run["last"], self.run["size"]
-        if last is None or size in (0, len(self.tour.spots)):
-            return self.tour.lap_text(last)
-        over = f"，超过了 {clock(self.plan.lap)}" * (last > self.plan.lap)
-        return f"上一圈 {size} 处，实测 {clock(last)}{over}。这一圈起{self.tour.lap_text(pace=self.run['pace'])}"
+        if last is None:
+            return self.tour.lap_text()
+        time = last if size in (0, len(self.tour.spots)) else self.tour.busy_s * self.run["pace"]
+        tour, left = replace(self.tour, left=(), lap=self.plan.lap if time <= self.plan.lap else inf), self.tour.left          # 跑起来以后照每小时打几只选，超几分钟是算过的：不说「超过了」，也不说哪几处「10 分钟里带不进去」
+        rest = f"。另外 {len(left)} 处先不去：" + "、".join(f"{s.site}「{s.name}」" for s in left[:5]) + "等" * (len(left) > 5) if left else ""
+        if size in (0, len(self.tour.spots)):
+            return tour.lap_text(last) + rest
+        return f"上一圈 {size} 处，实测 {clock(last)}。这一圈起{tour.lap_text(pace=self.run['pace'])}{rest}"
 
     def status(self):
         m, f, found = self.meter, self.forecast, self.found
@@ -1361,22 +1372,24 @@ class HuntLoop:
         return index
 
     def _onward(self, missed=False):
-        """去下一处。missed：这一处没打成。真花了几秒照记，另外记下平常该花几秒，加不加别的几处照那个算。"""
-        key, usual = self.spot.key, self.run["usual"]
+        """去下一处。missed：这一处没打成。真花了几秒照记，另外记下平常该花几秒，去不去它照那个算。"""
+        key, plain, blank = self.spot.key, self.run["plain"], self.run["blank"]
+        got = self._got + getattr(self.port, "fell_there", lambda key: 0)(self.spot.key)
         before = self.run["took"].get(key, ())
         redo = self._redo
         if self._making:                                     # 去过了，不再算先放着的
             self._bare.discard(self.run["index"])
             self._put_off.discard(self.run["index"])
-        if redo and before:                                  # 回来补的：花的几秒加在这一圈头一回那一笔上，不另算一圈
-            usual.pop(key, None)
+        if got:
+            blank.pop(key, None)
+        elif not redo and not self._shut(self.spot):
+            blank[key] = blank.get(key, 0) + 1
+        if redo and before:                                  # 回来补的：花的几秒加在这一圈头一回那一笔上，不另算一圈，也不当成这一处平常要花的
             self.run["here"], before = self.run["here"] + before[0], before[1:]
-        elif key in usual:
-            before = [usual.pop(key), *before[1:]]
+        else:
+            guess = dict(zip((s.key for s in self.tour.spots), self.tour.each_s)).get(key, 0.) if missed else 0.
+            plain[key] = [max(self.run["here"], guess * max(1., self.run["pace"])), *plain.get(key, ())][:2]          # 没打成就走的，走得快是白捡的，下一回不一定
         self.run["took"][key] = [self.run["here"], *before][:2]
-        if missed:
-            guess = dict(zip((s.key for s in self.tour.spots), self.tour.each_s)).get(key, 0.)
-            usual[key] = max(self.run["here"], guess * max(1., self.run["pace"]))
         self.run["here"], self.run["lap"] = 0., self.run["lap"] or 0.
         ahead = lambda start: next((i for i in range(start, len(self.plan.spots)) if self.plan.spots[i].key not in self.run["out"]), None)
         if MAKE_UP and getattr(self.port, "makes_up", False) and not redo and self.run["index"] not in self._owed and not self._shut(self.spot) and (
@@ -1412,48 +1425,112 @@ class HuntLoop:
         if self.phase in BUSY and self.run["lap"] is not None and not self.run["special"] and self._fixing != "lost":
             self.run["lap"] += seconds
             self.run["here"] += seconds
+        elif self.phase == "rest" and self.run["lap"] is not None and not self.run["special"] and self._fixing != "lost":
+            self.run["wait"] += seconds
+
+    def _rates(self):
+        """算「哪几处去、哪几处先不去」的三样：rate(去的几处) 每小时该出几只特殊奇波、打倒几只，waits(去的几处) 转完一圈还要不要站着等，usual 各处平常去一趟要几秒。
+        平常几秒：最近两回里快的那回，补打的不算；只去过一回的，另一回照估计。偶然慢一回的不当成慢，两圈都慢才是真慢。放下的照它平常花的，不跟着这一圈放大。"""
+        run, plan, pace, slow = self.run, self.plan, self.plan.pace, max(1., self.run["pace"])
+        usual, came = {}, {}
+        for s in plan.spots:
+            tour = self.tour if s.key not in run["out"] else replace(plan, spots=tuple(o for o in plan.spots if o is s or o.key not in run["out"]))
+            k = [o.key for o in tour.spots].index(s.key)
+            came[s.key] = leg(tour.spots[k - 1], s, pace)
+            usual[s.key] = min([*run["plain"].get(s.key, ()), tour.each_s[k] * slow][:2])
+        due = {s.key: (0., 0.) if self._shut(s) else (plan.due(i), plan.wanted(s)) for i, s in enumerate(plan.spots)}
+        if not any(special for special, _ in due.values()):  # 都不出特殊奇波的，照只数
+            due = {key: (kills, kills) for key, (_, kills) in due.items()}
+        stay = {key: max(0., usual[key] - came[key]) for key in usual}
+
+        def busy(going):
+            """少了一处，它后面那处就得从前一处过去：路上照估计的差几秒补上。"""
+            order = [s for s in plan.spots if s.key in going]
+            return sum(usual[s.key] + leg(before, s, pace) - came[s.key] for before, s in zip((order[-1], *order[:-1]), order))
+
+        # 每一处从走开那一刻起算重生：在哪处待得最久，一圈就至少比十分钟长多久，不去它就不用等那么久。真的没有那么长的（先倒的先出来，到了就看得见），照上一圈量到的往回扣
+        now = [s.key for s in self.tour.spots]
+        early = max(0., plan.lap + max(stay[key] for key in now) - (run["whole"] or busy(now)))
+        turn = lambda going: plan.lap + max(0., max(stay[key] for key in going) - early)
+
+        def rate(going):
+            time = max(1., turn(going), busy(going))
+            return tuple(sum(due[key][k] for key in going) / time for k in (0, 1))
+
+        return rate, lambda going: busy(going) < turn(going), usual
+
+    def _full(self, going):
+        """比开头少了不止 LESS 处的，把划算的补回来，补到只差这么多（主人 2026-12-30：「最多减 3 处」）。今天去不了的也算少了的。返回补了哪几处。"""
+        away, blank, back = self.run["away"], self.run["blank"], []
+        shut, rate = {s.key for s in self.plan.spots if self._shut(s)}, self._rates()[0]
+        least = len(self.plan.spots) - len(self.plan.later) - LESS
+        while len(going - shut) < least and (rest := [s.key for s in self.plan.spots if s.key not in going and s.key not in shut]):
+            back.append(max(rest, key=lambda key: (blank.get(key, 0) < BLANK_LAPS, rate(going | {key})[0])))          # 老是白跑的，没有别的了才拿它凑
+            going.add(back[-1])
+            away.pop(back[-1], None)
+        return back
 
     def _lap(self):
-        """转完一圈，照实测看忙了多久。超过十分钟，先打的那几处早就重生了、白站着：下一圈起先不去最不划算的一处，一处不够就再减，每一系至少留一处。快了，就把放下的加回来一处；没打成就走了的那几处照平常该花的算，不当成快。"""
-        spots, out, took, limit = [*self.tour.spots], self.run["out"], self.run["took"], self.plan.lap
+        """转完一圈，看下一圈去哪几处每小时打得最多（hunt.md「哪几处先不去」）。少去一处真能多打 WORTH 倍才先不去，一圈最多减一处，任何时候最多比开头少 LESS 处，过 LOOK_LAPS 圈再去试一次；
+        加回来用同一把尺子，站着等过的一直加到不用等。连着 BLANK_LAPS 圈一只都没打到的，不用站着等的时候先放下，也是过几圈再去看。"""
+        run, plan, spots, took = self.run, self.plan, self.tour.spots, self.run["took"]
         lap = sum((took.get(s.key) or [guess])[0] for s, guess in zip(spots, self.tour.each_s))         # 一处一处加，不看这一圈从哪里数起：断了再开，可能从别处排起，还没去过的先照估计
-        first = 0. if self.run["last"] else leg(spots[-1], spots[0], self.plan.pace)              # 头一圈少了从最后一处回到头一处的那一程，照估计补上
-        lap, usual = lap + first, self.run["usual"]
-        full = lap + sum(max(0., usual[s.key] - took[s.key][0] - first * (s is spots[0])) for s in spots if s.key in usual)      # 没打成的几处要是都打了，这一圈该忙多久
-        pace = (full if lap <= limit else lap) / max(1., self.tour.busy_s)
-        for key in out:                                      # 没去的量不到：照这一圈比上一圈快了慢了多少折算
-            took[key] = [seconds * pace / self.run["pace"] for seconds in took.get(key, ())]
-            if key in usual:
-                usual[key] *= pace / self.run["pace"]
-        self.run.update(lap=0., last=lap, size=len(spots))
-        due = {s.key: self.plan.due(i) for i, s in enumerate(self.plan.spots)}
-        gain, less, after = (lambda s, seconds: due[s.key] / max(1., seconds)), [], lap
-        recent = lambda s: (took.get(s.key) or [0.])[0]      # 断了再开，这一圈可能从别处排起：有几处还没去过
-        while after > limit and (spare := [s for s in spots if len(spots) > 1 and all(any(line.at(o) for o in spots if o is not s and not self._shut(o)) for line in self.plan.lines if line.at(s))]):
-            less.append(min(spare, key=lambda s: gain(s, recent(s))))
-            spots.remove(less[-1])
-            after -= recent(less[-1])
-        called = lambda some: "、".join(f"{s.site}「{s.name}」" for s in some)
+        lap += 0. if run["last"] else leg(spots[-1], spots[0], plan.pace)              # 头一圈少了从最后一处回到头一处的那一程，照估计补上
+        begun, waited = run["last"] is not None, run["wait"]
+        run.update(lap=0., last=lap, size=len(spots), wait=0., whole=lap + waited if waited > STOOD_S else 0.)
+        rate, waits, usual = self._rates()
+        away, blank, named = run["away"], run["blank"], {s.key: s for s in plan.spots}
+        going, shut = {s.key for s in spots}, {key for key, s in named.items() if self._shut(s)}
+        called = lambda keys: "、".join(f"{named[key].site}「{named[key].name}」" for key in keys)
+        again, look = [], []
+        for key in [key for key in named if key in away]:
+            away[key] -= 1
+            if away[key] <= 0:                               # 放下几圈了，再去一次
+                del away[key]
+                (look if blank.get(key, 0) >= BLANK_LAPS else again).append(key)
+                blank[key] = min(blank.get(key, 0), BLANK_LAPS - 1)          # 还是一只没有的，转完马上又放下
+        going |= {*again, *look}
+        more, fill = [], self._full(going)
+        room = lambda: len(going - shut) > len(plan.spots) - len(plan.later) - LESS
+        spare = lambda key: key not in shut and len(going) > 1 and all(any(line.at(named[k]) for k in going - {key} - shut) for line in plan.lines if line.at(named[key]))          # 不去它也行：它那几系，今天另外还有别处去得了
+        better = lambda: max(((rate(going | {key})[0], -i, key) for i, key in enumerate(named) if key not in going | shut and blank.get(key, 0) < BLANK_LAPS), default=(0., 0, ""))
+        dead = next((key for key in named if key in going and blank.get(key, 0) >= BLANK_LAPS and spare(key)), None) if not waits(going) else None          # 反正要站着等的，去看一眼不亏
+        if dead and not room() and better()[2]:              # 已经不能再少了：拿放下的换它
+            more.append(better()[2])
+            going.add(more[-1])
+        less = dead if dead and room() else None
         if less:
-            out += [s.key for s in less]
-            pace = after / max(1., self.plan.without(out).busy_s)         # 慢在放下的那几处的，不能算成处处都慢
-            self._say(f"这一圈忙了 {clock(lap)}，超过了 {clock(limit)}，先打的那几处早就重生了。从下一圈起先不去{called(less)}：花的时间里数{'它们' if less[1:] else '它'}最不划算")
-        elif out and lap <= limit:
-            busy = self.plan.without(out).busy_s
-            more = lambda key: self.plan.without([one for one in out if one != key]).busy_s - busy
-            known = lambda key: [usual[key], *took[key][1:]] if key in usual else took[key]
-            again = {key: min([*known(key), more(key) * pace][:2]) for key in out}             # 两回里快的那回，只去过一回的另一回照估计：只撞上过一回追着不放的，不能就此再也不去
-            back, ahead = [], full
-            for _ in range(3 if full <= .7 * limit else 1):         # 一圈加一处，加进来的要真去过才知道快慢；早早就打完、站着等重生的，一回加到三处；留一点余地，免得一圈加、一圈丢
-                best = max((s for s in self.plan.spots if s.key in out), key=lambda s: gain(s, again[s.key]), default=None)
-                if best is None or ahead + again[best.key] > .95 * limit:
-                    break
-                ahead += again[best.key]
-                back.append(best)
-                out.remove(best.key)
-            if back:
-                self._say(f"这一圈只忙了 {clock(lap)}，{called(back)}又排得进来了，下一圈接着去")
-        self.tour, self.run["pace"] = self.plan.without(out), max(.01, pace)
+            going.remove(less)
+            self._say(f"{called([less])}连着 {BLANK_LAPS} 圈一只都没打到，先不去，过几圈再去看一次")
+        while (one := better())[0] > rate(going)[0] * (1. + 1e-9):
+            more.append(one[2])
+            going.add(one[2])
+            if not waits(going):                             # 不用站着等了：还要不要再加，等量过这一圈再说
+                break
+        if again or look or more or fill:
+            self._say("下一圈" + "，".join([f"再去{called(again)}试一次"] * bool(again) + [f"再去{called(look)}看一眼，前几回一只都没打到"] * bool(look) + [f"加上{called(more)}，每小时打得更多"] * bool(more) + [f"加上{called(fill)}"] * bool(fill)))          # fill 是凑数的（今天有几处去不了），不见得打得更多
+        if begun and not less and not more and not fill and room() and (some := [key for key in named if key in going and spare(key) and key not in (*again, *look)]):          # 有别处要回来试的，也照样减：不然几处慢的轮着回来，每处都要多去几圈
+            was, gain = rate(going), lambda key: min(new / old for new, old in zip(rate(going - {key}), was) if old) if any(was) else 0.          # 特殊奇波、只数都得更多才减：只多一样的不算
+            less = max(some, key=gain)
+            if gain(less) > WORTH:
+                going.remove(less)
+                self._say(f"从下一圈起先不去{called([less])}：来回一趟要 {clock(usual[less])}，只打得到 {plan.wanted(named[less]):g} 只左右，这点时间去别处打得更多。过几圈再去试一次")
+            else:
+                less = None
+        if less:
+            away[less] = LOOK_LAPS
+        for key in more:
+            away.pop(key, None)
+        self._take(going)
+        known = [(run["plain"][s.key][0], guess) for s, guess in zip(self.tour.spots, self.tour.each_s) if run["plain"].get(s.key)]
+        if known:
+            run["pace"] = max(.01, sum(real for real, _ in known) / max(1., sum(guess for _, guess in known)))
+
+    def _take(self, going):
+        """下一圈就去这几处。"""
+        out = self.run["out"]
+        out[:] = [*(key for key in out if key not in going), *(s.key for s in self.plan.spots if s.key not in going and s.key not in out)]
+        self.tour = self.plan.without(out)
 
     def _closed(self):
         """这一处已经清完，正在甩掉追着的时候被打断了：接着来就从下一处开始，别在原地等它重生。"""
@@ -1932,7 +2009,8 @@ class HuntLoop:
         if how == "caught" and why is None:
             self._quietly(self.port.over, s.get("target") or "", s["place"])
         nothing = how == "gone" and not s["used"]            # 用过卡的，跑掉了也算处理完一只
-        shut = ("" if not self._barred(place) or why is not None and s["others"] else "，那一处今天都不去了" if why is None else
+        beside = any(dist(at[:2], place) <= NEAR_M for spot in self.plan.spots for at in (*spot.stands, (spot.x, spot.z)))          # 它离要打的几处都远的，哪一处都照打
+        shut = ("" if not self._barred(place) or why is not None and s["others"] or why is None and not beside else "，那一处今天都不去了" if why is None else
                 "。先前碰过的那只说不准还在不在，那一处今天都不去了" if not s["clean"] else "。旁边可能还有别的特殊奇波，那一处今天都不去了")
         self._say({"caught": f"抓到了一只{s['kind']}奇波", "lost": "没抓到，记下了", "left": "好，先不管它",
                    "gone": f"那只{s['kind']}奇波不在了" if nothing else f"没抓住，那只{s['kind']}奇波跑了，用掉 {s['used']} 张卡"}[how] + shut)
