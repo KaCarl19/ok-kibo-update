@@ -4,7 +4,8 @@
 ok 的「以管理员运行代理」又会变成 SYSTEM 身份连不上。所以由跑图/AI 操控任务通过 ok 代理把本脚本启动进子会话，
 本脚本自己申请管理员身份（UAC），再按任务的命令发键鼠。
 
-安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / hover / drag / card_page / launcher_click / launcher_off / release_all / quit；
+安全：只监听 127.0.0.1，随机口令；只有 ping / key_down / key_up / tap / move_relative / click / hover / drag / card_page / launcher_click / launcher_off / wake / release_all / quit；
+wake 是游戏画面在动、却一下按键都不理的时候用的：松一遍键，让最前面离开游戏一下再回来。只在后台桌面里，不点鼠标；用户自己的桌面上一律不做。
 card_page 仅在本连接已受限打开 G 时按序核对左栏，不接受任意鼠标位置、方向或滚动量。
 click / hover（只把鼠标停过去，不点）/ drag（拖动地图）只能在游戏窗口客户区内（按 0–1 比例坐标，助手自己找游戏窗口换算）；不能输入文字或启动程序。连接断开、或有键按着但 2 秒没收到命令，就松开所有键。
 只由勾选了「我已了解键鼠模拟的封号风险」的任务启动（见 CLAUDE.md 安全分层）。
@@ -38,8 +39,10 @@ MAX_TAP = 1.8
 TAP_SLACK = .15
 IDLE_EXIT = 600.0       # 没有任何连接多久后自己退出
 FIRST_CONNECT = 60.0    # 启动后多久没人连就退出
-COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "hover", "drag", "card_page", "launcher_click", "launcher_off", "release_all", "quit"}
-VERSION = 15  # 能把鼠标停在一处不点：家园里看奇波的卡用；帮着关启动器。第 14 版有过两种，各只会其中一样。第 13 版起按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
+COMMANDS = {"ping", "key_down", "key_up", "tap", "move_relative", "click", "hover", "drag", "card_page", "launcher_click", "launcher_off", "wake", "release_all", "quit"}
+ALT_S = .4, .15          # 按住 Alt 露出鼠标：按下多久再点、点完多久再松
+WAKE_S, WAKE_MOST_S = .35, .7       # wake：最前面离开游戏多久；请一次最前面最多等多久。加起来不到两秒：主程序三秒等不到回话，就当助手断了
+VERSION = 17  # 会请不理按键的游戏重新接一回（wake）。第 16 版起点一下可以带着 Alt：大世界里露出鼠标用。第 15 版起能把鼠标停在一处不点：家园里看奇波的卡用；帮着关启动器。第 14 版有过两种，各只会其中一样。第 13 版起按真实像素看窗口。第 12 版起点一下也可以带时限，晚了就不点：关头一次抓到的介绍页用。第 11 版起认得「~」，按下可以带时限：投星结卡用
 GAME_CLASS = "UnityWndClass"
 
 WALK_TAP_KEYS = {"w", "s"}
@@ -56,6 +59,7 @@ VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
 EXTENDED = {0x26, 0x28, 0x25, 0x27}
 BUTTONS = {"mouse_left": 0x01, "mouse_right": 0x02, "mouse_middle": 0x04}               # 战斗用，按在指针现在的位置
 BUTTON_EVENTS = {0x01: (0x0002, 0x0004), 0x02: (0x0008, 0x0010), 0x04: (0x0020, 0x0040)}     # 虚拟键码 → (按下, 松开)
+MODS = {"alt": 0x12, "ctrl": 0x11, "shift": 0x10, "win": 0x5B, "right_win": 0x5C}        # 按着哪个，游戏就可能不理别的键
 
 
 def vk_code(key) -> int:
@@ -213,6 +217,89 @@ class SendInputBackend:
             return f"。挡在上面的是「{psutil.Process(pid).name()}」的窗口"
         except (psutil.Error, win32gui.error, OverflowError):
             return ""
+
+    def _seen(self, hwnd) -> dict:
+        """游戏不理按键的时候，Windows 这边看到的样子，只看不动：最前面是谁（只说窗口种类和程序名，不读标题），
+        Windows 当不当游戏没反应，它收不收输入、键盘焦点在不在它身上，哪些键正按着。"""
+        import ctypes
+        import psutil
+        import win32gui
+        from ctypes import wintypes
+
+        class Threads(ctypes.Structure):
+            _fields_ = (("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                        *((name, wintypes.HWND) for name in ("hwndActive", "hwndFocus", "hwndCapture", "hwndMenuOwner", "hwndMoveSize", "hwndCaret")),
+                        ("rcCaret", wintypes.RECT))
+        u, front, pid = self.user32, self.user32.GetForegroundWindow(), wintypes.DWORD()
+        seen = {"front": "game" if front == hwnd else "other" if front else "none", "hung": bool(u.IsHungAppWindow(hwnd)), "enabled": bool(u.IsWindowEnabled(hwnd)),
+                "keys": [name for name, vk in {**MODS, **BUTTONS, **{name: vk for name, vk in VK.items() if name not in ("lshift", "escape", "return")},
+                                               **{chr(vk).lower(): vk for vk in (*range(0x30, 0x3A), *range(0x41, 0x5B))}}.items() if u.GetAsyncKeyState(vk) & 0x8000]}
+        info = Threads(ctypes.sizeof(Threads))
+        seen["focus"] = u.GetGUIThreadInfo(u.GetWindowThreadProcessId(hwnd, None), ctypes.byref(info)) != 0 and info.hwndFocus == hwnd
+        if seen["front"] == "other":
+            seen["front_class"] = seen["front_exe"] = ""
+            with suppress(Exception):               # 问的工夫里那个窗口可能没了：pywintypes.error 不是 OSError，漏出去这条连接就断了
+                seen["front_class"] = str(win32gui.GetClassName(front))[:60]
+                u.GetWindowThreadProcessId(front, ctypes.byref(pid))
+                seen["front_exe"] = psutil.Process(pid.value).name()
+        return seen
+
+    def _raise(self, hwnd) -> bool:
+        """让这个窗口到最前面。Windows 只让刚有过输入的程序换最前面的：头一回不肯，就和框架请游戏回来时一样，点一下 Alt。"""
+        u, until, asked = self.user32, time.monotonic() + WAKE_MOST_S, False
+        while u.GetForegroundWindow() != hwnd:
+            if time.monotonic() >= until:
+                return False
+            u.SetForegroundWindow(hwnd)
+            time.sleep(.05)
+            if not asked and u.GetForegroundWindow() != hwnd:
+                asked = True
+                try:
+                    self.key(0x12, True)
+                finally:
+                    self.key(0x12, False)
+        return True
+
+    def wake(self, session) -> dict:
+        """后台桌面里的游戏画面在动、按键却一下都不理：把用到的键全松一遍，再让最前面离开它一下（换到自己开的 1×1 小窗）、马上回来。
+        电脑卡住的时候，Windows 会拿一个替身盖住游戏，松键、「你又在最前面了」这些话可能丢了，它就一直当自己不在前面、或者还按着什么。
+        不点鼠标，除了 _raise 里那一下 Alt 不按任何键。session 是主程序认的后台桌面，和自己待的对不上、是用户坐着的那个桌面，都不做。
+        返回动手以前看到的样子，加上 left（离开过没有）、back（回来没有）。"""
+        import ctypes
+        import win32gui
+        ours = _session_id()
+        if ours is None or ours != session or ours == int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()):
+            raise ValueError("不在后台桌面里，没有动")
+        hwnd = self._window()
+        seen = {**self._seen(hwnd), "left": False}
+        if not seen["hung"]:                        # 真没反应的，换了也收不到
+            self._lift()
+            mine = 0
+            try:
+                mine = win32gui.CreateWindowEx(0x80, "STATIC", "", 0x80000000, 0, 0, 1, 1, 0, 0, 0, None)        # 工具窗、没有边框，任务栏上不出现
+                win32gui.ShowWindow(mine, 4)        # 露出来，先不抢
+                left, until = self._raise(mine), time.monotonic() + WAKE_S
+                while left and time.monotonic() < until:
+                    win32gui.PumpWaitingMessages()
+                    time.sleep(.05)
+                seen["left"] = left
+            except Exception as error:              # pywintypes.error 不是 OSError
+                seen["why"] = type(error).__name__
+            finally:
+                self._raise(hwnd)                   # 先请游戏回来再收小窗：反过来的话，最前面会空一下、或者轮到别的窗口
+                if mine:
+                    with suppress(Exception):
+                        win32gui.DestroyWindow(mine)
+            self._lift()                            # 刚才那一眼里按着的，这回是送到游戏手里松的
+        return {**seen, "back": self.user32.GetForegroundWindow() == hwnd}
+
+    def _lift(self):
+        """用到的键都补松一遍，不管按没按着。鼠标键、Win 键只松真按着的：没按着却来一个松开，说不准别人当成什么。"""
+        for vk in {*VK.values(), *range(0x30, 0x3A), *range(0x41, 0x5B)}:
+            self.key(vk, False)
+        for vk in (*BUTTONS.values(), MODS["win"], MODS["right_win"]):
+            if self.user32.GetAsyncKeyState(vk) & 0x8000:
+                self.key(vk, False)
 
     def guard_window(self, expected_window):
         return self._game_point(0., 0., expected_window)
@@ -522,6 +609,9 @@ class OwnBackend(SendInputBackend):
             self.away = True
             raise ValueError("游戏不在最前面，没有按")
 
+    def wake(self, session=None):
+        raise ValueError("你自己的桌面上，不换最前面的窗口")
+
     def key(self, vk, down):
         if down:
             if vk in BUTTON_EVENTS:
@@ -562,6 +652,53 @@ def his_keys() -> bool:
     import ctypes
     ask = ctypes.WinDLL("user32").GetAsyncKeyState
     return any(ask(key) & 0x8000 for key in OwnBackend.HIS)
+
+
+def his_turn(own: bool, within: float = 10.) -> bool:
+    """软件停着手的时候，他是不是正自己操作着游戏：最近这么久碰过鼠标键盘，或者手柄正推着、按着，最前面的又是游戏（own，自己的桌面），或者是我们自己的窗口（后台桌面在里头显示）。只读，不按键。
+    自己的桌面上，软件自己按的键也算进「最近一次输入」：within 只到松手以后（HuntPort.his_turn）。读不出来的当成是：不和他抢。手柄不进 Windows 的「最近一次输入」，要另外问；PS 手柄读不到（pads.py）。"""
+    return _front(own) and (_touched_s() <= within or _on_pad())
+
+
+def _on_pad(look_s=.6):
+    """手柄是不是正拿在手里：连着看这么久，中间按过一下、推过一半以上都算。只看一眼的话，正好落在两下之间就当成没人。没接手柄的一眼就回。"""
+    import time
+    from src.kibo import pads
+    until = time.monotonic() + look_s
+    try:
+        while now := pads.sticks():
+            if any(one.pressed or one.tilt > 2 * pads.DEAD for one in now.values()):          # 摇杆歪着回不到正中的，到不了一半
+                return True
+            if time.monotonic() >= until:
+                break
+            time.sleep(.03)
+    except (OSError, AttributeError):
+        pass
+    return False
+
+
+def _touched_s() -> float:
+    """鼠标键盘最近一次有动静，到现在几秒。读不出来是 0。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class LastInput(ctypes.Structure):
+        _fields_ = (("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD))
+    record = LastInput(ctypes.sizeof(LastInput), 0)
+    if not ctypes.WinDLL("user32").GetLastInputInfo(ctypes.byref(record)):
+        return 0.
+    return (ctypes.WinDLL("kernel32").GetTickCount() - record.dwTime & 0xFFFFFFFF) / 1000.
+
+
+def _front(own) -> bool:
+    import ctypes
+    import os
+    from ctypes import wintypes
+    user32, owner = ctypes.WinDLL("user32"), wintypes.DWORD()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(owner))
+    return own or owner.value == os.getpid()
 
 
 def _valid_duration(seconds):
@@ -721,6 +858,18 @@ class InputServer:
             if cmd == "release_all":
                 self._release_all()
                 return {"error": "松键失败"} if self.held else {"ok": True}
+            if cmd == "wake":
+                if set(msg) != {"cmd", "session"} or type(msg["session"]) is not int:
+                    return {"error": "请求无效"}
+                self._release_all()
+                if self.held:
+                    return {"error": "松键失败"}
+                try:
+                    return {"ok": True, **self.backend.wake(msg["session"])}
+                except (ValueError, OSError) as error:
+                    return {"error": str(error)}
+                finally:
+                    self.last = self._now()
             if cmd == "quit":
                 self._release_all()
                 if self.held:
@@ -790,6 +939,8 @@ class InputServer:
                     if not _valid_launcher_expiry(msg["expires"]):
                         return {"ok": True, "late": True}
                     binding["expires"] = msg["expires"]
+                if msg.get("alt") is True:
+                    return self._alt_click(nx, ny, binding)
                 try:
                     self.backend.click(nx, ny, **binding)
                 except TooLate:
@@ -857,6 +1008,29 @@ class InputServer:
                         self.card_step = (connection, tuple(window), "card_hover", record["end"], None)
             return reply
         return {"ok": True}
+
+    def _alt_click(self, nx, ny, binding) -> dict:
+        """大世界里鼠标是锁着的，直接点就是挥一刀：按住 Alt 露出来，点一下，再松开。在锁里一口气做完：看守不会等到一半把 Alt 松了，
+        别的命令也插不进来。松不开的留给看守接着松。"""
+        if self.held or self.taps:
+            return {"error": "别的键还按着，没有点"}
+        vk, sleep, reply = vk_code("alt"), getattr(self, "sleep", time.sleep), {"ok": True}
+        if "expires" in binding:
+            binding["expires"] += ALT_S[0]                      # 时限说的是那张画面，等鼠标露出来的这一下不算
+        self.held.add(vk)
+        try:
+            self.backend.key(vk, True)
+            sleep(ALT_S[0])
+            self.backend.click(nx, ny, **binding)
+            sleep(ALT_S[1])
+        except TooLate:
+            reply = {"ok": True, "late": True}
+        except Exception as e:
+            reply = {"error": str(e)}
+        finally:
+            self._release_key(vk)
+            self.last = self._now()
+        return {"error": "松键失败"} if vk in self.held else reply
 
     def _now(self):  # 读时钟：出异常、不是数字或不是有限值时返回 None，不拿它去算时长
         try:
@@ -1480,6 +1654,7 @@ class ChildInputClient:
     def _exchange(self, cmd, kwargs):
         safe = cmd in ("ping", "key_up", "release_all")        # 只有查询和释放可安全重发
         key = kwargs.get("key") if cmd in ("key_down", "tap") else "mouse_left" if cmd in ("click", "drag") else None
+        alt = "alt" if cmd == "click" and kwargs.get("alt") else None         # 助手按着 Alt 点的，点到一半它没了，Alt 也得有人松
         if self.lost and not safe:
             raise ChildInputLost("和子会话输入助手的连接断开了")
         for attempt in range(1 if self.lost else 0, 2):       # 早就断了的，只试一次就够
@@ -1491,8 +1666,8 @@ class ChildInputClient:
                     self._connect()
                 elif not safe and self._hung_up():
                     raise ConnectionError("助手断开")
-                if key:
-                    self._down.setdefault(key, time.monotonic())
+                for one in filter(None, (key, alt)):
+                    self._down.setdefault(one, time.monotonic())
                 sent = True
                 reply = self._roundtrip({"cmd": cmd, **kwargs})
                 break
@@ -1512,7 +1687,8 @@ class ChildInputClient:
             if not self.lost:                # 断过的：现在这个可能是新起的，它没按过的键它不松
                 self._down.clear()
         elif cmd != "key_down" or reply.get("late"):
-            self._down.pop(kwargs.get("key") if cmd == "key_up" else key, None)
+            for one in (kwargs.get("key") if cmd == "key_up" else key, alt):
+                self._down.pop(one, None)
         return reply
 
     def _hung_up(self):

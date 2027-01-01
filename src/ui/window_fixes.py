@@ -12,7 +12,7 @@ from tempfile import TemporaryFile
 from threading import Event, Thread, enumerate as threads, main_thread
 from time import monotonic
 
-from PySide6.QtCore import QObject, QTimer, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from ok import Logger
 
@@ -27,25 +27,48 @@ SWEEP_MS, FULL_S = 1000, 1800.          # 多久看一眼要不要收垃圾；�
 
 
 class _StopKey(QObject):
-    """框架在自己的线程里发停止键的信号，这个对象住在界面线程，收到后才真正去停。"""
+    """停止键、暂停键的信号都从顶栏自己的线程里发，这个对象住在界面线程，收到后才真正去做。"""
+    pause_requested = Signal()
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.pause_requested.connect(self.paused)
 
     @Slot()
     def pressed(self):
-        from src.ui import actions
+        from src.ui import actions, hotkeys
         names = [getattr(task, "name", "") for task in actions.stop_all()]
         logger.info("按了停止键：" + ("停止 " + "、".join(names) if names else "没有在做的事"))
+        if not names:                                      # 有事在做就是真的要停。没有的，正好有个框在等他选键，就当是选它
+            hotkeys.offer(hotkeys.key(hotkeys.STOP))
+
+    @Slot()
+    def paused(self):
+        from src.ui import actions, hotkeys
+        if hotkeys.offer(hotkeys.key(hotkeys.PAUSE)):
+            return
+        said, window = actions.press_pause(), self.parent()
+        logger.info("按了暂停键" + (f"：{said}" if said else ""))
+        if (shell := getattr(window, "_kibo_shell", None)) is not None:
+            shell.pause_heard(said)
+        elif said:
+            from ok.ui.qt.kit.feedback import show_toast
+            show_toast(window, said, duration=8000)
 
 
 def stop_key(window) -> None:
-    """F9（设置里能换）只管停止，主人 2026-12-22 定。以前是暂停：暂停不松开前进键，角色会自己往前飞。没在跑时按了什么都不做。"""
+    """F9（设置里能换）只管停止，主人 2026-12-22 定。以前是暂停：暂停不松开前进键，角色会自己往前飞。没在跑时按了什么都不做。
+    暂停、接着跑另有一个键（主人 2026-12-29），约定见 docs/spec/hotkeys.md。"""
     bar = window.run_bar
     window._kibo_stop_key = key = _StopKey(window)
     bar.toggle_requested.disconnect(bar.toggle_executor)
     bar.toggle_requested.connect(key.pressed)
+    bar._kibo_pause = key.pause_requested.emit
 
 
 def calm_run_bar(window) -> None:
     """顶栏的「启动」和首页的「开始跑图」长得像、结果不一样，平时藏起来。正在开游戏时留「取消」，任务被暂停时留「继续」。"""
+    from src.ui import hotkeys
     bar, refresh = window.run_bar, window.run_bar.refresh
 
     def calm():
@@ -55,7 +78,7 @@ def calm_run_bar(window) -> None:
         bar.executor_button.setVisible(resume or button == "cancel")
         if resume:
             bar.executor_button.setText("继续")
-        bar.executor_button.set_hint("")
+        bar.executor_button.set_hint(hotkeys.usable(bar, hotkeys.PAUSE) if resume else "")
         bar.cancel_task_button.setToolTip(f"停止（{key}）" if key else "停止")
 
     for signal in (bar.timer.timeout, bar.popover.changed):

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
@@ -13,6 +14,7 @@ from ok.ui.qt.kit import buttons as kit
 from ok.ui.qt.kit.theme import set_style_property, theme
 
 from src.ui import look
+from src.ui.line_breaks import WrappedLabel
 from src.ui.texts import TEXTS, t
 
 WORDS = {}                  # 话都在 src/ui/texts.py。哪一步多出来、还没来得及放过去的话先写在这里，写法和那边一样
@@ -109,7 +111,7 @@ class Link(QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
 
-class Text(QLabel):
+class Text(WrappedLabel):
     """一行或几行字。face 是 look.FONTS 里的大小，ink 是 look.COLORS 里的颜色。换主题时由所在那一块统一换。
     能换行的，一行最多 look.LINE_CHARS 个字，地方再宽也不拉长。"""
 
@@ -171,7 +173,12 @@ class Feed:
     advanced: bool = False
     tested: object = None              # 和测过的样子比出来什么，p_tested.Told。正在跑、还没准备好的是 None
     guide: tuple = ()                  # 新手清单那四件，newbie.Item
+    chain: object = None               # 挂机单子现在怎样，chain_run.Now。没装上的是 None
     map: tuple | None = None           # 摆在旁边的那张地图现在画着什么，MapTab.shown()。眼前没有的是 None
+
+
+# 登记表的构造函数一直不带参数。只把这一块的外壳交给相应的类，里面套的别的块、旧页面照旧。
+_building = ContextVar("building_panel", default=None)
 
 
 class Body(QWidget):
@@ -184,7 +191,11 @@ class Body(QWidget):
     gives = 0                          # 里面有多高是让得出来的，比如剩多少地方画多大的截图。算小窗最矮多高时不算它
 
     def __init__(self):
-        super().__init__()
+        shell = _building.get()
+        parent = shell if shell is not None and type(self) is shell.spec.make else None
+        super().__init__(parent)
+        if parent is not None:
+            self.hide()                   # 到 put 才露面。此时还不知道它是留在台面，还是要去小窗
         self._seen = self.NEVER
         theme.changed.connect(self.paint_style)
 

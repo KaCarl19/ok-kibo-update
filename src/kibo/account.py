@@ -29,7 +29,7 @@ from src.kibo.records import BEIJING, RecordBook, game_day
 USER = Path(__file__).resolve().parents[2] / "user_data"
 # user_data 里跟着号走的，另外还有 *_read/。截图（kibo_screenshots、catches）不挪：名字各不相同，只有各自的记录会指到它
 MINE = frozenset(("kibo_marks.json", "kibo_records.jsonl", "kibo_verified.jsonl", "eggs.json", "outfit.json", "chests.json", "world_chests.json", "world_chests.json.bak", "map_sweep.json",
-                  "battle_roster.json", "hunt_state.json", "capture_log.jsonl", "swept", "petbox", "growth", "home", "fights", "captures"))
+                  "battle_roster.json", "hunt_state.json", "farm_tally.json", "capture_log.jsonl", "swept", "petbox", "growth", "home", "fights", "captures"))
 TIME, SHOWN = "%Y-%m-%d %H:%M:%S", 8       # 每趟的记录里只写编号的前几位
 COST = 2 ** 14                             # 算一次编号约 50 毫秒。号码只有十来位数字，算得快就能一个个试出来
 KNOWN, NEW = 2, 4                          # 连着几眼都是同一个号才算：见过的、没见过的
@@ -534,16 +534,31 @@ class Keeper:
                     sleep(.5)
             return self.book.tag
 
-    def claim(self, old: str) -> None:
-        """「这就是以前那个号」，见 Accounts.claim。没接上抛 Stuck，那句话直接给用户看。在界面线程里叫。"""
+    def claim(self, old: str, asked: str) -> None:
+        """「这就是以前那个号」，见 Accounts.claim。没接上抛 Stuck，那句话直接给用户看。在界面线程里叫。
+        asked 是问他的时候开着哪个号（proven()）。合了就分不开：现在真认出来的不是它的，不接。认不出来、当没换的也不算认准。"""
         if not self._turn.acquire(blocking=False):          # 这会儿正在认。不能等：认准了要排到界面线程来换，两边会互相等
             raise Busy("正在认是哪个号，过几秒再点一次")
         try:
-            if not self.sure or not self.book.now:
+            if not self.sure or not self.proven:
                 raise Busy("还没认准现在开着的是哪个号，进到游戏里等几秒再点")
+            if not self.proven[:SHOWN] == asked == self.book.tag:
+                raise Busy("问的时候开着的是另一个号，不算了。看清楚现在是哪个号，再点一次")
             self.book.claim(old)
         except OSError as error:
             raise Busy("记录存不下来，看看硬盘是不是满了") from error
+        finally:
+            self._turn.release()
+
+    def again(self) -> bool:
+        """站在大世界里满一分钟都认不出来、当没换放过去了的，再认一遍：不叫它，人不离开大世界就一直不看了。认准了的不动。
+        返回假是这会儿正忙着认，过一会儿再叫。在界面线程里叫，不等：认准了要排到界面线程来换。"""
+        if not self._turn.acquire(blocking=False):
+            return False
+        try:
+            if self.sure and not self.proven and self._again is None:
+                self._doubt()
+            return True
         finally:
             self._turn.release()
 
@@ -637,6 +652,44 @@ class Keeper:
 
 
 _keeper = None
+_meant = lambda: ""         # 正做着的挂机单子是给哪个号定的，几位编号；没有单子在做、还没有主的是空的
+_waived = lambda: False     # 认不出来的，他看过那句话、说就照现在这个做
+UNKNOWN = "认不出现在开着的是哪个号"          # 挂机单子照它知道是这一种，过一会儿再认
+
+
+def expect(whose, waived=lambda: False) -> None:
+    """whose() 见 _meant，waived() 见 _waived，每次开工以前现问。"""
+    global _meant, _waived
+    _meant, _waived = whose, waived
+
+
+def called(who: str) -> str:
+    """几位编号的那个号叫什么。只用过一个号的是空的，不用说。"""
+    book = at()
+    return next((book.title(one["id"]) for one in book.known if who and one["id"].startswith(who)), "") if len(book.known) > 1 else ""
+
+
+def other(who: str) -> str:
+    """给 who 定的事，现在还能不能做：认准了（认不准就看上次认准的）是另一个号，返回那个号的几位编号；还是它的、还没有主的、没人盯着号的是空的。"""
+    now = proven() or at().tag if _keeper is not None and who else who
+    return now if now != who else ""
+
+
+def look_again() -> bool:
+    """一直认不出、当没换放过去了的，重新认一遍。见 Keeper.again。"""
+    return _keeper.again() if _keeper is not None else True
+
+
+def _check(sleep) -> None:
+    """挂机单子开的工：认准了不是定它的那个号、怎么都认不出来，抛 Stuck，一下都不做。"""
+    if _keeper is None or not (who := _meant()):
+        return
+    if not proven():
+        _keeper.meet(sleep, again=True)
+    if now := other(who):
+        raise Stuck(f"挂机单子是给「{called(who) or '另一个号'}」定的，现在开着的是「{called(now) or '另一个号'}」，没有开始")
+    if not proven() and not _waived():
+        raise Stuck(f"{UNKNOWN}，挂机单子没有开始")
 
 
 def keep(keeper: Keeper) -> Keeper:
@@ -659,6 +712,7 @@ def entered(sleep=time.sleep) -> None:
         return
     if swept.flying() is None:
         _keeper.meet(sleep, again=True)
+        _check(sleep)
     else:
         _keeper.reentered()
 
@@ -670,4 +724,8 @@ def proven() -> str:
 
 def meet(sleep=time.sleep) -> str:
     """跑图、作业动手之前叫一声，见 Keeper.meet。没人盯着的时候（没有界面）照名单上写的。"""
-    return _keeper.meet(sleep) if _keeper is not None else at().tag
+    if _keeper is None:
+        return at().tag
+    tag = _keeper.meet(sleep)
+    _check(sleep)
+    return tag

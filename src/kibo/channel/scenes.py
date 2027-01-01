@@ -50,6 +50,16 @@ PAID = (*PAID_WORDS, "付费", "付款", "扣款", "金额", "订阅",
         "本期游记", "飞信订约", "签订", "概率公示", "限购")
 PAID_TITLES = ("商城", "观测", "星沙通路", "游记", "普罗米利亚游记", "星光商店", "星愿家私", "定向映照", "角色装扮", "奇波装扮", "星临者装扮",
                "主角时装")
+# 全队倒下的那一屏（真图 2026-12-31）。另一种标题写「BATTLE FAILED」，只在客户端预制体里见过；「复活」是客户端文字表里的叫法，画面上没见过
+FALLEN_TITLES = ("CHALLENGEFAILED", "BATTLEFAILED")
+FALLEN_SAYS = "通过以下途径提升队伍实力"
+FALLEN_WAYS = ("角色等级", "奇波等级", "星赐等级", "灵子等级")
+STAND_UP = ("复苏", "复活")
+STAND_UP_ZONE = (.38, .66, .62, .82)    # 按钮上的字在哪一块。真图在 (.492, .741)
+STAND_UP_BESIDE = (.12, .63, .88, .93)  # 按钮四周：四个图标的字在它上面（.598），左下角的编号在它下面。这一块里只许有按钮自己的字
+FALLEN_TITLE_ZONE = (.30, .18, .70, .38)        # 花体标题和底下那行装饰：这一块里长一点的零碎字母不算多出来的字
+FALLEN_ID_ZONE = (0., .93, .30, 1.)     # 左下角的编号、延迟
+FALLEN_ARROWS, FALLEN_ARROW_Y = (.292, .349, .416, .471, .540, .595, .663, .719), .529      # 四个图标两边的小箭头：识字库偶尔读成一个字（L、2、人）
 # 点了就收不回来、或者会把人弄出游戏的按钮。认不出的画面上有它们，连 Esc 都不按
 RISKY = ("脱离卡死", "恢复默认", "切换账号", "切换帐号", "退出登录", "返回登录", "注销", "退出游戏", "确认放生", "一键放生")
 PAID_HOT = ("支付", "付款", "扣款", "人脸", "指纹")     # 正在付钱或验证（LOGIN_HARD 也算）：连 Esc 都不按，免得搅了用户自己的操作
@@ -91,6 +101,14 @@ TIPS = ("闪亮的硬币可以在栗栗花或呱呱处换到好东西，快去�
         "只要广结善缘就能精进修为！小玉相信，终有一天自己能练成什么超厉害的绝招！",
         "源氏家训有言：「千日习练，万日臻善」。勤修苦练，必能夺下冠军！")
 # 左上角的标题（客户端 ui_top_bar 表），没有单独一行的页面都归「别的页面」。付费的在 PAID_TITLES
+ACTIVITY = ("日常活跃", "周常活跃")            # 活跃页上边的两个页签
+ACTIVITY_JA = ("日常活跃", "ウィークリー")      # 日服写「デイリー」「ウィークリー」。后一个别处也当「每周」用，不放进词表，只在这里对
+
+
+def activity(names):
+    """两个页签都在，就是活跃页。"""
+    return any(all(tab in names for tab in tabs) for tabs in (ACTIVITY, ACTIVITY_JA))
+
 OTHER_TITLES = ("活动", "奇波预览", "奇波喂食", "星赐信息", "装备强化", "灵子", "帮助目录", "任务", "玩家名片", "星临图志", "委托", "危机讨伐",
                 "自由劳作", "奇波对决", "奇波对决中心", "升级", "成就", "装备替换", "形象重塑", "星沙刻痕", "钓鱼", "家具商店", "帕米邮局",
                 "星烁锦标赛", "情境模式", "牧场管理", "赠礼", "星源之庭", "交易站", "宿舍入住", "宿舍管理", "灵子预览", "立牌制作", "祖赞卡之梯",
@@ -186,6 +204,7 @@ class Edge:
     every: float = 0.           # 大于 0：到达之前隔这么久再发一次。对话要一句一句按
     tries: int = 3              # 最多发几次：第一次加两次重试。只许点一次的写 1
     gate: str = ""              # 用户的哪个开关打开了才走（GATES）
+    check: str = ""             # 点以前整屏还要过一遍的检查（pages.CHECKS 里的名字）：按钮在哪、该不该点，都由它说
     auto: bool = True           # False：会改变人物位置或游戏状态，自动找路不走，只给专门的动作用
 
 
@@ -401,6 +420,10 @@ _ROWS = (
           back=_back(source=TODAY)),
     _page("hero", "角色页面", ("角色", "角色预览"), "C", ("read_roster",), seen="真图 4 张：详情、星赐、装备、定弦", back=_back(source=TODAY)),
     _page("team", "编队页面", ("编队", "快捷编队", "阵容编辑"), "L", (), ("启用编队", "快速编队", "预设编队"), seen="真图 1 张", back=_back(source=TODAY)),
+    # 弗利斯城里左上角那个圆钮点出来的。选哪一张、点「确认」都在 crowd.py
+    Scene("play_mode", "模式选择", f"请按 Esc 关掉模式选择，{AGAIN}",
+          (Mark(title=("模式选择",), every=("单人模式", "多人模式"), verified=True, source="真图 4 张（2026-12-30）：站着、飞着各切过来回"),), ("close_page",),
+          (_back(missing="在模式选择里按一次 Esc 前后各一张截图"),)),
     # 放生模式：点「放生」进去，右下角的叉退出来。没有写成边，要放生的走 petbox 那一套把关
     Scene("kibo_release", "奇波小屋的放生模式", f"请退出放生模式，再按 Esc 关掉奇波小屋，{AGAIN}",
           (Mark(title=("奇波小屋",), words=("快速选择", "确认放生", "已选"), need=2, verified=True, source="真图 1 张"),), ("tidy_warehouse", "close_page"),
@@ -417,6 +440,11 @@ _ROWS = (
           back=_back(source="2026-12-22 实机按过：从大世界打开的回大世界，从主菜单打开的回主菜单")),
     _page("mail", "邮箱", ("邮箱", "邮件"), "", ("read_mail_sightings",), ("删除已读", "删除邮件", "全部领取"), 2,
           "。规划写的是按 Y，但客户端设置表里 Y 现在是「星之旅录」，「邮箱」那一行已停用"),
+    # 活跃页左上角没有标题，两个页签在上边正中。里面写着「每日登录」「累计登录 5 天」，别当成停在登录画面
+    Scene("activity", "活跃页", f"请按 Esc 关掉活跃页，{AGAIN}",
+          (Mark(every=ACTIVITY, exact=True, verified=True, source="真图 3 张（2026-12-31）：日常、周常两页，按 Esc 回到了主菜单"),
+           Mark(every=ACTIVITY_JA, exact=True, verified=True, source="国服同一页真图，加上日服官方文字表")), ("close_page",),
+          (_back(source="2026-12-31 实机按过：从主菜单打开的回主菜单"),), where="游戏里开着一个页面"),
     replace(_page("other_page", "别的页面", OTHER_TITLES, "", ()), ask=f"请按 Esc 关掉它，{AGAIN}", where="游戏里开着一个页面"),
     # 正打着的时候也能开着。瞄着不能抓的，画面上会写「无法星结」这类话，所以不能见到「无法」「不可」就不认
     Scene("capture", "星结界面", f"请按 G 退出星结界面，{AGAIN}",
@@ -455,10 +483,13 @@ _ROWS = (
           (Mark(words=MODAL, zone=DIALOG_ZONE, verified=True, source="game_launcher"),), (),
           (Edge("world_walk", BACK, (ANY,), 5., ASK, missing="每一种提示框的整屏截图，核实过的才能放进白名单"),),
           where="游戏里弹出了一个要你自己点的提示框"),
-    Scene("defeated", "角色倒下的画面", "请自己点「复活」，回到大世界后再点继续。",
-          (Mark(words=("BATTLEFAILED", "通过以下途径提升队伍实力"), missing="角色倒下时的整屏截图", source="界面预制体 pageBattleFailed"),
-           Mark(words=("复活",), exact=True, hud=False, never=("背包", "料理", "药剂", "恢复"), missing="同上", source="客户端文字表 ui_hintFight_02")),
-          (), (Edge("loading", Button(("复活",)), ("loading", *WORLD), 60., tries=1, missing="点「复活」前后各一张截图，看要不要花道具"),),
+    Scene("defeated", "角色倒下的画面", "请自己点「复苏」，回到大世界后再点继续。",
+          (Mark(words=(*FALLEN_TITLES, FALLEN_SAYS), verified=True,
+                source="真图 1 张，2026-12-31 实机：标题 CHALLENGE FAILED，只有一颗「复苏」；另一种标题出自界面预制体 pageBattleFailed"),
+           Mark(words=("复活",), exact=True, hud=False, never=("背包", "料理", "药剂", "恢复"),
+                missing="写着「复活」的整屏截图：真图上写的是「复苏」", source="客户端文字表 ui_hintFight_02")),
+          (), (Edge("loading", Button(STAND_UP), ("loading", *WORLD), 20., verified=True, tries=2, check="复苏",
+                    source="2026-12-31 实机点过 1 次，前后都有图：四秒回到最近的传送点，不花东西"),),
           where="角色倒下了"),
     Scene("offline", "掉线或游戏没开", "请重新打开游戏进到大世界，再点继续。",
           (Mark(words=LOST, missing="断网时弹出的提示，整屏截图", source="KiboRouteTask.GAME_LOST_WORDS，客户端文字表 notice_network_*"),), (),

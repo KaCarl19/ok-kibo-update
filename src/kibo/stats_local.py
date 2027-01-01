@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from src.kibo import snap, swept
-from src.kibo.records import HUNT, KINDS, game_day, point_of
+from src.kibo.records import HUNT, KINDS, MIMIC, game_day, point_of
 
 UNNAMED = "没认出类型"
 ENOUGH = 5               # 出过、或者按表该出不到这么多只时，不下结论
@@ -43,7 +43,7 @@ def read(day, region, records, root=None, runs=None):
         seen[point] = min(state, seen.get(point, state))        # 每天换地方的奇波有好几处，都扫到才算扫到
     found, loose = {}, 0
     for record in records:
-        if record.region == region and game_day(record.time_bj) == day and record.source != HUNT:      # 反复打出来的不是每天刷出来的那批
+        if record.region == region and game_day(record.time_bj) == day and record.source not in (HUNT, MIMIC):      # 反复打出来的、宝箱里开出来的，不是每天刷出来的那批
             if point_of(record):
                 found.setdefault(point_of(record), set()).add(record.kind)
             else:

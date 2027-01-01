@@ -22,6 +22,8 @@ class FlightMountTests(unittest.TestCase):
 
 RIDE_KEYS = ((.250, "Space", .037), (.171, "Shift", .029), (.075, "E", .007))
 FOOT_KEYS = ((.342, "Shift", .029), (.256, "Q", .010), (.165, "E", .007), (.074, "R", .008))
+BARE_KEYS = ((.250, "Shift", .029), (.165, "E", .007), (.074, "R", .008))       # 没带奇波的一打起来，Q 那一格没了，Shift 往右挪一格
+TWO_KEYS = ((.160, "Space", .037), (.081, "Shift", .029))                       # 蝴蝶只有两格，往右靠
 
 
 def _draw_keycap(img, dx_h, label, text_w):
@@ -58,6 +60,17 @@ class MountTests(unittest.TestCase):
                     x, y = mount_crop(w, h)
                     self.assertEqual(detect_mount_state(riding[y:, x:], (w, h)), MountState(True))
                     self.assertEqual(detect_mount_state(walking[y:, x:], (w, h)), MountState(False))
+
+    def test_flight_hints_left_over_after_getting_off(self):
+        """下了坐骑，右边还留着「提升高度」「降低高度」那一列键帽：右下角是步行那一排的，算步行（2026-12-31 实机）。"""
+        for w, h in ((1280, 720), (1920, 1080), (2560, 1440)):
+            for keys, mounted in ((FOOT_KEYS, False), (BARE_KEYS, False), (RIDE_KEYS, True), (TWO_KEYS, True), ((), True)):
+                with self.subTest(size=(w, h), mounted=mounted, keys=keys):
+                    img, right = _canvas(w, h, keys), w - round(.036 * h)
+                    for i, fraction in enumerate((.061, .044, .020, .020, .020, .020)):
+                        top = round((.56 + i * .035) * h)
+                        img[top:top + round(.020 * h), right - round(fraction * h):right] = 245
+                    self.assertEqual(detect_mount_state(img), MountState(mounted))
 
     def test_unreadable_hud_returns_none(self):
         self.assertIsNone(detect_mount_state(None))

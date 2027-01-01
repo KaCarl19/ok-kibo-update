@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="format-detection" content="telephone=no">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>ok-kibo</title>
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/look.css">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<p id="boot">正在接上…</p>
+<noscript><p>这个浏览器关掉了脚本，换一个浏览器打开。</p></noscript>
+
+<main id="hello" hidden>
+  <img src="/icon.png" alt="" width="72" height="72">
+  <h1 id="hello-title"></h1>
+  <p id="hello-line"></p>
+  <p id="hello-said" class="said" role="status" hidden></p>
+  <div id="code-box" hidden>
+    <p id="code"></p>
+    <p id="code-line"></p>
+    <p id="code-left"></p>
+  </div>
+  <button id="pair" class="key primary"></button>
+  <p id="no-store" class="small" hidden></p>
+</main>
+
+<div id="live" hidden>
+  <header>
+    <span id="dot"></span>
+    <strong id="say"></strong>
+    <span id="net"></span>
+  </header>
+  <div id="gone" role="status" hidden><strong id="gone-title"></strong><p id="gone-line"></p></div>
+  <main>
+    <div id="tells"></div>
+    <section id="ask" class="card asking" hidden>
+      <h2 id="ask-title"></h2>
+      <p id="ask-text"></p>
+      <div id="ask-options"></div>
+      <p id="ask-why" class="pc" hidden></p>
+    </section>
+    <section id="now" class="card">
+      <h1 id="title"></h1>
+      <p id="line"></p>
+      <div id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden><div id="done"></div><span id="pct"></span></div>
+      <ol id="steps" hidden></ol>
+      <dl id="numbers"></dl>
+      <p id="recent" class="small"></p>
+    </section>
+    <section id="map-card" class="card">
+      <div class="head"><h2 id="map-title"></h2><span id="map-name" class="small"></span></div>
+      <div id="frame">
+        <canvas id="map"></canvas>
+        <p id="map-note" hidden></p>
+        <div id="map-keys"><button id="near" type="button">＋</button><button id="far" type="button">－</button><button id="me" type="button"></button></div>
+      </div>
+    </section>
+    <section id="finds-card" class="card">
+      <div class="head"><h2 id="finds-title"></h2><span id="finds-count" class="small"></span></div>
+      <ul id="finds"></ul>
+    </section>
+    <section id="hunt-card" class="card" hidden>
+      <h2 id="hunt-title"></h2>
+      <dl id="hunt"></dl>
+      <ul id="hunt-more" class="small"></ul>
+    </section>
+  </main>
+  <footer>
+    <p id="keys-why" class="pc" hidden></p>
+    <p id="plan" class="small" hidden></p>
+    <p id="desk" class="small" hidden></p>
+    <div id="keys"></div>
+  </footer>
+</div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

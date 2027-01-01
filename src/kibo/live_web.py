@@ -6,13 +6,13 @@ from threading import Lock
 
 import cv2
 
+from src.kibo import scan_range
 from src.kibo.kibo_marks import is_over
 from src.kibo.map_service import APMAP_DIR
 from src.kibo.live_debug import DebugImages, live, metrics
 from src.kibo.susu import icon_file
 from src.kibo.sweep_store import region_index
 from bsm.sweep import spawn_layer
-from bsm.explore import DEFAULT_SCAN_METERS
 from bsm.lan import LanServer
 from bsm.mapdata import REGIONS
 from bsm.regions import region_revision
@@ -47,6 +47,9 @@ class LiveFrame:
 
         with self.lock:
             now = time.monotonic()
+            wall = time.time()
+            if self.latest and self.latest[1] > wall:
+                self.latest = None            # 校时回拨后，不能用未来的时间挡住新图
             if now < self.next_check:
                 return self.latest
             self.next_check = now + 1
@@ -55,8 +58,8 @@ class LiveFrame:
                 return self.latest
             # next_frame 已持有完整客户区，即使 reset_scene 也保留最近一帧。
             stamp = executor._last_frame_time
-            frame = executor._last_frame
-            if time.time() - stamp > 1 and self.service.route_region is None and executor.current_task is None:
+            frame = executor._last_frame if stamp <= wall else None
+            if not 0 <= wall - stamp <= 1 and self.service.route_region is None and executor.current_task is None:
                 try:
                     if executor.can_capture():
                         frame = executor.method.get_frame()
@@ -162,7 +165,7 @@ class LiveWeb:
             state=self.service.status, read_only=True, live_frame=True, live_debug=True, trail=self.trail, map_ready=region in self.maps,
             tiles=self.server.tile_revision, icons=self.server.icon_revision, game_icons=False,
             region_layers=[True, True, True], region_revision=region_revision(), m_per_px=scale,
-            scan_radius_px=DEFAULT_SCAN_METERS / scale if scale else None,
+            scan_radius_px=scan_range.metres() / scale if scale else None,
             no_go={r: self.service.no_go(r) for r in REGIONS},
             regions=REGIONS, available_maps=list(self.maps), scales=METERS_PER_PIXEL,
             all_marks=marks, special_kibo=[{k:v for k,v in m.items() if k != "region"}

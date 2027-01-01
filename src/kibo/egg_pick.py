@@ -15,6 +15,7 @@ REACH_M = 1.2            # 照定位飞到这么近就低头看图标
 HIGH_M, BAND_M = 12., 9.     # 比蛋高这么多再低头看：往前飞的时候会往下扎，要留地方；高出这个数再加 BAND_M 以内都行
 STEPS, LOST = 24, 8      # 最多走几步；连着几次认不出位置就算了
 CALM_S = .7              # 走一步、转一下以后，等人停稳、位置跟上
+TURNED_S = .15           # 停着只转了镜头、人没挪，下一步又是往前的，等这么久就走：低头对准那几步一直是转完马上按前进
 TRUST_M = 2.5            # 走出这么远，走的方向就是镜头的方向，比小地图箭头准
 HOLD_S = 1.6             # 前进一次最多按这么久：按满两三秒，游戏会自己一直往前跑
 STUCK_SHARE, OVER_M, CLIMBS = .3, 6., 3      # 只走了该走的三成：前面有东西，升这么多再走；最多升几次
@@ -134,7 +135,7 @@ def _over(port, spot, height, scale, high=HIGH_M, band=BAND_M):
     """照定位飞到大约正上方，比蛋高十几米（high 到 high 加 band）。返回镜头朝哪，不知道是 None。"""
     port.sleep(CALM_S)                                      # 刚飞到，还在往前滑
     way, yaw = Approach(spot, height + high, scale, port.seconds, REACH_M, band), port.yaw()
-    last, lost, climbs, roofs = None, 0, 0, 0               # last：上一步往前走之前在哪、该走多远
+    last, lost, climbs, roofs, short = None, 0, 0, 0, False         # last：上一步往前走之前在哪、该走多远；short：刚转完镜头，还没等满
     port.gave_up()                                          # 路上留下的不算
     for _ in range(STEPS):
         at = port.where()
@@ -161,6 +162,9 @@ def _over(port, spot, height, scale, high=HIGH_M, band=BAND_M):
             what, much = "forward", .45
         else:
             what, much = way.step(*at, yaw, z)
+        if short and what != "forward":
+            port.sleep(CALM_S - TURNED_S)
+        short = what == "turn"
         port.note(egg_step=what, egg_much=round(much, 2), egg_at=list(at), egg_yaw=yaw and round(yaw), egg_high=None if z is None else round(z - height, 1))
         if what in ("there", "lost"):                       # 不知道多高也行：低头看图标上写的米数
             return yaw
@@ -178,7 +182,7 @@ def _over(port, spot, height, scale, high=HIGH_M, band=BAND_M):
                 return yaw
         if port.gave_up():                                      # 再按也一样，以前每两秒再试一次，走完步数才停（两回实飞各站了四十来秒）
             raise Miss("按了升降键，人没动，先放过这一个")
-        port.sleep(CALM_S)
+        port.sleep(TURNED_S if short else CALM_S)
     raise Miss("绕来绕去，没停到它上面")
 
 

@@ -1,4 +1,4 @@
-"""统计页的两块：看过几次、出过几只；参加大家的统计。约定见 docs/spec/ui-stats.md，怎么传、怎么算见 stats-cloud.md。
+"""统计页的三块，扫图、打群落、参加大家的统计。约定见 docs/spec/ui-stats.md，怎么传、怎么算见 stats-cloud.md。
 
 上半截是数的，都在后台叫：读本机记录，或者读大家的汇总，变成一行一行。中间的 desk() 全软件一份，管什么时候数、什么时候传。
 下半截是界面，照 desk() 画。网址空着时没有「参加」这一块，也看不到「大家的」和概率图的入口。这里不按任何键。
@@ -18,7 +18,8 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QListView, QVBoxLayout, QW
 from ok.ui.qt.kit.layout import FlowLayout
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import consent, data_pack, place_text, snap, stats_cloud as cloud, stats_local as stats
+from src.kibo import account, consent, data_pack, farm_tally, place_text, snap, stats_cloud as cloud, stats_local as stats
+from src.kibo.kibo_marks import is_confirmed
 from src.kibo.place_text import MAPS
 from src.kibo.records import BEIJING, DEFAULT_PATH, RecordBook
 from src.kibo.run_index import day_of
@@ -32,6 +33,8 @@ from src.ui.panels.p_set import Ask, put, small, tell
 from src.ui.texts import TEXTS
 from src.ui.ui_state import Button as Press
 
+# 统计页和「加面板」共用的文字。
+WORDS = {k: v for k, v in TEXTS.items() if k.startswith("stats.") or k in ("says.tally", "says.farm", "says.share")}
 YES, NO = [f"stats.yes_{n}" for n in range(1, 6)], [f"stats.no_{n}" for n in range(1, 4)]
 MADE = {"schema": cloud.SCHEMA, "install": cloud.UNSET, "version": "1", "day": "2026-01-01",
         "maps": {"xysg": {"looked": [1001, 1002, 1003], "found": [[1002, stats.UNNAMED, 1]]}}}         # 编的样子，没有记录时给看
@@ -39,7 +42,7 @@ ASK_S = 6 * 3600                       # 大家的一天才算一次，隔这么
 
 
 def _known(key: str) -> bool:
-    return key in panels.WORDS or key in TEXTS
+    return key in panels.WORDS or key in WORDS
 
 
 def today() -> str:
@@ -166,6 +169,7 @@ def wrong_today(marks) -> tuple:
     with marks.lock:
         marks.ensure_day()
         gone = {one["id"] for one in (*marks.data["deleted"], *(one for one in marks.data["marks"] if one.get("doubt"))) if one.get("id")}         # 很早以前删的只记了位置，没有编号
+        gone |= {one["id"] for one in marks.data["marks"] if one.get("taken_on_word") and not is_confirmed(one)}          # 没看清的，他点了「抓到了」又改回来：那一条不能留着
         return marks.data["day"], gone | {one["id"] for one in marks.data["marks"] if one.get("same_as") in gone}
 
 
@@ -184,12 +188,21 @@ def _lacks(board) -> bool:
 
 
 # ---- 什么时候数、什么时候传 ----
+def count_farm(halt, share=None):
+    """读旧记录和重算间隔只在后台。share 是正翻着「看看会传什么」时才给的：找会传的那一包要翻每趟的记录，打着群落时不能一遍遍地翻。"""
+    farm_tally.import_once(stop=halt.is_set)
+    if halt.is_set():
+        return None
+    return farm_tally.history(), share and share.farm_sample()
+
+
 class Desk(QObject):
     """全软件一份，用 desk() 拿。数过的、要来的都记在这里，这两块翻走、拿出去、换主题重造，照着再画一遍就行。慢的都放后台。"""
     changed = Signal()
 
     def __init__(self):
         super().__init__()
+        self.farming, self.farm_stamp, self.farm, self.sample, self.sampling = Behind(), None, None, None, False
         self.mine = self.theirs = None                 # Board。还没有是 None
         self.stamp, self.asked, self.halt = None, float("-inf"), Event()
         self.hunt = False                              # 下一次数以前，先把没装上的数据包重装一遍
@@ -202,7 +215,7 @@ class Desk(QObject):
         if self.share is None:
             return
         self.share.tidy()
-        if self.on:
+        if self.on or self.share.state().farm:
             from src.kibo.map_service import MapService
             self.share.wrong(*wrong_today(MapService.instance().kibo_marks))
         if not busy and not self.sending.busy and self.share.due():
@@ -221,6 +234,26 @@ class Desk(QObject):
         if stamp != self.stamp and not self.counting.busy and not self.halt.is_set():
             self.stamp, hunt, self.hunt = stamp, self.hunt, False
             self.counting.run(lambda: partial(count_mine, self.halt, hunt), self._counted)
+
+    def count_farm(self, sample=False):
+        """sample：连会传的那一包也找来。翻开看过一次的，以后都跟着找：两块同时露着，一块要、一块不要，会来回重数。"""
+        self.sampling |= sample
+        share = self.share if self.sampling else None
+        stamp = account.at().version, changed_at(farm_tally.PATH), changed_at(DEFAULT_PATH), today(), share and share.state().farm
+        if self.farm_stamp and self.farm_stamp[0] != stamp[0]:
+            self.farm = self.sample = None
+        if stamp != self.farm_stamp and not self.farming.busy and not self.halt.is_set():
+            self.farm_stamp = stamp
+            self.farming.run(lambda: partial(count_farm, self.halt, share), self._farm_done)
+
+    def _farm_done(self, got):
+        if not self.farm_stamp or self.farm_stamp[0] != account.at().version:
+            self.farm_stamp = self.farm = self.sample = None
+        elif got is None and self.halt.is_set():
+            self.farm_stamp = None
+        else:
+            self.farm, self.sample = got or (farm_tally.Report(notice=say("farm.failed")), None)
+        self.changed.emit()
 
     def recount(self) -> None:
         self.hunt = _lacks(self.mine)
@@ -275,6 +308,11 @@ def beat(busy: bool) -> None:
     _busy = busy
     if _desk is not None or cloud.opened():
         desk().beat(busy)
+
+
+def settled() -> bool:
+    """该传的都传完了没有，挂机单子关机以前问。没参加的、那边叫过会儿再来的都算完了：下次打开接着传。"""
+    return _desk is None or _desk.share is None or not (_desk.sending.busy or _desk.share.due())
 
 
 # ---- 界面 ----
@@ -432,6 +470,44 @@ class TallyPanel(Piece):
             self.sync()
 
 
+def farm_line(code):
+    d = desk()
+    d.count_farm()
+    count = d.farm and d.farm.families.get(farm_tally.BASE.get(code))
+    return say("farm.line", n=f"{count.since:,}") if count and count.since else ""
+
+
+class FarmPanel(Piece):
+    """自己的群落账，不用点头，网址没填也能看。"""
+
+    def __init__(self):
+        super().__init__(gap=5)
+        self.box.addWidget(Text(say("farm.equal"), "small", "text2"))
+        self.lines = Text()
+        column = self.roll()
+        column.addWidget(self.lines)
+        column.addStretch()
+        self.lines.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByKeyboard | Qt.TextInteractionFlag.TextSelectableByMouse)
+        desk().changed.connect(self.sync)
+        self.paint_style()
+
+    def draw(self):
+        d = desk()
+        if self.isVisible():
+            d.count_farm()
+        if d.farm is None:
+            self.lines.say(say("farm.wait"))
+            return
+        rows = [say("farm.count", name=farm_tally.NAMES[code], n=f"{c.kills:,}", hits=f"{c.hits:,}", since=f"{c.since:,}")
+                + (say("farm.first", n=f"{c.first:,}", hits=f"{c.luck:,}") if c.first or c.luck else "")
+                for code, c in sorted(d.farm.families.items(), key=lambda item: -item[1].kills) if c.kills or c.hits or c.first or c.luck]
+        if not rows:
+            rows.append(say("farm.none"))
+        if d.farm.unknown:
+            rows.append(say("farm.unplaced", kinds="、".join(f"{k} {n} 只" for k, n in d.farm.unknown.items())))
+        self.lines.say("\n".join(filter(None, (d.farm.notice, say("farm.note"), *rows))))
+
+
 class SharePanel(Piece):
     """参加大家的统计。默认关；打开之前逐条写会传什么、不会传什么，给看原文，自己打勾才开始。开着的时候写传到哪天了，能停、能看传过的、能全部删掉。"""
 
@@ -448,6 +524,14 @@ class SharePanel(Piece):
         column = self.roll()
         self.area = self.box.itemAt(self.box.count() - 1).widget()
         self._make_terms(column)
+        self.farm_terms = Text(say("farm.terms"), "small")
+        self.farm_sample, self.farm_raw = Text(face="small", ink="text2"), _paper(120)
+        self.farm_raw.setAccessibleName(say("stats.raw"))
+        farm_column = self.roll()
+        self.farm_area = self.box.itemAt(self.box.count() - 1).widget()
+        for widget in (self.farm_terms, self.farm_sample, self.farm_raw):
+            farm_column.addWidget(widget)
+        farm_column.addStretch()
         for one in (self.list, self.paper):
             self.box.addWidget(one, 1)
         self.step = Text(say("stats.step"), "small", "warn")
@@ -455,12 +539,19 @@ class SharePanel(Piece):
         self.agree = QCheckBox(say("stats.agree"))     # 不跟着上面的滚，多窄都看得见
         self.agree.clicked.connect(lambda _on: self.sync())
         self.box.addWidget(self.agree)
+        self.farm_agree = QCheckBox(say("farm.agree"))
+        self.farm_agree.clicked.connect(lambda _on: self.sync())
+        self.box.addWidget(self.farm_agree)
         self.see, self.sent = small(say("stats.see"), lambda: self.turn("see")), small(say("stats.sent"), lambda: self.turn("sent"))
         self.quit, self.join = small(say("stats.quit"), self._quit), small(say("stats.join"), self._join, "primary")
         self.shut = small("", self._shut)
         self.renew, self.erase = small(say("stats.renew"), self._renew), small(say("stats.erase"), self._erase)
         self.chart = small(say("stats.chart"), lambda: self.ask(Press("", "see_chart")))      # 没参加的也能看，用浏览器打开
-        self.foot = row_of(self.shut, self.join, self.see, self.chart, self.sent, self.quit, self.renew, self.erase)
+        self.farm_chart = small(say("farm.chart"), lambda: self.ask(Press("", "see_farm")))
+        self.farm_see = small(say("farm.see"), lambda: self.turn("farm"))
+        self.farm_quit = small(say("farm.quit"), self._quit_farm)
+        self.foot = row_of(self.shut, self.join, self.see, self.farm_see, self.chart, self.farm_chart, self.sent,
+                           self.quit, self.farm_quit, self.renew, self.erase)
         self.box.addWidget(self.foot)
         self.box.addWidget(self.low, 1)                # 平时按钮紧挨着上面的字，空的在最下面
         desk().changed.connect(self.sync)
@@ -493,10 +584,11 @@ class SharePanel(Piece):
     # ---- 点了以后 ----
     def turn(self, view: str) -> None:
         was, self.view, self.asked = self.view, view, False
+        self.farm_agree.setChecked(False)
         self.agree.setChecked(False)                   # 每次都要重新打勾，不替人留着
         self.question.drop()
         self.sync()
-        there = {"see": self.shut, "sent": self.list if self.list.isVisible() else self.shut, "one": self.shut}.get(view) or {"see": self.see, "sent": self.sent}.get(was)
+        there = {"farm": self.shut, "see": self.shut, "sent": self.list if self.list.isVisible() else self.shut, "one": self.shut}.get(view) or {"farm": self.farm_see, "see": self.see, "sent": self.sent}.get(was)
         if there is not None and there.isVisible():
             there.setFocus()
             QTimer.singleShot(40, self, partial(self._back_to, there))
@@ -526,11 +618,17 @@ class SharePanel(Piece):
         self.turn("one")
 
     def _join(self) -> None:
-        if not self.agree.isChecked():
+        farming = self.view == "farm"
+        if self.view not in ("farm", "see") or not (self.farm_agree if farming else self.agree).isChecked():
             return
-        done = consent.agree(cloud.KIND)
-        self.turn("" if done else "see")
+        done = consent.agree(cloud.FARM_KIND if farming else cloud.KIND)
+        self.turn("" if done else self.view)
         tell(self, say("stats.joined" if done else "stats.unsaved"))
+
+    def _quit_farm(self):
+        done = consent.withdraw(cloud.FARM_KIND)
+        self.turn("")
+        tell(self, say("farm.quit_done" if done else "stats.unsaved"))
 
     def _quit(self) -> None:
         consent.withdraw(cloud.KIND)
@@ -549,7 +647,7 @@ class SharePanel(Piece):
             desk().share.forget()
             self.turn("")
             tell(self, say("stats.erase_asked"))
-        self.question.ask(say("stats.erase_ask", n=len(desk().share.sent())), say("stats.erase_yes"), say("set.no"), go, self.sync, self.erase)
+        self.question.ask(say("stats.erase_ask", n=len({one.day for one in desk().share.sent()})), say("stats.erase_yes"), say("set.no"), go, self.sync, self.erase)
         self.sync()
 
     # ---- 照着现在的样子画 ----
@@ -558,16 +656,27 @@ class SharePanel(Piece):
         if self.isVisible():
             d.beat(_busy or flying(self.fed))
         if d.share is None:                            # 网址空着：外壳不该摆出这一块，摆出来了也什么都不露
-            for one in (self.big, self.sub, self.warn, self.question, self.area, self.list, self.paper, self.step, self.agree, self.foot):
+            for one in (self.big, self.sub, self.warn, self.question, self.area, self.list, self.paper, self.step, self.agree, self.farm_area, self.farm_agree, self.foot):
                 one.hide()
             return
         state, rows, asking = d.share.state(), d.share.sent(), not self.question.isHidden()
         if self.view in ("sent", "one") and not rows:
             self.view = ""
         view = self.view
-        self.big.say("" if view else say("stats.on" if state.on else "stats.off"))
+        title = ("farm.both" if state.on else "farm.active") if state.farm else ("stats.on" if state.on else "stats.off")
+        self.big.say("" if view else say(title))
         self.sub.say(self._sub(state, view))
-        self.warn.say("" if view or not consent.outdated(cloud.KIND) else say("stats.changed"))
+        self.warn.say("" if view else say("farm.changed") if consent.outdated(cloud.FARM_KIND) else
+                      say("stats.changed") if consent.outdated(cloud.KIND) else "")
+        farming = view == "farm"
+        self.farm_area.setVisible(farming)
+        self.farm_agree.setVisible(farming and not state.farm)
+        if farming:
+            d.count_farm(sample=True)
+            packet = d.sample or dict(schema=cloud.FARM_SCHEMA, day="2026-01-01", farm=[["500043", 750, 12, [[370, "异色", 1, "again"]]]], version="1")
+            self.farm_sample.say(say("farm.preview" if d.sample else "farm.made"))
+            _write(self.farm_raw, cloud.wire(dict(packet, install=cloud.UNSET)))
+        self.quit.setText(say("farm.quit_map" if state.farm else "stats.quit"))
         self.area.setVisible(view == "see")
         self.agree.setVisible(view == "see" and not state.on)
         self.step.setVisible(self.asked and view == "see" and not state.on and not self.agree.isChecked())
@@ -575,11 +684,12 @@ class SharePanel(Piece):
             self._draw_sample(d)
         self._draw_sent(rows, view, asking)
         self.low.setVisible(not view or asking)
-        for button, shown in ((self.see, not view), (self.chart, not view), (self.sent, not view and bool(rows)), (self.quit, not view and state.on), (self.join, view == "see" and not state.on),
-                              (self.shut, bool(view) and not asking), (self.renew, view == "sent" and state.on and not asking), (self.erase, view == "sent" and not asking)):
+        for button, shown in ((self.see, not view), (self.chart, not view), (self.sent, not view and bool(rows)), (self.quit, not view and state.on), (self.join, view == "see" and not state.on or farming and not state.farm),
+                              (self.farm_see, not view), (self.farm_chart, not view), (self.farm_quit, not view and state.farm),
+                              (self.shut, bool(view) and not asking), (self.renew, view == "sent" and (state.on or state.farm) and not asking), (self.erase, view == "sent" and not asking)):
             button.setVisible(shown)
         self.shut.setText(say("stats.not_now" if view == "see" and not state.on else "stats.back" if view == "one" else "stats.shut"))
-        self.join.setEnabled(self.agree.isChecked())
+        self.join.setEnabled((self.farm_agree if farming else self.agree).isChecked())
         self.foot.setVisible(not asking)
 
     def _sub(self, state, view: str) -> str:
@@ -590,7 +700,9 @@ class SharePanel(Piece):
         why = say(f"stats.why_{state.why}" if _known(f"stats.why_{state.why}") else "stats.why_odd")
         if state.erasing:
             return say("stats.erase_stuck", why=why, when=when(state.next)) if state.why else say("stats.erasing")
-        if not state.on:
+        if state.farm and not state.on and not state.queued and not state.sent:
+            return say("farm.found_only")
+        if not state.on and not state.farm:
             return say("stats.off_left", n=state.sent) if state.sent else say("stats.off_note")
         if state.why and state.queued:
             return say("stats.stuck", n=len(state.queued), why=why, when=when(state.next))
@@ -624,7 +736,7 @@ class SharePanel(Piece):
         self.paper.setVisible(view == "one")
         if view == "sent":
             self.list.show_rows([Row(f"{i}-{one.day}", day_words(one.day, today()), say("stats.sent_refused", why=say(f"stats.why_{one.why}")) if one.why else
-                                     say("stats.sent_row", n=one.points, k=one.found), tag=say("stats.sent_see"), ink="accent_text") for i, one in enumerate(rows)])
+                                     say("farm.sent" if one.farm else "stats.sent_row", n=one.points, k=one.found), tag=say("stats.sent_see"), ink="accent_text") for i, one in enumerate(rows)])
         elif view == "one":
             one = next((one for i, one in enumerate(rows) if f"{i}-{one.day}" == self.open_), None)
             _write(self.paper, one.text or say("stats.sent_old") if one is not None else "")

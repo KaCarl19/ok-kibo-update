@@ -73,7 +73,7 @@ class Tray(QObject):
         self._icons, self._shown = {}, None
         self.menu = QMenu()
         add = lambda key, call: self._add(t(key), call)
-        self.stop = add("tray.stop", shell.stop)
+        self.stop = add("tray.stop", lambda: shell.stop(ask=False))
         self.open = add("tray.open", shell.open_main)
         self.dock = add("tray.dock", shell.edit.dock_all)
         self.reset = add("tray.reset", lambda: shell.reset(main=True))

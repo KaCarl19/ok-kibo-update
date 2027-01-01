@@ -1,6 +1,7 @@
 """外服的字在国服叫什么。词表随包，在 assets/servers，是 tools/build_server_words.py 照各服官方文件做的。约定见 docs/spec/servers.md。
 
 只管日服、繁中服；国服不走这里。给的要是画面上原来的字，不能是框架转过简体的。
+外服的画面也可能是简体的（自己打了翻译补丁，或者调过文字），还可能只翻了一半：外文先查，查不到、它本身又是国服的叫法，就是它自己。
 """
 from functools import lru_cache
 import gzip
@@ -44,6 +45,14 @@ def fold(text, lang):
     return _simple().convert(text) if lang == TW else text
 
 
+def _writable(text):
+    """日文也写得出这几个字（日文字符集里都有）。"""
+    try:
+        return bool(text.encode("cp932"))
+    except UnicodeEncodeError:
+        return False
+
+
 class _Book:
     def __init__(self, lang):
         data = json.loads(gzip.decompress((FOLDER / f"{lang}.json.gz").read_bytes()))
@@ -53,8 +62,13 @@ class _Book:
                 self.must.setdefault(key, []).append(cn)
         self.cuts = sorted(data["parts"], key=lambda row: -len(fold(row[0], lang)))       # 原来的写法，swap 用
         self.parts = [(fold(one, lang), cn) for one, cn in self.cuts]
+        self.parts += sorted({(fold(cn, lang), cn) for _, cn in self.cuts} - {*self.parts}, key=lambda row: (-len(row[0]), row))       # 画面是简体的，国服写的那一截也认：「Lv.68掉落奖励」
         # 先看最长的那一截字在不在，再拿整条去套，不然一块字要套几千条
         self.patterns = [(re.sub(r"\\(.)", r"\1", max(re.split(r"\([^)]*\)", rule), key=len)), rule, cn) for rule, cn in data["patterns"]]
+        # 国服的叫法本身：人工核过的全收。别的，日文也写得出的不收：官方日文里有两处碰巧一样、意思不同（「防御」「切断」）
+        whole = _several(one for table in data["kinds"].values() for one in table.values() if one)
+        self.own = {fold(cn, lang): Found((cn,), "whole") for cn in reversed(whole) if lang != JA or not _writable(cn)}
+        self.own |= {fold(cn, lang): Found((cn,), "must") for cn in data["must"]}
 
 
 @lru_cache(maxsize=3)
@@ -89,6 +103,8 @@ def look(text, lang, kind=None):
     hits = hits or [table[key] for table in words.kinds.values() if key in table]
     if hits:
         return Found(_several([one or _simple().convert(_TAG.sub("", text).strip()) for one in hits]), "whole")      # 空的是：转成简体就和国服一样
+    if key in words.own:
+        return words.own[key]
     if several := _pattern(key, lang, words):
         return Found(several, "pattern")
     part = next((cn for one, cn in words.parts if one in key), "")

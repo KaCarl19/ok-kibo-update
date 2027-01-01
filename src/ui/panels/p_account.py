@@ -65,7 +65,7 @@ class AccountsBlock(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.rows, self.question = [], Ask()
+        self.rows, self.question, self._asked = [], Ask(), ""             # _asked：那一问是问哪个号的
         self.box = QVBoxLayout(self)
         self.box.setContentsMargins(0, 0, 0, 0)
         self.box.setSpacing(look.ROW_GAP)
@@ -76,6 +76,9 @@ class AccountsBlock(QWidget):
     def sync(self) -> None:
         book = account.at()
         known = book.known
+        if not self.question.isHidden() and account.proven() != self._asked:             # 换了号、说不准了：问的是刚才那个号，答了也不能算
+            self.question.drop()
+            tell(self, t("account.claim_gone"))
         self.setVisible(len(known) > 1)
         if self.isHidden():
             return
@@ -101,17 +104,21 @@ class AccountsBlock(QWidget):
         return t("account.since", day=day_words(day_of(first), day_of(now)))
 
     def _ask(self, row) -> None:
-        book = account.at()
+        book, self._asked = account.at(), account.proven()
+        if not self._asked:
+            self.question.drop()
+            tell(self, t("account.claim_failed", why="还没认准现在开着的是哪个号，进到游戏里等几秒再点"))
+            return
         self.question.ask(t("account.claim_ask", now=book.title(book.now), old=book.title(row.one)), t("account.claim_yes"), t("account.claim_no"),
-                          partial(self._claim, row.one), back=row.claim)
+                          partial(self._claim, row.one, self._asked), back=row.claim)
 
-    def _claim(self, one) -> None:
+    def _claim(self, one, asked) -> None:
         watch = getattr(main_window(self), "_kibo_account", None)
         if watch is None or watch.working():
             tell(self, t("account.claim_working"))
             return
         try:
-            watch.keeper.claim(one)
+            watch.keeper.claim(one, asked)
         except account.Stuck as error:
             tell(self, t("account.claim_failed", why=error))
         else:

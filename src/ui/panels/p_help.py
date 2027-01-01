@@ -29,7 +29,8 @@ from ok.util.log_export import build_log_archive
 
 from src.kibo import chest_book, stats_cloud
 from src.kibo.records import BEIJING
-from src.ui import look
+from src.kibo.run_recorder import ROOT as RUNS
+from src.ui import hotkeys, look
 from src.ui.floating import LAYOUT, main_window
 from src.ui.panels import Text
 from src.ui.panels.bench import LABELS
@@ -86,8 +87,11 @@ def on_my_desktop() -> bool:
 
 
 def stop_key() -> str:
-    key = (options("Basic Options") or {}).get("Start/Stop")
-    return key if key and key != "None" else ""
+    return hotkeys.key(hotkeys.STOP)
+
+
+def pause_key() -> str:
+    return hotkeys.key(hotkeys.PAUSE)
 
 
 # ---- 新手引导 ----
@@ -179,10 +183,11 @@ class GuidePanel(Setting):
         if self.at < 0:
             return
         page = list(self.PAGES)[self.at]
-        keys, sheet = self._keys(page), to_set(getattr(self._facts(), "server", ""))
+        keys, sheet = self._keys(page), to_set(getattr(self._facts(), "server", ""), getattr(self._facts(), "wrote", ()))
         self.title.setText(t(self.PAGES[page][0]))
         for line, key in zip(self.lines, (*keys, *[""] * len(self.lines))):
-            line.say(sheet[int(key)] if key.isdigit() else t(key, key=stop_key()) if key else "")
+            also = t("start.then_pause", key=pause_key()) if key.startswith(("start.then_desk_stop", "start.then_back_stop", "start.then_back_nokey")) and pause_key() else ""
+            line.say(sheet[int(key)] if key.isdigit() else t(key, key=stop_key()) + also if key else "")
             line.dress(ink="text" if key in self.PLAIN or page in ("run", "done") else "text2")
         self.next.setText(t("help.read" if self.at == len(self.PAGES) - 1 else "help.next"))
 
@@ -199,6 +204,7 @@ class GuidePanel(Setting):
 
 # ---- 遇到问题 ----
 SEND_MOST = 30_000_000                 # QQ 发原图大约能发这么大。估的，没核实过
+HUNTS, CLIPS = 3, 12                    # 反复打奇波的记录带最近几趟；「像特殊奇波」的那几小块画面带最近几张
 
 
 @dataclass(frozen=True)
@@ -234,7 +240,7 @@ def cover(now: datetime) -> bytes:
 def pack(with_shots: bool) -> Packed:
     """最近一天的记录接在一张图后面，放进「下载」，打开那个文件夹。要放在后台线程里做。作者用 tools/open_pack.py 解开。
 
-    另放一份界面摆法，作者看得到对方的界面长什么样。装不下时先少带截图，再不行记录只留最近的，是 build_log_archive 的规矩。"""
+    另放一份界面摆法，作者看得到对方的界面长什么样；反复打奇波的，最近几趟的记录和「像特殊奇波」的那几小块画面也带上：说找到了、过去一看没有的，不看这个查不出认错了什么（12-30 玩家）。装不下时先少带截图，再不行记录只留最近的，是 build_log_archive 的规矩。"""
     from ok import og
     logs, shots = diagnostics._export_sources()
     now = datetime.now(BEIJING)
@@ -246,7 +252,7 @@ def pack(with_shots: bool) -> Packed:
         looks.mkdir()
         if Path(LAYOUT).is_file():
             shutil.copyfile(LAYOUT, looks / Path(LAYOUT).name)
-        packed = build_log_archive(Path(folder) / "all", [(looks, "界面"), *copied], shots if with_shots else [], max_bytes=SEND_MOST - len(front),
+        packed = build_log_archive(Path(folder) / "all", [(looks, "界面"), *copied, (_hunts(Path(folder) / "hunts"), "群落循环")], shots if with_shots else [], max_bytes=SEND_MOST - len(front),
                                    info_lines=[f"app: ok-kibo {version}"])
         half = target.with_suffix(".part")
         try:
@@ -269,17 +275,37 @@ NUMBER = re.compile(rb"(?<![gu])(u[i1l|][do0][^0-9a-z\r\n]{0,8}(?:[01]\.\d+, )?)
 
 
 def _clean(source: Path, to: Path) -> Path:
-    """最近一天的日志抄一份，抹掉填过的口令、电脑用户名、UID：往手机发失败的时候，框架会把带口令的网址原样写进日志；路径里有用户名；认字记下来的里面有 UID。"""
+    """最近一天的日志抄一份，抹掉填过的口令、电脑用户名、UID。"""
+    to.mkdir()
+    _scrub([(path, to / path.relative_to(source)) for path in Path(source).rglob("*")])
+    return to
+
+
+def _hunts(to: Path) -> Path:
+    """反复打奇波最近几趟的记录，和「像特殊奇波」的那几小块画面。小块画面存的时候已经涂掉了左下角的 UID（battle.play.Diary._cut），整张的不带。"""
+    to.mkdir()
+    late = lambda pattern, most: sorted(RUNS.glob(pattern), key=lambda path: path.stat().st_mtime, reverse=True)[:most]
+    try:
+        _scrub([(path, to / path.parent.name / path.name) for path in late("*/hunt.jsonl", HUNTS)])
+        for path in late("*/frames/hunt_像特殊奇波_*.png", CLIPS):
+            copy = to / path.parents[1].name / path.name
+            copy.parent.mkdir(exist_ok=True)
+            shutil.copy2(path, copy)                  # 时间留着：打包只要最近一天的
+    except OSError as error:                          # 正跑着的那一趟把旧画面清掉了：少几张没关系，日志照样打得成
+        logger.warning("打奇波的记录没抄全：%s", error)
+    return to
+
+
+def _scrub(pairs) -> None:
+    """(原来的, 抄到哪) 一份一份抄，抹掉个人的东西，一天以前的不抄：往手机发失败的时候，框架会把带口令的网址原样写进日志；路径里有用户名；认字记下来的里面有 UID。"""
     home = re.compile(rb"[\\/]+".join(re.escape(part.strip("\\/").encode("utf-8")) for part in Path.home().parts), re.IGNORECASE)   # 不在 Users 底下的、后面没有斜杠的
     config = options(G.NOTIFICATION_OPTION_NAME) or {}
     hidden = [str(config.get(key)).encode("utf-8") for _name, _switch, fields in PHONES for key, _label, secret in fields
               if secret and len(str(config.get(key) or "")) >= 4]
-    to.mkdir()
-    for path in Path(source).rglob("*"):
+    for path, copy in pairs:
         try:
             if not path.is_file() or time.time() - path.stat().st_mtime > 24 * 3600:
                 continue
-            copy = to / path.relative_to(source)
             copy.parent.mkdir(parents=True, exist_ok=True)
             with path.open("rb") as old, copy.open("wb") as new:
                 for line in old:
@@ -290,7 +316,6 @@ def _clean(source: Path, to: Path) -> Path:
             shutil.copystat(path, copy)                # 打包按新旧挑，时间要留着
         except OSError as error:                       # 正被别的程序占着的，少一个没关系
             logger.warning("%s 没抄上：%s", path.name, error)
-    return to
 
 
 SAID = "stopped", "done", "found_stop", "unopened"       # 这几种的标题里没有地名、没有任务的原话，抄得
@@ -521,13 +546,13 @@ class TroublePanel(Setting):
 
     # ---- 照毛病找 ----
     def _open(self, case: str) -> None:
-        fill = dict(go=t("state.help.go_desk" if on_my_desktop() else "state.help.go_back"), key=stop_key())
+        fill = dict(go=t("state.help.go_desk" if on_my_desktop() else "state.help.go_back"), key=stop_key(), pause=pause_key())
         for name, head in self.heads.items():
             head.turn(name == case)
             head.card.setVisible(name == case)
             if name == case:
                 for key, step in self.steps[name]:
-                    key = "trouble.stop.1_none" if key == "trouble.stop.1" and not fill["key"] else key
+                    key = f"{key}_none" if key == "trouble.stop.1" and not fill["key"] or key == "trouble.paused.1" and not fill["pause"] else key
                     step.setText(t(key, **fill).replace(*BIG_BUTTON))
         if case:
             QTimer.singleShot(0, self, lambda: self._show(case))
@@ -550,7 +575,7 @@ class TroublePanel(Setting):
 
 
 # ---- 还能做什么 ----
-MORE = (("daily", "move", False), ("tools", "look", False), ("watch", "look", False), ("goto", "move", True), ("raise", "tap", False), ("hunt", "move", True), ("box", "tap", True), ("ai", "send", True), ("stats", "look", False))      # (哪个功能, 牌子, 试得少不少)
+MORE = (("daily", "move", False), ("tools", "tap", False), ("watch", "look", False), ("goto", "move", True), ("raise", "tap", False), ("hunt", "move", True), ("box", "tap", True), ("ai", "send", True), ("stats", "look", False))      # (哪个功能, 牌子, 试得少不少)
 IN_ADVANCED = "hunt", "box", "ai", "stats"
 
 
@@ -602,7 +627,7 @@ class KeysPanel(Setting):
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(6)
         grid.setColumnStretch(0, 1)
-        for i, name in enumerate(("help_adv.key_go", "help_adv.key_up", "help_adv.key_ride", "help_adv.key_swap", "tray.stop")):
+        for i, name in enumerate(("help_adv.key_go", "help_adv.key_up", "help_adv.key_ride", "help_adv.key_swap", "help_adv.key_pause", "tray.stop")):
             pair = Text(t(name)), Text(face="panel", wrap=False)
             grid.addWidget(pair[0], i, 0)
             grid.addWidget(pair[1], i, 1, Qt.AlignmentFlag.AlignRight)
@@ -616,7 +641,7 @@ class KeysPanel(Setting):
         config = getattr(find(), "config", None) or {}
         swap = "、".join(key.strip().upper() for key in str(config.get("切人键") or "").split(",") if key.strip())
         words = (t("help_adv.key_go_is", key=str(config.get("前进键") or "w").upper()), t("help_adv.key_up_is"), t("help_adv.key_ride_is"),
-                 swap or t("help_adv.key_none"), stop_key() or t("help_adv.key_none"))
+                 swap or t("help_adv.key_none"), pause_key() or t("help_adv.key_none"), stop_key() or t("help_adv.key_none"))
         for (_name, keys), text in zip(self.rows, words):
             if keys.text() != text:
                 keys.setText(text)

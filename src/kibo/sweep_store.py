@@ -12,6 +12,7 @@ import shutil
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from src.kibo import scan_range
 from src.kibo.map_service import APMAP_DIR
 
 if str(APMAP_DIR) not in sys.path:
@@ -45,9 +46,15 @@ def region_index(data, region):
                             if p.region == region and p.category in CATEGORIES))
 
 
+def ground_radius():
+    """这本老账按平面算：离人这么多米以内算看过。扫描范围的八成，给高低差留余地。"""
+    return scan_range.metres() * .8
+
+
 class _DailySweep(SweepTracker):
     """主程序只用当前游戏日的定位绘制覆盖。保留原网格、进度和旧存档格式。"""
     held = False                 # 说不准现在是哪个游戏号，先不记
+    wide = False                 # 半径是照改过的扫描范围换上的
 
     def ensure_fresh_day(self, now=None):
         if sweep_day_key(now) < self.day:
@@ -61,6 +68,9 @@ class _DailySweep(SweepTracker):
         if self.held or today < self.day or (now is not None and sweep_day_key(now) != today):
             self.break_segment()
             return self.ensure_fresh_day()
+        if (wide := scan_range.metres() != scan_range.LOW_M) or self.wide:         # 扫描范围中途改了，下一拍就照新的；一直是 100 米的，存着多少就是多少
+            self.wide, self.foot_radius = wide, ground_radius()
+            self.mount_radius = self.foot_radius
         return super().record(region, x, y, now, mono, mounted=mounted)
 
 
@@ -150,7 +160,7 @@ class SweepStore:
         """换了游戏号，存档已经是另一个号的了，重新读。开没开、半径多大是软件的设置，照旧。在界面线程里叫。"""
         before, show = self.tracker, self.show_spawn
         self._read(None)
-        for name in ("enabled", "visible", "mount_radius", "foot_radius", "held"):
+        for name in ("enabled", "visible", "mount_radius", "foot_radius", "held", "wide"):
             setattr(self.tracker, name, getattr(before, name))
         self.tracker.version, self.show_spawn, self.dirty = before.version + 1, show, True
 

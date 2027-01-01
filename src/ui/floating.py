@@ -28,7 +28,7 @@ from ok.ui.qt.shell.lazy_page import LazyPage
 from shiboken6 import invalidate, isValid
 
 from src.ui import actions, look, native
-from src.ui.layout_store import GAP, KEYS, MIN_OPACITY, MIN_SIZE, PATH as LAYOUT, LayoutStore, Spot, beside, fit, nearest
+from src.ui.layout_store import GAP, KEYS, MIN_OPACITY, MIN_SIZE, PATH as LAYOUT, LayoutStore, Spot, beside, fit, nearest, visible
 from src.ui.panels import Button, style
 from src.ui.texts import t
 
@@ -1472,14 +1472,17 @@ class Host(QObject):
         saved, areas = spot.geometry(), self.areas()
         least = frame.least()                                 # 矮的几块比最矮还矮。记的要和看到的一样大，不然一直当成是临时撑高的
         rect = saved or beside(self.window.frameGeometry(), (size + QSize(0, TITLE_BAR_HEIGHT)).expandedTo(least), areas, len(self._outs) - 1)
-        rect.setSize(rect.size().expandedTo(least))
+        # 旧摆法原本贴着右下边完整露着，新版最小尺寸变大也得露全。用户自己挪出屏幕的照旧。
+        grown = rect.size().expandedTo(least)
+        keep_inside = saved is not None and grown != rect.size() and visible(rect, areas)
+        rect.setSize(grown)
         if at is not None:                                    # 鼠标正好按在小窗的标题上
             rect.moveTopLeft(at - QPoint(min(160, rect.width() // 2), TITLE_BAR_HEIGHT // 2))
         changed = at is None and saved is not None and spot.screens != self._signature(areas)
         self._quiet = True
         try:
             frame.setWindowState(Qt.WindowState.WindowNoState)      # 上次放回去时可能正最小化着
-            frame.put(fit(rect, areas, whole=changed or at is not None, minimum=least))      # 拖出来的也要整个露着
+            frame.put(fit(rect, areas, whole=changed or keep_inside or at is not None, minimum=least))      # 拖出来的也要整个露着
             frame.set_opacity(spot.opacity)
             frame.set_pinned(spot.pinned)
         finally:

@@ -21,6 +21,17 @@ CONFIG = Path(__file__).resolve().parents[2] / "user_data/no_go.json"
 BUNDLED = Path(__file__).resolve().parents[2] / "assets/no_go.json"
 # 空气墙围住、飞不进去的地方，由 tools/build_air_walls.py 从游戏数据算出；玩家自己的 no_go.json 不影响它
 AIR_WALLS = Path(__file__).resolve().parents[2] / "assets/air_walls.json"
+CITY_IN = "fls"                  # 那座会变成多人的城在哪张图上
+CITY_OPEN = True                 # 软件自己换成单人模式、飞进城里。退回：改成 False，和以前一样不进
+_solo = False                    # 这一趟在城里看过，确实是单人模式了
+
+
+def solo(yes=None):
+    """城里现在是不是单人模式（city_hands 看过才算）。给了 yes 就记下来：开跑、换号、重开游戏、在城里召不出坐骑，都要重新看。"""
+    global _solo
+    if yes is not None:
+        _solo = bool(yes)
+    return _solo
 
 
 @lru_cache(maxsize=2)
@@ -99,8 +110,9 @@ def _plain(row):
     return {name: value for name, value in row.items() if name != "with_land"}
 
 
-def _eased(region, rows):
-    """有真实地形的，去掉手画的圈，或者换成 with_land 写的那一份。外服的地图没和我们的地形核对过，不算有。"""
+def _eased(region, rows, enter=False):
+    """有真实地形的，去掉手画的圈，或者换成 with_land 写的那一份：只有弗利斯城是这样。它现在是单人模式的，也去掉。
+    外服的地图没和我们的地形核对过，不算有。"""
     from src.kibo import game_data, game_version
     old = {} if game_version.server() in ("ja", "zh-TW") else _by_hand(BUNDLED)
     which = _which(game_data.ROOT) if old else ()
@@ -108,7 +120,7 @@ def _eased(region, rows):
         key = _key(region, row)
         if key not in old or not _known(region, key, which):
             yield row
-        elif old[key]:
+        elif old[key] and not (CITY_OPEN and (enter or _solo)):
             yield row | old[key]
 
 
@@ -129,10 +141,46 @@ def _rows(region):
     return [_plain(row) for row in (*areas, *outer_buildings(region))]
 
 
-def definitions(region, by_land=False):
-    """这张图上哪里不能进。by_land：问的人照真实地形飞（或者是给照真实地形飞的人看的）。"""
+def definitions(region, by_land=False, enter=False):
+    """这张图上哪里不能进。by_land：问的人照真实地形飞（或者是给照真实地形飞的人看的）。
+    enter：问的是「去不去得了」，不是「这就飞过去行不行」：弗利斯城要先换成单人模式，软件自己会换（city_hands），算去得了。"""
     rows = _rows(region)
-    return [*(_eased(region, rows) if by_land else rows), *_air_walls(AIR_WALLS).get(region, ())]
+    return [*(_eased(region, rows, enter) if by_land else rows), *_air_walls(AIR_WALLS).get(region, ())]
+
+
+def drawn(region):
+    """地图上画的红圈（主人 2026-12-30：禁飞区可以去掉了）。照真实地形飞的，只画空气墙围着的、用户自己画的；以前手画的还留着两个，
+    软件照旧绕着走，里面没有蛋和宝箱，不画。弗利斯城会自己换成单人模式进去，也不画。没有真实地形的，手画的圈都还管用，照旧画。"""
+    from src.kibo import game_data
+    ours, which = _ours(BUNDLED), _which(game_data.ROOT)
+    return [row for row in definitions(region, True, True) if (key := _key(region, row)) not in ours or not _known(region, key, which)]
+
+
+@lru_cache(maxsize=1)
+def _ours(path):
+    """随软件带的那一批手画的圈，没写 with_land 的也算。空气墙不是。"""
+    try:
+        rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rows = {}
+    return {_key(region, row) for region in ("xysg", "fls") for row in (*rows.get(region, ()), *outer_buildings(region))}
+
+
+def enters():
+    """软件会不会把弗利斯城换成单人模式飞进去。退回关掉了的、玩外服的不会：那几处蛋和宝箱就别算在「还没捡」里。"""
+    from src.kibo import game_version
+    return CITY_OPEN and game_version.server() not in ("ja", "zh-TW")
+
+
+def in_city(region, x, y):
+    """是不是在弗利斯城里（多人模式下不让骑坐骑的那一片，连同外面 15 米）。只有照真实地形飞的才问得着。"""
+    return region == CITY_IN and any(town.contains((x, y)) for town in _towns(BUNDLED))
+
+
+@lru_cache(maxsize=1)
+def _towns(path):
+    from apmap.bsm.render import METERS_PER_PIXEL
+    return [Zone(town, METERS_PER_PIXEL[CITY_IN]) for town in filter(None, _by_hand(path).values())]
 
 
 def left_out(region):
@@ -201,8 +249,8 @@ def outer_buildings(region):
                   for x,y in ((3591,3428),(2627,3148),(1908,2506))]
     for (x,y),(u,v) in [((3535,2927),(3490,2800)),((2756,1886),(2969,1436))]:
         footprints.append([(x-4,y),(u-4,v),(u+4,v),(x+4,y)])
-    # 有真实地形的还留着两处，（1908，2506）和（3512，2864）：照真实地形模拟，往东横穿它们一直撞，见 docs/spec/exact-terrain-flight.md
-    return [{"name": "外围建筑", "polygon": ring, "margin_m": 60, "observed_building": True} | ({} if k in (2, 3) else {"with_land": None})
+    # 有真实地形的还留着一处，（1908，2506）：照真实地形模拟，往东北横穿还会撞、会困住（（3512，2864）12-30 重飞过，放开了），见 docs/spec/exact-terrain-flight.md
+    return [{"name": "外围建筑", "polygon": ring, "margin_m": 60, "observed_building": True} | ({} if k == 2 else {"with_land": None})
             for k, ring in enumerate(footprints)]
 
 
@@ -258,8 +306,8 @@ class Zone:
                 yield a[0]+r*cos(angle), a[1]+r*sin(angle)
 
 
-def zones(region, scale, by_land=False):
-    return [Zone(s,scale) for s in definitions(region, by_land)]
+def zones(region, scale, by_land=False, enter=False):
+    return [Zone(s,scale) for s in definitions(region, by_land, enter)]
 
 
 def exit_target(areas, p):

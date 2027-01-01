@@ -166,6 +166,8 @@ class ClearPort(route_catch.RoutePort):
             self._cut(eyes, cut)
         if not why and back:
             return True
+        if why == "retreat":
+            self.task._backfill_relocate = True     # 用一次传送点血就满（2026-12-31 实机）：下一程先传送，别带着这点血接着去捡
         if why in HURT and not self.guard.off:
             self.guard.off = SAYS[why]
             task.log_info(f"{SAYS[why]}。这一趟再被奇波缠上，只躲开，不打了。", notify=True)

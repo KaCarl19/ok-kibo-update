@@ -25,6 +25,7 @@ from src.kibo.records import BEIJING
 from src.ui import actions, look
 from src.ui.panels import Button, Link, Text, repolish
 from src.ui.panels.p_auto import number, show_number
+from src.ui.panels.p_box import PackNotice
 from src.ui.panels.p_found import List, ROWS, _font, _Paint, day_words
 from src.ui.panels.p_set import Line, Setting, choose, find, flip, going, put, small, tell
 from src.ui.texts import t
@@ -287,6 +288,7 @@ class Block(Setting):
     def __init__(self, gap: int = look.ROW_GAP):
         super().__init__(gap)
         self._was = None
+        self.notice = PackNotice(self, ("plan", "bag", "team"))
         desk().changed.connect(self.sync)
 
     def css(self) -> str:
@@ -303,7 +305,7 @@ class Block(Setting):
         one.look()
         if self._was is not None and not self.isVisible():
             return                                     # 藏着的不画，露出来的时候会再叫一次
-        seen = one.version, self.advanced(), *self.sees()
+        seen = one.version, self.advanced(), self.notice.role, *self.sees()
         if seen == self._was:
             return
         self._was, held = seen, QApplication.focusWidget()
@@ -311,6 +313,14 @@ class Block(Setting):
         self.draw()
         if held is not None and not held.isVisibleTo(self) and (rest := next((one for one in self.rests() if one.isVisibleTo(self)), None)) is not None:
             rest.setFocus()                            # 正点着的那个收起来了。不管的话焦点会跳到「拿出去」上，再按一下回车整块就跑出去了
+
+    def _no_data(self, title: str, other: str) -> tuple:
+        if self.notice.role == "other":
+            return t(other), "", ""
+        made = desk().made
+        if self.notice.role and not (made.growth or made.battle):
+            title = "raise.missing_title"
+        return t(title), *desk().lacking
 
     def sees(self) -> tuple:
         """除了 desk() 那一份，这一块还看哪几样。"""
@@ -392,7 +402,7 @@ class Fix(QFrame):
         super().__init__()
         self.setObjectName("card")
         box = QVBoxLayout(self)
-        box.setContentsMargins(12, 10, 12, 12)
+        box.setContentsMargins(*look.CARD_PAD)
         box.setSpacing(look.ROW_GAP)
         self.title, self.note, self.rest = Text(face="panel"), Text(t("raise.fix_note"), "note", "text2"), Text(face="note", ink="text2")
         self.lines, self.boxes, self.who, self.back = [], {}, None, None
@@ -663,9 +673,10 @@ class BagPanel(Block):
         made, errand = one.made, one.errand
         reading = errand is not None and errand.report is None and errand.name == READ
         counting, pack = one.due is not None, made is None or made.growth
+        self.notice.need(not pack and not (reading or counting))
         self.asking = asking = self.asking and not reading and not counting and pack
         busy = self._busy()
-        self.go.setVisible(not (reading or counting or asking) and made is not None)
+        self.go.setVisible(not (reading or counting or asking) and made is not None and self.notice.role != "other")
         self.stop.setVisible(reading and not errand.halt or counting)
         self.settled.show("stop" if reading or counting else None)
         if counting:
@@ -676,8 +687,8 @@ class BagPanel(Block):
         elif made is None:
             self._say(one.waiting)
         elif not pack:
-            note, go = one.lacking
-            self._say(t("raise.no_pack"), note)
+            title, note, go = self._no_data("raise.no_pack", "raise.missing_bag")
+            self._say(title, note)
             self.go.setText(go)
         else:
             self._say_seen(made.sheet.seen, errand)
@@ -1388,12 +1399,13 @@ class PlanPanel(Block):
 
     def _draw_head(self, made) -> None:
         one = desk()
+        self.notice.need(made is not None and not made.growth)
         sheet, wishes = made.sheet if made else None, one.mine.wishes
         title, line, go, ink = "", "", "", "text"
         if made is None:
             title = one.waiting
         elif not made.growth:
-            title, (line, go) = t("raise.no_pack"), one.lacking
+            title, line, go = self._no_data("raise.no_pack", "raise.missing_plan")
         elif not wishes:
             title, line = t("raise.start"), t("raise.start_line" if sheet.seen.at else "raise.start_blind" if one.icons else "raise.start_own")
             go = "" if sheet.seen.at or not one.icons else t("raise.go_bag")           # 没有小图，去了也认不出来：不往那颗灰的按钮上带
@@ -1712,10 +1724,11 @@ class TeamPanel(Block):
 
     def _head(self, made, fight) -> tuple:
         """(大一点的那句, 小字, 按钮上写什么)。"""
+        self.notice.need(made is not None and not made.battle)
         if made is None:
             return desk().waiting, "", ""
         if not made.battle:
-            return t("raise.no_battle"), *desk().lacking
+            return self._no_data("raise.no_battle", "raise.missing_team")
         if not made.known:
             return (t("raise.team_nobody"), *((t("raise.team_nobody_note"), t("raise.go_bag")) if desk().icons else (t("raise.team_noicons"), "")))
         if fight is None or self.picking:

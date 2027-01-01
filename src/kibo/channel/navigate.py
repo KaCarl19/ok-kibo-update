@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from src.kibo.channel import scenes as s
 from src.kibo.channel.lost import hands_off, paid_words
-from src.kibo.channel.pages import Look, Seen, clean, find, recognise, refusal
+from src.kibo.channel.pages import CHECKS, Look, Seen, clean, find, recognise, refusal
 
 STEP = .5               # 隔多久看一眼（秒）
 SAME = 3                # 连着几帧一致才算数
@@ -327,7 +327,7 @@ class Navigator:
 
     def _aim(self, here, edge, pick):
         """发之前再看一眼。画面变了（包括冒出付费画面）返回 None；按钮一直没找到返回 False；可以发了返回要点的地方。"""
-        last, start = None, self.tools.now()
+        last, start, why = None, self.tools.now(), ""
         while True:
             look, seen = self._see()
             if seen.scene != here or seen.hot:                    # 刚才还是普通的付费页，这一眼可能已经在付钱了
@@ -342,11 +342,13 @@ class Navigator:
             self._stale = refusal(look)                           # 发之前就挂在画面上的提示，不是冲着这一步来的
             if not isinstance(edge.send, s.Button):
                 return ()
-            spot = find(look, edge.send, pick)
+            spot, why = CHECKS[edge.check](look) if edge.check else (find(look, edge.send, pick), "")
             if spot and last and max(abs(spot[0] - last[0]), abs(spot[1] - last[1])) <= STILL:
                 return spot                                       # 连着两眼都在同一个地方才点
             last = spot
             if self.tools.now() - start >= FIND_S:
+                if why:
+                    raise _Halt(here, why)                        # 一直不该点：照实说为什么，不只说「没找到」
                 return False
             self.tools.sleep(STEP)
 

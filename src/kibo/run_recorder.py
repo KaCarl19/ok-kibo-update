@@ -13,12 +13,14 @@ import re
 import time
 from collections import deque
 from contextlib import suppress
+from itertools import islice
 from queue import Empty, Full, Queue
 from threading import Lock, Thread, current_thread
 from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 
+from src.kibo import run_pictures, scan_range
 from src.kibo.records import BEIJING
 
 ROOT = Path("user_data") / "runs"
@@ -53,8 +55,13 @@ def prune(root=ROOT, keep=KEEP_RUNS, writing=None):
     for folder in sorted(root.iterdir(), reverse=True):
         if not re.fullmatch(r"\d{8}_\d{6}", folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
-        pictures = [Path(one.path) for one in pictures_of(folder)]
-        if pictures and not (folder / "keep.txt").exists() and folder != (Path(writing) if writing else None):
+        marked = folder / "keep.txt"
+        if (writing and folder == Path(writing)) or marked.exists():
+            continue
+        # 留下的趟只需确认有画面，别把整夜几千张图的路径全存下来。
+        limit = 1 if len(runs) < keep else None
+        pictures = [Path(one.path) for one in islice(pictures_of(folder), limit)]
+        if pictures and not marked.exists():
             runs.append(pictures)
     samples = root.parent / "visual_height"
     spare = [p for p in samples.iterdir() if p.suffix in (".png", ".json")] if samples.is_dir() and not samples.is_symlink() else []
@@ -80,8 +87,12 @@ def keep_newest(folder, pattern, most, bytes_=None, *, young=0., at_once=50):
             files = [(one.stat(), one.path) for one in found if re.fullmatch(pattern, one.name) and one.is_file(follow_symlinks=False)]
     except OSError:
         return 0
+    now = time.time()
+    # 校时回拨后，原来存的图可能日期在将来。暂时不碰，也别让它们挤掉回拨后新存的图。
+    # 文件时刻可能比刚读的系统时钟快十几毫秒。这种要占名额，仍要过了保护时间才能删。
+    files = [file for file in files if file[0].st_mtime <= now + 1.]
     files.sort(key=lambda file: file[0].st_mtime, reverse=True)
-    spare, total, before = [], 0, time.time() - young
+    spare, total, before = [], 0, now - young
     for n, (stat, path) in enumerate(files):
         total += stat.st_size
         if (n >= most or bytes_ is not None and total > bytes_) and stat.st_mtime <= before:
@@ -140,6 +151,9 @@ class RunRecorder:
         self._burst = deque(maxlen=30)
         self._burst_next = self.start
         self._log = (self.folder / "log.jsonl").open("a", encoding="utf-8")
+        self._storage = run_pictures.share(self.folder)
+        if (reach := scan_range.metres()) != scan_range.LOW_M:         # 这一趟按多少米算扫到，头一行写着；没写的是 100。以后从记录补算要看它
+            self._write({"scan_m": round(reach)})
 
     def _write(self, row, *, image=None):
         if self._write_failed or self._stopping and current_thread() is not self._worker:
@@ -152,15 +166,20 @@ class RunRecorder:
             if image is not None:
                 path, data = image
                 try:
-                    path.write_bytes(data)
+                    saved = self._storage.write(path, data, event="frame" not in row)
                 except OSError:
                     logger.warning("跑图截图未能保存，不写入失效的图片引用", exc_info=True)
+                    saved = False
+                if not saved:
                     if "frame" not in row:
                         return False
                     row["frame"] = None
-                else:
-                    if "frame" in row:
-                        self.count += 1
+                elif "frame" in row:
+                    self.count += 1
+            if "marked" in row or "special" in row or "kibo_likely" in row:
+                self._storage.note(marked=True)
+            elif "event" in row or "egg_done" in row or "chest_done" in row or "still" in row or "probe_frame" in row:
+                self._storage.note()
             line = json.dumps(row, ensure_ascii=False) + "\n"
             try:
                 self._log.write(line)
@@ -207,7 +226,7 @@ class RunRecorder:
 
     def _feed(self, now, sample, frame, service=None):
         # 留一个位置给下探请求。只传独立副本，后台不访问任务。
-        if frame is None or not self._feed_lock.acquire(False):
+        if frame is None or not self._storage.ready() or not self._feed_lock.acquire(False):
             return
         try:
             if self._stopping or self._write_failed or now + 1e-6 < self._burst_next or self._jobs.qsize() >= 2:
@@ -249,7 +268,7 @@ class RunRecorder:
 
     def save_probe_burst(self, probe_id):
         with self._feed_lock:
-            if self._worker is None or self._stopping or self._write_failed:
+            if self._worker is None or self._stopping or self._write_failed or not self._storage.ready():
                 return
             try:
                 self._jobs.put_nowait(({"t": self.clock() - self.start}, None, probe_id))
@@ -264,7 +283,7 @@ class RunRecorder:
             self._finish_close()
 
     def _drain(self):
-        # 停止接收后只剩一个消费者，不依赖给满队列再塞入结束标记。
+        # 空闲时由收工信号唤醒。队列满时不塞信号，照样写完余下的就退。
         while not self._stopping or not self._jobs.empty():
             try:
                 job = self._jobs.get(timeout=.1)
@@ -272,6 +291,8 @@ class RunRecorder:
                 continue
             image = None
             try:
+                if job is None:
+                    return
                 if self._write_failed:
                     continue
                 meta, image, probe = job
@@ -279,13 +300,14 @@ class RunRecorder:
                     self._burst.popleft()
                 if probe is None:
                     self._burst.append((meta, _burst_jpeg(image)))
-                else:
+                elif self._storage.ready():
                     folder = self.folder / f"probe_{probe:04d}_burst"
                     folder.mkdir()
                     frames = []
                     for i, (row, data) in enumerate(self._burst):
                         name = f"{i:04d}.jpg"
-                        (folder / name).write_bytes(data)
+                        if not self._storage.write(folder / name, data, event=True):
+                            break
                         frames.append(dict(row, file=name))
                     self._write(dict(meta, probe_burst=folder.name, frames=frames))
             except Exception:
@@ -305,7 +327,7 @@ class RunRecorder:
 
     def save_probe_frame(self, frame_bgr, probe_id):
         """记录按下降键前的原尺寸画面。"""
-        if self._stopping or self._write_failed:
+        if self._stopping or self._write_failed or not self._storage.ready():
             return
         import cv2
         t = round(self.clock() - self.start, 2)
@@ -348,7 +370,7 @@ class RunRecorder:
 
     def still(self, name: str, frame):
         """存一张带名字的诊断截图（如传送拖动前后），并在日志里记一笔。"""
-        if self._stopping or self._write_failed:
+        if self._stopping or self._write_failed or not self._storage.ready():
             return
         import cv2
         h, w = frame.shape[:2]
@@ -370,6 +392,8 @@ class RunRecorder:
 
     def _tick(self, sample, frame, **extra):
         now = self.clock()
+        if not self._storage.ready():
+            frame = None
         self._feed(now, sample, frame)
         if now < self.next:
             return False
@@ -399,10 +423,15 @@ class RunRecorder:
                 self._log.close()
             except OSError:
                 logger.warning("录像日志关闭时刷新失败，尾行可能不完整", exc_info=True)
+        self._storage.release()
 
     def close(self):
         with self._feed_lock:
             if not self._stopping:
+                # 持锁期间不会有新任务排到它后面。先唤醒再置位，避免线程已经退了才加一条。
+                if self._worker is not None and self._worker.is_alive():
+                    with suppress(Full):
+                        self._jobs.put_nowait(None)
                 self._stopping = True
                 if self._hook:
                     source, read, previous = self._hook

@@ -17,11 +17,13 @@ from src.kibo.records import BEIJING, game_day
 ROOT = Path(__file__).resolve().parents[2]
 SHIPPED, FILE = ROOT / "assets" / "chests.json", ROOT / "user_data" / "chests.json"
 READY = True                     # 2026-12-24 实机：两张图 49 处开了 18 个，认出 9 只宝箱怪，没按错过东西。关回去：界面整块不露，任务不开始
-HIT_OR_CATCH = False             # 碰到宝箱怪能不能选「打掉」「抓」：手还没写完（chest_hands）。假的时候页面上不给选，一律跑开
+CATCH_RARE = False               # 开出来的宝箱怪是特殊的，能不能选「特殊的就抓」（主人 2026-12-30：只抓特殊的）。首席实机看过再打开。假的时候页面上不给选，特殊的只标在地图上、提醒他
 SURE, MAYBE, MIMIC_ONLY = 1, 2, 3            # 稳是宝箱、可能是宝箱怪、稳是宝箱怪
 SEEN, OPENED, NONE, MIMIC, UNSURE, FAILED = "看见", "开了", "没有", "宝箱怪", "没看清", "没开成"
 THERE = OPENED, MIMIC, FAILED    # 亲自到过、那里真有一个的，才占这一组今天的名额
 STATES = SEEN, *THERE, NONE, UNSURE
+LOOK_MIMIC_S = 12.               # 宝箱怪跳出来以后走远了，最多等这么多秒，看它头上有没有特殊奇波的图标（chest_hands._look_back）。填 0 就不看，跳出来就走，时间也不多算
+LOOK_S, MIMICS = (30., 80.), .2  # 看这一眼一共多花几秒：旁边有路跑的；没有的，传送走再飞回来。照推的，没有实机量过。说不准的那几处，今天有东西的里头大约几成是宝箱怪
 SCHEMA, KEEP_DAYS = 1, 7
 _lock = Lock()
 logger = logging.getLogger(__name__)
@@ -41,6 +43,7 @@ class Spot:
     state: str = ""              # 今天怎么样，没看过是空串
     at: datetime | None = None
     why: str = ""
+    feet: tuple = ()             # 开发机照真碰撞面挑好的落脚点：((从箱子往东, 往北, 比箱底高), …) 米，好的在前。只有窄地方那几处有
     side: object = None          # 从上面下不去、从旁边哪一面进得去（side_way.Side）
 
 
@@ -48,11 +51,30 @@ class Spot:
 class Tally:
     opened: int
     mimics: int
-    odd: int                     # 没看清、没开成，再去看看用得着的
+    odd: int                     # 没看清、没开成，再去看看用得着的。旁边有特殊奇波的也在里面
     looked: int                  # 亲自到过几处
     left: int                    # 还有几处没看
     reach: int                   # 一共几处去得了
     daily: float                 # 去得了的里头平均每天出几个，宝箱怪也算
+    special: int = 0             # odd 里头，旁边有特殊奇波、没去开的几处。说给人听的时候和没看清分开
+    look: float = 0.             # 碰到宝箱怪走远看一眼的那一阵，平均到每一处是几分钟
+
+
+def by_special(state, why):
+    """是不是旁边有特殊奇波才没去开的。账上记的还是「没看清」，只有缘故分得出：另起一种的话，老版本读到不认得的会把整本账当成坏的；以前存下的也这样认。"""
+    from src.kibo.egg_pick import SPECIAL
+    return state in (UNSURE, FAILED) and why.startswith(SPECIAL)            # 缘故后面可能还添了一句（chest_hands.OWED）
+
+
+def said(state, why=""):
+    """「没看清，够不着宝箱」这样一句。旁边有特殊奇波的写「没去开」，不写没看清。"""
+    return "，".join(filter(None, ("没去开" if by_special(state, why) else state, why)))
+
+
+def can_catch():
+    """「特殊的就抓」开通了没有。用的是跑图路上去抓的那一套，所以那一道门也要开着。是不是国服由叫它的那边看。"""
+    from src.kibo import catch_skips
+    return CATCH_RARE and catch_skips.READY
 
 
 def now():
@@ -74,16 +96,19 @@ def _shipped(region, _able=None):
     if data is None:
         return {}, ()
     cx, cz, side = MAPS[region]
+    feet = {int(id): tuple(map(tuple, rows)) for id, rows in data.get("feet", {}).items()}
     spots = tuple(Spot(id, group, region, 4096 + (x - cx) * 8192 / side, 4096 - (z - cz) * 8192 / side, high, kind,
-                       "" if (way := sides.get(id) if closed in SHUT else None) else closed, bool(flee), side=way)
+                       "" if (way := sides.get(id) if closed in SHUT else None) else closed, bool(flee), feet=feet.get(id, ()), side=way)
                   for id, group, x, high, z, kind, closed, flee in data["spots"])
     return {int(group): count for group, count in data["groups"].items()}, spots
 
 
 def spots(region):
     """随包的，不带今天的情况。"""
-    from src.kibo import side_way
-    return _shipped(region, side_way.able())[1]
+    from src.kibo import no_go, side_way
+    found = _shipped(region, side_way.able())[1]
+    # 弗利斯城：随包的资料是照进得去算的。进不去的，城里那几处写上为什么，不然「还剩几处」永远清不到零
+    return found if region != no_go.CITY_IN or no_go.enters() else tuple(replace(spot, closed="在禁飞区里") if not spot.closed and no_go.in_city(region, spot.x, spot.y) else spot for spot in found)
 
 
 def _read():
@@ -149,12 +174,18 @@ def chance(region, rows, leave=True):
     return out
 
 
+def _look(region, reach, size):
+    """平均一处要多花几分钟去看宝箱怪。"""
+    share = lambda spot: _shipped(region)[0][spot.group] / size[spot.group] * {MAYBE: MIMICS, MIMIC_ONLY: 1.}.get(spot.kind, 0.)
+    return sum(share(spot) * LOOK_S[bool(spot.side) or not spot.flee] for spot in reach) / len(reach) / 60 if reach and LOOK_MIMIC_S else 0.
+
+
 def tally(region, when=None, leave=True, strict=False):
     rows, size = known(region, when, strict), Counter(spot.group for spot in spots(region))
     states, reach = Counter(spot.state for spot in rows), [spot for spot in rows if _reachable(spot, leave)]
-    left = len(_todo(region, rows, leave, False))
-    return Tally(states[OPENED], states[MIMIC], len(_todo(region, rows, leave, True)) - left, sum(states.values()) - states[""] - states[SEEN], left,
-                 len(reach), sum(_shipped(region)[0][spot.group] / size[spot.group] for spot in reach))
+    left, again = len(_todo(region, rows, leave, False)), _todo(region, rows, leave, True)
+    return Tally(states[OPENED], states[MIMIC], len(again) - left, sum(states.values()) - states[""] - states[SEEN], left,
+                 len(reach), sum(_shipped(region)[0][spot.group] / size[spot.group] for spot in reach), sum(by_special(spot.state, spot.why) for spot in again), _look(region, reach, size))
 
 
 def note(region, id, state, when, why=""):

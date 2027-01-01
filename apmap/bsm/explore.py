@@ -25,8 +25,8 @@ SAVE_DELAY = 30
 COVERAGE_ALPHA = .30
 
 
-# 玩家反馈游戏内扫描范围约 100 米；可在「刷奇波」页调整。
-DEFAULT_SCAN_METERS, MIN_SCAN_METERS, MAX_SCAN_METERS, SCAN_METERS_STEP = 100, 5, 200, 5
+# 玩家反馈游戏内扫描范围约 100 米；可在「刷奇波」页调整。游戏说以后会扩大，最多调到 1000 米。
+DEFAULT_SCAN_METERS, MIN_SCAN_METERS, MAX_SCAN_METERS, SCAN_METERS_STEP = 100, 5, 1000, 5
 
 
 def clamp_scan_meters(value, default=DEFAULT_SCAN_METERS):

@@ -16,12 +16,16 @@ MADE = TW, JA                                           # 软件做了的外服�
 NOT_MADE = "这是韩服，软件没有做韩服"
 RUN, EGG, CHEST, HUNT = "run", "egg", "chest", "hunt"
 SIDE = "side"                                           # 捡蛋、捡宝箱时从旁边飞进去。不是单独的一样功能，所以不在 JOBS 里
-JOBS = {RUN: "跑图", EGG: "捡蛋", CHEST: "捡每日宝箱", HUNT: "打群落"}
+JOBS = {RUN: "跑图", EGG: "捡蛋", CHEST: "捡每日宝箱", HUNT: "反复打奇波"}
 OPEN, TRY, SHUT = "open", "try", "shut"                 # 开着；他点了头先试一个；关着
 # 外服每样功能开没开，没写的都是关着。放开一格要满足哪几条、谁来改，见 docs/spec/servers.md
-CAN = {TW: {RUN: OPEN, EGG: TRY, CHEST: TRY, HUNT: SHUT},
-       JA: {RUN: OPEN, EGG: TRY, CHEST: TRY, HUNT: SHUT}}
+CAN = {TW: {RUN: OPEN, EGG: TRY, CHEST: TRY, HUNT: TRY},
+       JA: {RUN: OPEN, EGG: TRY, CHEST: TRY, HUNT: TRY}}
+HUNTED = TW, JA                                         # 反复打奇波要的字核过的外服：调世界等级、关页面、打架的手只认这几个，别的服就算上面那格开了也不动
+# 画面上是哪几种文字才动手。没写的：那个服自己的文字和简体都行。日服的等级面板有两处日文官方文字表里没有，日文原文的画面先不动
+READS = {(JA, HUNT): (CN,)}
 EXE, EXE_JA = "azurpromilia.exe", "azurpromiliajp.exe"               # 国服、台服、韩服的程序一个名字
+TEXTS = {CN: "简体中文", TW: "繁体中文", JA: "日文"}      # 画面上是什么文字。和哪个服是两样：外服可以打翻译补丁、可以调文字
 FOREIGN = "0release"                                    # 外服资源清单的名字开头，国服是数字
 PACKAGE = "raw_streaming_package"
 _NAME = re.compile(rf"(\d+|{FOREIGN})_{PACKAGE}_(\d+)\.bytes")
@@ -118,11 +122,12 @@ def of_game(exe, *, registry=None) -> Proof:
 
 def settle(chosen, proof, screen) -> tuple[str | None, str]:
     """他选的、游戏文件、画面，三样合起来：(按哪个服读字和提醒, 哪里对不上)。对不上的，除了跑图一律不做。
-    chosen 没选是空串；screen 是光看画面认出来的，没认出是 None。先听他的，再听确凿的文件，再听画面。文件像韩服的，别的都不听。"""
+    chosen 没选是空串；screen 是光看画面认出来的，没认出是 None。先听他的，再听确凿的文件，再听画面。文件像韩服的，别的都不听。
+    文件确凿是外服的，画面上是什么文字不当哪个服的证据：打了翻译补丁的日服，整屏都是简体（玩家 2026-12-30）。"""
     if proof.lang == KO:
         return KO, NOT_MADE
     lang = chosen or (proof.lang if proof.sure else None) or screen or proof.lang
-    said = [(who, one) for who, one in (("你选的", chosen), ("游戏文件", proof.lang), ("画面上看", screen)) if one]
+    said = [(who, one) for who, one in (("你选的", chosen), ("游戏文件", proof.lang), ("画面上看", None if proof.sure and proof.lang in MADE else screen)) if one]
     if len({one for _, one in said}) > 1:
         return lang, "，".join(f"{who}是{NAMES.get(one, '国服')}" for who, one in said)
     if lang in NAMES and not (proof.lang and proof.sure):
@@ -135,10 +140,18 @@ def gate(lang, job) -> str:
     return OPEN if lang == CN else CAN.get(lang, {}).get(job, SHUT)
 
 
+def unread(lang, screen) -> str:
+    """这个外服的画面上是软件读不准的文字，说给他听的那句；读得了的是空串。它自己的文字和简体都读得了，没认出来的（None）不归这里说。"""
+    if screen in (None, lang, CN):
+        return ""
+    return f"游戏里的文字是{TEXTS.get(screen, '别的')}，软件在{NAMES.get(lang, '这个服')}只读得了{TEXTS.get(lang, '它自己的文字')}和简体中文。这是文字的缘故，不是选错了服"
+
+
 def may(lang, job, *, agreed: bool, screen: str | None) -> str:
     """这个服现在能不能做这样功能。空串是能，不然是给他看的缘故。每动一下以前都问。
 
-    lang 是 settle 说的；agreed 是「这个服没人试过」点过头没有（consent 的 new_server）；screen 是光看画面认出来的。"""
+    lang 是 settle 说的；agreed 是「这个服没人试过」点过头没有（consent 的 new_server）；screen 是光看画面认出来的文字。
+    开没开看服，不看文字。外服的画面，它自己的文字和简体都读得了；别的读不准，不动手。只认得一种的写在 READS。"""
     who = lang or screen
     if who == KO:
         return NOT_MADE
@@ -154,6 +167,14 @@ def may(lang, job, *, agreed: bool, screen: str | None) -> str:
     what = JOBS.get(job, "这一样")
     if (now := gate(lang, job)) == SHUT:
         return f"{name}现在还不能{what}，这一样还没做好"
-    if screen != lang:
-        return f"画面上还没认出是{name}，先不动手" if screen is None else f"说是{name}，画面上看着是{NAMES.get(screen, '国服')}，先不动手"
+    only = "、".join(TEXTS[one] for one in READS.get((lang, job), ()))
+    if screen is None and only:
+        return f"画面上还没认出是{only}，先不{what}：{name}现在只有画面是{only}的才行。请把菜单、对话都关掉，站在大世界里，再点开始"
+    if screen is None:
+        return f"画面上还没认出是{name}，先不动手（游戏里的文字不是{TEXTS.get(lang, '它自己的')}、简体中文的，软件读不了）"
+    if said := unread(lang, screen):
+        return f"{said}，先不动手"
+    if only and screen not in READS[lang, job]:
+        return (f"游戏里有{TEXTS[screen]}，先不{what}。{name}{what}现在只认得{only}的画面（打了汉化的）：换世界等级要看的那几处{TEXTS[screen]}还没有核对过，怕按错。"
+                f"汉化没翻全、旁边玩家的名字是{TEXTS[screen]}的，也会这样：走到没人的地方再点一次开始。跑图、捡蛋、捡宝箱不受影响")
     return "" if agreed or now == OPEN else f"{name}的{what}还没有人试过，要你先点头"

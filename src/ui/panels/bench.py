@@ -20,14 +20,13 @@ from PySide6.QtCore import QEasingCurve, QEvent, QMargins, QPoint, QRect, QRectF
 from PySide6.QtGui import QColor, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QScrollBar, QVBoxLayout, QWidget
 from ok.ui.qt.kit.feedback import Pill
-from ok.ui.qt.kit.labels import Label
 from ok.ui.qt.kit.theme import theme
 from ok.ui.qt.kit.window import TITLE_BAR_HEIGHT
 
 from src.ui import look, native
 from src.ui.floating import Placeholder, _Quiet, glyph
 from src.ui.layout_store import OWN, Board
-from src.ui.panels import Body, Button, name_all, named, style
+from src.ui.panels import Body, Button, Text, _building, name_all, named, style
 from src.ui.texts import t
 
 GAP, MARGIN, HEAD = look.PANEL_GAP, look.BENCH_EDGE, look.PANEL_HEAD
@@ -160,7 +159,7 @@ class Panel(QFrame):
         head = QWidget()
         head.setFixedHeight(HEAD)
         row = QHBoxLayout(head)
-        row.setContentsMargins(12, 0, 6, 0)
+        row.setContentsMargins(look.PANEL_PAD[0], 0, 6, 0)
         row.setSpacing(6)
         self.grip = QLabel()
         self.grip.setFixedSize(16, 16)
@@ -169,7 +168,8 @@ class Panel(QFrame):
         self.move_button.clicked.connect(lambda: self.nudge.emit(self.slot))
         self.out_button = self._out_button()
         row.addWidget(self.grip)
-        row.addWidget(Label(self.title_text, "strong"))
+        self.heading = Text(self.title_text, "panel", wrap=False)
+        row.addWidget(self.heading)
         if self.label:
             row.addWidget(self.label)
         row.addStretch(1)
@@ -399,9 +399,21 @@ class Workbench(QWidget):
         """第一次用到才造，造好就不扔。里面还是空的，内容由 house() 送来。"""
         shell = self.made.get(slot)
         if shell is None:
-            body = self.content(slot)                       # 先造内容：造不出来就什么都不留下
-            shell = self.made[slot] = Panel(self.panels[slot.rpartition("/")[2]], self, slot)
+            shell = Panel(self.panels[slot.rpartition("/")[2]], self, slot)
             shell.hide()                                    # 不说藏，台面露面时它跟着露面，浮在别的东西上面
+            # 新内容直接在外壳里造。先当独立窗口造好再搬进来，Qt 会给整棵控件树再套一遍样式。
+            token = _building.set(shell)
+            try:
+                body = self.content(slot)
+            except Exception:
+                shell.deleteLater()
+                raise
+            finally:
+                _building.reset(token)
+            if isinstance(body, Text):                      # 做坏了只留一句提示，半成品也要清掉
+                for part in shell.findChildren(Body):
+                    part.deleteLater()
+            self.made[slot] = shell
             shell.body = body
             shell.set_editing(self.editing, self.live)
             shell.hand = lambda panel, event: self.hand(panel, event)
@@ -995,9 +1007,13 @@ def in_order(areas, before: QWidget | None = None) -> None:
     """按 Tab 键走的先后和眼前看到的一样。控件是陆续造出来的，默认先后不对。areas 里一片接一片，片里保持原来的先后。
     before 是排在它们前面的那个控件。"""
     chains = {area: [] for area in areas}
+    # 焦点链串着所有打开过的页。只问这几块里的控件，刚挪进来、暂时藏着的也算。
+    members = set(chains)
+    for area in chains:
+        members.update(area.findChildren(QWidget))
     first = widget = areas[0]
     while True:                        # Qt 把整个窗口的控件串成一圈，顺着走一遍，看每个能用键盘点到的在哪一片里
-        if widget.focusPolicy() & Qt.FocusPolicy.TabFocus:
+        if widget in members and widget.focusPolicy() & Qt.FocusPolicy.TabFocus:
             up = widget
             while up is not None and up not in chains:
                 up = up.parentWidget()

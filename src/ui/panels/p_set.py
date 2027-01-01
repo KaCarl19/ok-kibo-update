@@ -8,7 +8,8 @@ from datetime import datetime
 import re
 import time
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 from ok.ui.qt.common.config import Language, cfg
 from ok.ui.qt.kit.feedback import Pill, show_toast
@@ -18,9 +19,9 @@ from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 from ok.util import GlobalConfig as G
 
-from src.kibo import consent, data_pack, game_version, launcher_version, mirror_git, servers, stats_cloud
+from src.kibo import consent, data_pack, game_version, hotkeys as rules, launcher_version, mirror_git, servers, stats_cloud
 from src.kibo.records import BEIJING
-from src.ui import actions, app_icons, look
+from src.ui import actions, app_icons, chain_guard, hotkeys, look
 from src.ui.floating import main_window
 from src.ui.panels import Body, Button, Feed, Text, named
 from src.ui.texts import t
@@ -198,7 +199,7 @@ class Ask(QFrame):
         super().__init__()
         self.setObjectName("card")
         box = QVBoxLayout(self)
-        box.setContentsMargins(12, 10, 12, 12)
+        box.setContentsMargins(*look.CARD_PAD)
         box.setSpacing(look.ROW_GAP)
         self.text = Text()
         self.no, self.other, self.yes = small("", self.drop), small("", lambda: self._agree(False)), small("", self._agree, "primary")
@@ -285,34 +286,176 @@ class LookPanel(Setting):
 
 
 # ---- 快捷键 ----
+class KeyPick(Button):
+    """点一下，再按想要的键，像游戏里改按键那样。按 Esc、点别处就不换了。"""
+    picked = Signal(str)                                       # 统一的写法；认不出的键是空的
+    waiting = False                                            # 造到一半 Qt 就会来问 event，所以写在这里
+    WIDE = 118
+    SHORT = {"Return": "Enter", "PgUp": "Page Up", "PgDown": "Page Down", "Ins": "Insert", "Del": "Delete", "ScrollLock": "Scroll Lock", "Print": "Print Screen"}       # Qt 的叫法 → 我们的
+    HELD = ((Qt.KeyboardModifier.ControlModifier, Qt.Key.Key_Control, "Ctrl"), (Qt.KeyboardModifier.AltModifier, Qt.Key.Key_Alt, "Alt"),
+            (Qt.KeyboardModifier.ShiftModifier, Qt.Key.Key_Shift, "Shift"), (Qt.KeyboardModifier.MetaModifier, Qt.Key.Key_Meta, "Win"))
+
+    def __init__(self, label: str):
+        super().__init__(size="small", name=label)
+        self.label, self.key = label, ""
+        self.setToolTip(t("set.key_tip"))
+        self.clicked.connect(self._wait)
+
+    def sizeHint(self) -> QSize:
+        return super().sizeHint().expandedTo(QSize(self.WIDE, 0))               # 两行的框一样宽，换了键也不跳。样式表里写着最窄多宽，setMinimumWidth 不管用
+
+    minimumSizeHint = sizeHint
+
+    def _wait(self) -> None:
+        self.waiting = True
+        hotkeys.waiting = self                                 # 现在用着的两个键 Windows 直接交给我们，这里收不到，由那边送过来
+        self._ask_for("")
+        self.setFocus()
+
+    def rest(self) -> None:
+        self.waiting = False
+        if hotkeys.waiting is self:
+            hotkeys.waiting = None
+        self.show_key(self.key)
+
+    def _ask_for(self, held: str) -> None:
+        self.setText(f"{held}+…" if held else t("set.key_press"))
+
+    def show_key(self, key: str) -> None:
+        self.key = key
+        if not self.waiting:
+            self.setText(key or t("set.hotkey_none"))
+            self.setAccessibleName(f"{self.label}：{key or t('set.hotkey_none')}")
+
+    def take(self, key: str) -> None:
+        self.rest()
+        self.picked.emit(key)
+
+    def event(self, event) -> bool:
+        if self.waiting and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):       # 不然 Tab 先被拿去换焦点，Alt 加字母先被菜单拿走
+            event.accept()
+            if event.type() != QEvent.Type.ShortcutOverride:
+                self._hear(event)
+            return True
+        return super().event(event)
+
+    def _hear(self, event) -> None:
+        down, key = event.type() == QEvent.Type.KeyPress, event.key()
+        held = [name for flag, own, name in self.HELD if (down if key == own else bool(event.modifiers() & flag))]          # 正按下、正松开的那一个，系统还没算进去
+        if any(key == own for _flag, own, _name in self.HELD):
+            self._ask_for("+".join(held))
+        elif down and not event.isAutoRepeat():                # 按回车点开的，手还没松
+            if key == Qt.Key.Key_Escape and not held:
+                self.rest()
+                return
+            name = QKeySequence(key).toString()
+            last = rules.named(event.nativeVirtualKey()) or rules.PLAIN.get(self.SHORT.get(name, name).lower(), "")          # 按着 Shift 的数字，Qt 说的是上面那个符号
+            self.take("+".join((*held, last)) if last else "")
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if self.waiting:
+            self.rest()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if self.waiting:
+            self.rest()
+
+
 class HotkeyPanel(Setting):
-    """按哪个键停止。框架只能用这四个。"""
-    KEYS, KEY = ("F9", "F10", "F11", "F12"), "Start/Stop"
+    """暂停、停止两个键。停止键能存在框架里的照旧存在框架里，别的存在我们自己的文件里，见 docs/spec/hotkeys.md。"""
+    KEY = hotkeys.START_STOP                                   # 框架要带人来改停止键的时候，说的是这个名字
+    ROWS = ((hotkeys.PAUSE, "set.pause_line"), (hotkeys.STOP, "set.hotkey_line"))
 
     def __init__(self):
         super().__init__()
-        self.key = choose(self.KEYS, self._pick)
-        self.key.setPlaceholderText(t("set.hotkey_none"))
-        self.line = Line(t("set.hotkey_line"), self.key)
-        self.box.addWidget(self.line)
+        self.picks, self.clears, self.lines, self.said = {}, {}, {}, {}
+        for which, name in self.ROWS:
+            holder, pick = QWidget(), KeyPick(t(name))
+            pick.picked.connect(lambda key, which=which: self._pick(which, key))
+            pick.clicked.connect(lambda _on=False, which=which: self._asking(which))
+            clear = small("", lambda which=which: self._clear(which), "subtle", icon="x", name=f"{t('set.key_clear')}：{t(name)}")
+            clear.setToolTip(t("set.key_clear"))
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            row.addWidget(pick)
+            row.addWidget(clear)
+            self.picks[which], self.clears[which], self.lines[which] = pick, clear, Line(t(name), holder)
+            self.box.addWidget(self.lines[which])
+        self.key = self.picks[hotkeys.STOP]
+        self.back = small(t("set.key_reset"), self._reset, "subtle")
+        self.box.addWidget(self.back, 0, Qt.AlignmentFlag.AlignLeft)
         self.box.addStretch(1)
         self.paint_style()
 
-    def _pick(self, i: int) -> None:
-        options("Basic Options")[self.KEY] = self.KEYS[i]
+    @staticmethod
+    def _other(which: str) -> str:
+        return hotkeys.PAUSE if which == hotkeys.STOP else hotkeys.STOP
+
+    def _asking(self, which: str) -> None:
+        self.said.pop(which, None)
         self.sync()
-        QTimer.singleShot(400, self, self.sync)        # 顶栏在另一个线程里换键，十分之一秒看一次，换完才知道有没有被占
+
+    def _pick(self, which: str, key: str) -> None:
+        self.said[which] = self._try(which, key)
+        self._shown()
+
+    def _try(self, which: str, key: str) -> str:
+        """换成这个键。没换成的返回为什么，原来那个照旧。"""
+        now, other = hotkeys.key(which), hotkeys.key(self._other(which))
+        if key and key == now:
+            return ""
+        if why := rules.why_not(key, other, getattr(find(), "config", None)):
+            return t(f"set.key_{why}", key=key, last=rules.split(key)[1], other=t(dict(self.ROWS)[self._other(which)]))
+        if rules.split(key)[1] != rules.split(now)[1] and not hotkeys.free(key):         # 先试占一下：跑到一半换成一个占不到的，就没有键能停了
+            return t("set.key_kept" if now else "set.key_kept_none", key=key, now=now)
+        return self._saved(hotkeys.book().put(hotkeys.basic_options(), which, key))
+
+    @staticmethod
+    def _saved(done: bool) -> str:
+        return "" if done else t("set.key_unsaved")
+
+    def _clear(self, which: str) -> None:
+        manager = self._manager()
+        if which == hotkeys.STOP and going(find()) and manager is not None and manager.uses_child_session() is not True:
+            self.said[which] = t("set.key_keep")
+        else:
+            self.said[which] = self._saved(hotkeys.book().put(hotkeys.basic_options(), which, ""))
+        self._shown()
+
+    @staticmethod
+    def _manager():
+        from ok import og
+        return getattr(og, "device_manager", None)
+
+    def _reset(self) -> None:
+        self.said = {hotkeys.STOP: self._saved(hotkeys.book().reset(hotkeys.basic_options()))}
+        self._shown()
+        self.key.setFocus()                                    # 这个按钮马上收起来，焦点别跳到标题旁边的「拿出去」上
+
+    def _shown(self) -> None:
+        self.sync()
+        QTimer.singleShot(400, self, self.sync)                # 顶栏在另一个线程里换键，十分之一秒看一次，换完才知道有没有被占
 
     def sync(self) -> None:
         bar = getattr(main_window(self), "run_bar", None)
-        key = (options("Basic Options") or {}).get(self.KEY)
-        put(self.key, self.KEYS.index(key) if key in self.KEYS else -1)
-        if key not in self.KEYS:
-            self.line.tell(t("state.need.hotkey_none"), "warn")
-        elif getattr(bar, "_kibo_hotkey_ok", True) is False:
-            self.line.tell(t("set.hotkey_busy", key=key), "warn")
-        else:
-            self.line.tell(t("set.hotkey_note"))
+        for which, okay, none, note in ((hotkeys.PAUSE, "_kibo_pause_ok", "set.pause_none", "set.pause_note"), (hotkeys.STOP, "_kibo_hotkey_ok", "state.need.hotkey_none", "set.hotkey_note")):
+            key, line = hotkeys.key(which), self.lines[which]
+            self.picks[which].show_key(key)
+            self.clears[which].setEnabled(bool(key))
+            if self.picks[which].waiting:
+                line.tell(t("set.key_press_note"))
+            elif said := self.said.get(which):
+                line.tell(said, "warn")
+            elif not key:
+                line.tell(t(none), "warn" if which == hotkeys.STOP else "text2")
+            elif getattr(bar, okay, True) is False:
+                line.tell(t("set.hotkey_busy", key=key), "warn")
+            else:
+                line.tell(t(note))
+        self.back.setVisible(not hotkeys.book().plain(hotkeys.basic_options()))
 
 
 # ---- 通知 ----
@@ -480,12 +623,21 @@ def agreed_on(at: str) -> str:
 
 RIDE = "跑图时开启 AI 操控通道"                                 # 跑图任务的一项设置
 NAMES = {"act_ai": "set.consent_ai_for", "send_ai_text": "set.consent_text", "send_ai_image": "set.consent_image",
-         "upload_found": "set.consent_found", "send_phone": "set.consent_phone", "first_r2": "set.consent_first", "new_server": "set.consent_new"}
+         "upload_found": "set.consent_found", "upload_farm": "set.consent_farm", "send_phone": "set.consent_phone", "first_r2": "set.consent_first", "new_server": "set.consent_new",
+         "force_server": "set.consent_force"}
+
+
+def _aiming() -> bool:
+    """跑图的任务正在用星结卡抓：瞄着，或者卡还在飞。"""
+    from src.tasks import route_catch
+    return getattr(find(), "catching", "") == route_catch.AIMING
 
 
 def _who(item) -> str:
-    """同意给谁，给人看的写法：外服那一条记的是 ja:egg，写成「日服捡蛋」。"""
+    """同意给谁，给人看的写法：外服那一条记的是 ja:egg，写成「日服捡蛋」；强制按别的服跑的记的是 zh-CN:ja。"""
     lang, _, job = item.who.partition(":")
+    if item.id == "force_server":
+        return t("set.consent_pair", mine=servers.NAMES.get(lang, "国服"), file=servers.NAMES.get(job, "国服"))
     return servers.NAMES[lang] + servers.JOBS[job] if item.id == "new_server" and lang in servers.NAMES and job in servers.JOBS else item.who
 
 
@@ -544,7 +696,7 @@ class ConsentPanel(Setting):
             if item.id != "send_phone":
                 title = t("set.consent_hunt") if (item.id, item.who) == actions.HUNTING else t(NAMES[item.id], who=_who(item))
                 got.append((title, agreed_on(item.at), back, lambda item=item, title=title: self._end(item, title),
-                            *([(t("stats.sent"), self._see_share)] if item.id == stats_cloud.KIND and stats_cloud.opened() else [])))
+                            *([(t("stats.sent"), self._see_share)] if item.id in (stats_cloud.KIND, stats_cloud.FARM_KIND) and stats_cloud.opened() else [])))
         if days := self._left_there():
             got.append((t("set.consent_left"), t("set.consent_left_note", n=days), t("set.consent_left_go"), self._see_share))
         return got
@@ -553,7 +705,8 @@ class ConsentPanel(Setting):
     def _left_there(self) -> int:
         """不参加大家的统计了，以前传过的还有几天在那边。正请那边删着的不算。"""
         from src.ui.panels import p_stats              # 它要用这里的小件，写在最上面会绕圈
-        if not stats_cloud.opened() or consent.given(stats_cloud.KIND) or not consent.ever(stats_cloud.KIND):
+        kinds = (stats_cloud.KIND, stats_cloud.FARM_KIND)
+        if not stats_cloud.opened() or any(map(consent.given, kinds)) or not any(map(consent.ever, kinds)):
             return 0
         state = p_stats.desk().share.state()
         return 0 if state.erasing else state.sent
@@ -562,20 +715,27 @@ class ConsentPanel(Setting):
         self.ask(Press("", "see_share"))
 
     def _end(self, item, title: str) -> None:
-        """正在做的就是这件事，马上停，不等它把眼前这一个也做完。反复打奇波的，停下以前还要把世界等级调回去。"""
+        """正在做的就是这件事，马上停，不等它把眼前这一个也做完。反复打奇波的，停下以前还要把世界等级调回去。
+        「抓宝箱怪」也一样：捡宝箱的这一趟说好了要抓的，停下。正瞄着、卡还在飞的不从外面硬停：任务每一眼都会问，自己收手，看完投出去的那一张，再整趟停（chest_hands._taken_back）。"""
         facts, one, errand = self.fed.facts, (item.id, item.who), getattr(find("AIControlTask"), "errand", None)
         job = item.who.partition(":")[2] if item.id == "new_server" else {actions.PICKING: "egg", actions.HUNTING: "hunt", actions.CHESTING: "chest"}.get(one)
-        doing = facts is not None and facts.phase != "idle" and (job == "egg" and (facts.picking or facts.egg) or job == "hunt" and facts.flown == "hunt"
-                                                                     or job == "chest" and (facts.flown == "chest" or facts.chest))
-        if doing:
+        on = facts is not None and facts.phase != "idle"
+        chests = on and bool(facts.flown == "chest" or facts.chest)
+        catcher = getattr(find(), "_catcher", None) if on and one == actions.CATCHING and actions.mimic() == "catch" else None          # 这一趟去抓特殊奇波的那一位
+        rare = catcher is not None and catcher.mimics
+        doing = on and (job == "egg" and (facts.picking or facts.egg) or job == "hunt" and facts.flown == "hunt" or chests and (job == "chest" or rare)
+                      or item.id == "force_server" and item.who == ":".join(game_version.clash()))
+        hand = rare and catcher.hand
+        only = not doing and bool(hand and hand.get("mimic"))          # 跑图路上正抓着的就是它：这只不抓了，图接着跑
+        if doing and not (rare and _aiming()):
             actions.press_stop()                            # 先叫停再收回。反过来，流程自己查到没同意也会叫一次停，两次叠起来就成了「马上放手」
         elif one == actions.SENDING and errand is not None and errand.name in ("home_dispatch", "home_swap") and errand.report is None:
             doing = errand.halt = True                      # 只叫停这一件。照上面那样停，会把给别的 AI 用的接口一起关掉，还不让它自己再开
         consent.withdraw(item.id, item.who)
         if doing:
             self.ask(Press("", "game_up"))
-        left = item.id == stats_cloud.KIND and self._left_there()
-        tell(self, t("toast.share_left") if left else t("toast.risk_off") if doing else t("toast.taken_back", name=title))
+        left = item.id in (stats_cloud.KIND, stats_cloud.FARM_KIND) and self._left_there()
+        tell(self, t("toast.share_left") if left else t("toast.risk_off") if doing else t("toast.mimic_off") if only else t("toast.taken_back", name=title))
         self.sync()
 
     def _done(self, act, title: str) -> None:
@@ -646,12 +806,14 @@ class SoftwarePanel(Setting):
         self.exit_game = self._switch("Exit App when Game Exits")
         self.menu = self._switch(G.CREATE_START_MENU_SHORTCUT)
         self.desk = self._switch(G.CREATE_DESKTOP_SHORTCUT)
-        self.boot = flip(lambda on: self._launcher(G.APP_LAUNCHER_AUTO_START, bool(on)))
+        self.boot = flip(self._boot)
+        self.opens = flip(lambda on: self._launcher(G.APP_LAUNCHER_AUTO_START, bool(on)))
         self.update_way = choose([t(name) for _value, name in UPDATES], lambda i: self._launcher(G.APP_LAUNCHER_UPDATE_METHOD, UPDATES[i][0]))
         self.menu_line, self.desk_line = Line(t("set_adv.icon_menu"), self.menu), Line(t("set_adv.icon_desk"), self.desk)
-        self.boot_line, self.update_line = Line(t("set_adv.boot"), self.boot), Line(t("set_adv.update_way"), self.update_way)
+        self.boot_line, self.opens_line = Line(t("set_adv.boot"), self.boot, t("set_adv.boot_note")), Line(t("set_adv.with_launcher"), self.opens)
+        self.update_line = Line(t("set_adv.update_way"), self.update_way)
         for line in (Line(t("set_adv.tray"), self.close_way), Line(t("set_adv.start_game"), self.start_game),
-                     Line(t("set_adv.exit_game"), self.exit_game), self.menu_line, self.desk_line, self.boot_line, self.update_line):
+                     Line(t("set_adv.exit_game"), self.exit_game), self.menu_line, self.desk_line, self.boot_line, self.opens_line, self.update_line):
             self.box.addWidget(line)
         self.box.addStretch(1)
         self.paint_style()
@@ -671,6 +833,12 @@ class SoftwarePanel(Setting):
     def _launcher(self, key: str, value) -> None:
         if (config := options(G.APP_LAUNCHER_OPTION_NAME)) is not None:
             config[key] = value
+        self.sync()
+
+    def _boot(self, on: bool) -> None:
+        """电脑重启以后接着做没做完的单子。只记下来：登记、删掉由 chain_guard 跟着单子做，单子没在做的时候什么都不登记。"""
+        self.mode().prefs.put(**{chain_guard.BOOT: bool(on)})
+        chain_guard.keep().boot_moved()
         self.sync()
 
     def _close(self, i: int) -> None:
@@ -694,10 +862,14 @@ class SoftwarePanel(Setting):
             line.setVisible(bool(app_icons.kind()) and not (kinds.get(key) or {}).get("hidden"))
             line.tell("" if basic.get(key) is True else t("set_adv.icon_off"))
         launcher = options(G.APP_LAUNCHER_OPTION_NAME)
-        for line in (self.boot_line, self.update_line):
+        on = self.mode().prefs.data.get(chain_guard.BOOT) is True
+        put(self.boot, on)
+        why = chain_guard.keep().boot_said if on else ""
+        self.boot_line.tell(t({"blocked": "set_adv.boot_blocked", "denied": "set_adv.boot_failed", "long": "set_adv.boot_failed"}.get(why, "set_adv.boot_note")), "warn" if why in ("blocked", "denied", "long") else "text2")
+        for line in (self.opens_line, self.update_line):
             line.setVisible(launcher is not None)
         if launcher is not None:
-            put(self.boot, launcher.get(G.APP_LAUNCHER_AUTO_START) is True)
+            put(self.opens, launcher.get(G.APP_LAUNCHER_AUTO_START) is True)
             put(self.update_way, next((i for i, (value, _name) in enumerate(UPDATES) if value == launcher.get(G.APP_LAUNCHER_UPDATE_METHOD)), -1))
 
 
@@ -711,8 +883,18 @@ class ServerPanel(Setting):
         self.way = choose([t(name) for _lang, name in self.WAYS], self._pick)
         self.line = Line(t("set.server_line"), self.way)
         self.box.addWidget(self.line)
+        self.force = small(t("set.server_force"), self._force)         # 选的服和开着的游戏不是一个才露出来
+        self.box.addWidget(self.force, 0, Qt.AlignmentFlag.AlignLeft)
+        self.force.hide()
         self.box.addStretch(1)
         self.paint_style()
+
+    def _force(self) -> None:
+        """「我知道，就按我选的跑」和「不强制了」。记的是（他选的, 游戏文件是哪个）这一对，换了哪一头都重新问。"""
+        if pair := game_version.clash():
+            who = ":".join(pair)
+            self.failed = not (consent.withdraw("force_server", who) if game_version.forced(pair[1]) else actions.nod("force_server", who))
+        self.sync()
 
     def _pick(self, i: int) -> None:
         try:
@@ -726,8 +908,15 @@ class ServerPanel(Setting):
         lang, busy = game_version.chosen(), going(find())
         put(self.way, next(i for i, (key, _name) in enumerate(self.WAYS) if key == lang))
         name = {key: t(words) for key, words in self.WAYS}.get(game_version.server(), "")
+        pair = game_version.clash()
+        forced = bool(pair) and bool(game_version.forced(pair[1]))
+        self.force.setText(t("set.server_force_off" if forced else "set.server_force"))
+        self.force.setVisible(bool(pair) and not busy)
         if busy or self.failed:
             self.line.tell(t("set.wait_run" if busy else "set.server_failed"), "text2" if busy else "warn", works=not busy)
+        elif pair:
+            mine, file = (servers.NAMES.get(one, "国服") for one in pair)
+            self.line.tell(t("set.server_forced" if forced else "set.server_clash", mine=mine, file=file), "text2" if forced else "warn")
         elif lang in servers.MADE:
             self.line.tell(t("set.server_away_note", server=name, jobs=able(lang)))
         elif lang:
@@ -777,7 +966,16 @@ class AboutPanel(Setting):
         for button in (self.sponsor, self.source, self.old_look, self.reset):
             flow.addWidget(button)
         self.box.addWidget(buttons)
-        self.box.addWidget(self.mirror)
+        self.downloads = Button(t("mirror.alternative"), "chevron-right", size="small")
+        self.downloads.setCheckable(True)
+        self.downloads.toggled.connect(self._downloads)
+        self.downloads.toggled.connect(lambda on: self.downloads.set_icon("chevron-down" if on else "chevron-right"))
+        self.box.addWidget(self.downloads, 0, Qt.AlignmentFlag.AlignLeft)
+        self.optional = QWidget()
+        inside = QVBoxLayout(self.optional)
+        inside.setContentsMargins(0, 0, 0, 0)
+        inside.addWidget(self.mirror)
+        self.box.addWidget(self.optional)
         from src.ui.panels.p_account import AccountsBlock      # 它要用这里的小件，写在最上面会绕圈
         self.accounts = AccountsBlock()                        # 用过的游戏号，只用过一个的不出现
         self.box.addWidget(self.accounts)
@@ -796,6 +994,12 @@ class AboutPanel(Setting):
             QPushButton#version {{background:transparent; border:1px solid transparent; border-radius:4px; padding:4px 0; text-align:left;
                                   color:{look.color('text')}; font-size:{look.FONTS['body'][0]}px;}}
             QPushButton#version:focus {{border-color:{look.color('accent')};}}"""
+
+    def _downloads(self) -> None:
+        """简易里先留免费的更新按钮。用过备用下载的人，保留原有入口和删除按钮。"""
+        fold = not self.advanced() and not self.mirror.isHidden() and self.mirror.kept.isHidden() and not self.mirror.busy
+        self.downloads.setVisible(fold)
+        self.optional.setVisible(not self.mirror.isHidden() and (not fold or self.downloads.isChecked()))
 
     # ---- 版本 ----
     def _count(self) -> None:
@@ -893,6 +1097,7 @@ class AboutPanel(Setting):
         self._meet_card()
         self.accounts.sync()
         self.mirror.sync()
+        self._downloads()
         self.version.setText(t("set.ver", ver=_version()))
         self.check.setVisible(self._card is not None)
         self._show_news()

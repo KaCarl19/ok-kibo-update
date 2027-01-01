@@ -147,7 +147,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
             "sweep": {
                 "enabled": True,
                 "visible": "bad",
-                "mount_radius": 300, "foot_radius": -2,
+                "mount_radius": 3000, "foot_radius": -2,
                 "day": "2026-12-02",
                 "strokes": {
                     "xysg": [[[100, 200, 35], ["bad", 1], [-50, 99999, 100]], []],
@@ -157,7 +157,7 @@ class SweepPersistenceAndRenderTests(unittest.TestCase):
         })["sweep"]
         self.assertTrue(cleaned["enabled"])
         self.assertTrue(cleaned["visible"])
-        self.assertEqual(cleaned["mount_radius"], 200)
+        self.assertEqual(cleaned["mount_radius"], 1000)
         self.assertEqual(cleaned["foot_radius"], 5)
         self.assertEqual(cleaned["day"], "2026-12-02")
         self.assertNotIn("strokes", cleaned)

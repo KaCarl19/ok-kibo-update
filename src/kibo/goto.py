@@ -16,6 +16,7 @@ from apmap.bsm.render import METERS_PER_PIXEL
 from src.kibo import boss_territory, caves, no_go, susu
 from src.kibo.boundary import inside
 from src.kibo.egg_tour import SPEED, TRANSFER_S
+from src.kibo.json_file import replace_json
 from src.kibo.place_text import MAPS
 
 USER = Path(__file__).resolve().parents[2] / "user_data"
@@ -200,7 +201,7 @@ def shut(region, allowed=None):
     它带着禁飞区的（flight_edge_check）照它那一批；没带、还没出发的照真实地形算：去一个地方总是贴着地形飞的。"""
     scale, bosses = METERS_PER_PIXEL[region], _grounds(region)
     if (zones := getattr(allowed, "areas", None)) is None:
-        zones = no_go.zones(region, scale, True)
+        zones = no_go.zones(region, scale, True, True)
 
     def why(x, y):
         if any(math.dist(at, (x, y)) * scale <= far + SPARE_M for at, far in bosses):
@@ -314,7 +315,7 @@ def ending(goal, why="", left=None, seen=0):
 
 def write_order(goal):
     ORDER.parent.mkdir(parents=True, exist_ok=True)
-    ORDER.write_text(json.dumps(asdict(goal), ensure_ascii=False), encoding="utf-8", newline="\n")
+    replace_json(ORDER, asdict(goal), newline="\n")
     return goal
 
 

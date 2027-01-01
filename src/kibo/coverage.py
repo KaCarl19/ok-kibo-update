@@ -3,11 +3,12 @@ import json
 import math
 from dataclasses import dataclass
 
-from src.kibo import caves, no_go
+from src.kibo import caves, no_go, scan_range
 
 K_FORWARD = 1.0
 FIXED_HEIGHT_M = 30
 GROUND_SIGMA_M = 2.  # 站在地上时高度误差这么多，和 swept.py 一样
+SLACK_M, NEAR_M = 4., 5.                # 确认扫到的，范围往里收这么多，水平距离多算这么多定位误差
 
 
 @dataclass
@@ -69,11 +70,12 @@ def target_bound(height, region, xy, point, grid, labels):
 
 
 class Coverage:
-    """飞行用 observe_bound；observe 保留历史 100 米球，用于估算和旧录像对照。
+    """飞行用 observe_bound；observe 不留余地，用于估算和旧录像对照。扫描范围在建账本的时候取一次，飞到一半改了不影响这一趟。
     targets 是 snap.places 给的那些，带 z 的用它当脚下高度；ground_at(x, y) 是地面多高，没有地形数据不给。
     region 是哪张图：给了才认得空气墙，围墙里的目标人也在里面才算看到。"""
     def __init__(self, targets, ground_at=None, region=""):
         targets, self.ground_at, self.region = list(targets), ground_at, region
+        self.reach = scan_range.metres()
         self.targets = {p.id: (p.x, p.y) for p in targets}
         self.shut = {p.id: k for p in targets if (k := caves.room(region, p.x, p.y, getattr(p, "z", None)))}      # 在哪一块围墙、山洞里，不在的不记
         self.estimate = None if getattr(self, "_child", False) else self._twin()
@@ -88,7 +90,7 @@ class Coverage:
         self.carry_after = -math.inf
         self.carried = None
         self.fixed = None
-        self.near = None  # 按真实高度飞时：最好的估计在 100 米里看够了的，不留误差
+        self.near = None  # 按真实高度飞时：最好的估计在范围里看够了的，不留误差
         self.carried_height = None
         self.bases = {p.id: p.z for p in targets if getattr(p, "z", None) is not None}   # 目标脚下多高，按真实地形飞时用；没写的取地面
 
@@ -105,7 +107,7 @@ class Coverage:
     def _twin(self):
         """同一批目标，另记一本。"""
         twin = _Child(())
-        twin.targets, twin.shut, twin.region = self.targets, self.shut, self.region
+        twin.targets, twin.shut, twin.region, twin.reach = self.targets, self.shut, self.region, self.reach
         return twin
 
     def replay_height(self, now, airborne, recent):
@@ -153,7 +155,7 @@ class Coverage:
     def observe(self, now, xy, scale, height, estimated=None):
         if self.estimate is not None:
             self.estimate.observe(now, xy, scale, estimated if estimated is not None else height)
-        self._observe(now, xy, scale, height, 100, 0)
+        self._observe(now, xy, scale, height, self.reach, 0)
 
     def observe_bound(self, now, xy, scale, height, estimated, region, grid, labels):
         self.estimate.observe(now, xy, scale, estimated)
@@ -163,9 +165,9 @@ class Coverage:
             self.near.since.clear()              # 这一拍不知道真实高度，或者没认出位置
         if height == 0. and xy is not None and self.ground_at is not None and (z := self.ground_at(*xy)) is not None:
             # 站在地上：脚下多高查得到，别把崖上的当成和自己一样高
-            self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * GROUND_SIGMA_M))
+            self._observe(now, xy, scale, 0., self.reach - SLACK_M, NEAR_M, lambda key: self._apart(key, z, 2 * GROUND_SIGMA_M))
             return
-        self._observe(now, xy, scale, height, 96, 5,
+        self._observe(now, xy, scale, height, self.reach - SLACK_M, NEAR_M,
                       lambda key: target_bound(height, region, xy, self.targets[key], grid, labels))
 
     def observe_exact(self, now, xy, scale, z, sigma, estimated, ground_at):
@@ -176,10 +178,10 @@ class Coverage:
             self.carried.observe(now, xy, scale, self.carried_height if estimated is None else None)
 
         self.ground_at = self.ground_at or ground_at
-        self._observe(now, xy, scale, 0., 96, 5, lambda key: self._apart(key, z, 2 * sigma), z)
+        self._observe(now, xy, scale, 0., self.reach - SLACK_M, NEAR_M, lambda key: self._apart(key, z, 2 * sigma), z)
         if self.near is None:
             self.near = self._twin()
-        self.near._observe(now, xy, scale, 0., 100, 0, lambda key: self._apart(key, z, 0.), z)
+        self.near._observe(now, xy, scale, 0., self.reach, 0, lambda key: self._apart(key, z, 0.), z)
 
     def _apart(self, key, z, spare):
         """高度 z 和这个目标脚下差多少米，加上误差余量；不知道它脚下多高是 None。"""

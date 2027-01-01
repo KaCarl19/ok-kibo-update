@@ -30,6 +30,7 @@ IDLE = "无命令自动结束(分钟)"
 DIR = "通道目录"
 AUTO = "程序打开时自动打开 AI 通道"
 ASK_S = 5.                                  # AI 通道隔几秒问一次开着的是哪个服
+HUNT_SHUTS = "map", "world_map", "teleport", "difficulty", "menu"          # 外服反复打奇波，软件许按 Esc 关掉的几页（scenes 的编号）：认它们靠的字都人工核过。别的页面请他自己关
 logger = logging.getLogger(__name__)
 
 
@@ -171,7 +172,7 @@ class AIControlMixin(LocaleOCR):
     def fix_texts(self, detected_boxes):
         result = super().fix_texts(detected_boxes)
         lang = getattr(self, "_game_lang", None)
-        if self._met_home is False and lang == "zh-CN":
+        if self._met_home is False and lang == "zh-CN" and server_trial.real(self) == lang:           # 他强制按国服跑的外服，不算玩的是国服
             self._met_home = True
             _met("zh-CN")
         use_digits(_digit_lang(self))
@@ -180,7 +181,7 @@ class AIControlMixin(LocaleOCR):
     def _may_act(self):
         """这会儿许不许按：空串能按，不然是为什么。国服照旧。外服只有正借着手做一件放开了的事（_lent_hands），几样都对得上才许；
         外面的 AI、作业没有这件事，在外服只看不动。每按一下以前都问。"""
-        lang, job = getattr(self, "_game_lang", None), vars(self).get("_job")
+        lang, job = server_trial.real(self), vars(self).get("_job")          # 他强制按别的服跑的，也照游戏文件是哪个服
         if lang == "zh-CN":
             return _lang_refusal(self) if server_trial.foreign(self) else ""         # 文件像外服的，不确凿也不按：国服自己的文件不会这么说
         if lang not in servers.MADE or not job:
@@ -195,16 +196,65 @@ class AIControlMixin(LocaleOCR):
             know_server(self, here())
 
     def _foreign_check(self, op, a, boxes, frame):
-        """外服按下去以前看整屏：只许按 F 和 Esc，要按的那一行得整块认得，还不能有要花钱的字。不行就抛。"""
+        """外服按下去以前看整屏：只许按 F 和 Esc，要按的那一行得整块认得，还不能有要花钱的字。不行就抛。
+        反复打奇波的返回按以前是哪一屏，按完再看的时候要用（_after_foreign）。"""
+        if vars(self).get("_job") == servers.HUNT:
+            return self._hunt_check(op, a, boxes, frame)
         want, at = vars(self).get("_want") or ((), None)
         if op != "key" or a["key"] not in ("f", "esc") or not want or a["key"] == "f" and at is None:
             raise ValueError("外服只替你按捡东西的那一下，别的都不按")
-        why = protocol.foreign_stop(boxes, frame.shape[1::-1], self._game_lang, want=want, at=at)
+        why = protocol.foreign_stop(boxes, frame.shape[1::-1], server_trial.paid_in(self), want=want, at=at)
         if why == protocol.PAYING:
             self._paying(boxes, frame)
         if why:
             self._stopped_by = frame
             raise ValueError(why)
+
+    def _hunt_check(self, op, a, boxes, frame):
+        """外服反复打奇波，调世界等级、关页面的那几下，按下去以前看整屏。只许三样：大世界里按地图键；认得的那几页上按 Esc；
+        点大地图上的等级按钮、等级面板上的四个小球和「启用该难度」，都只点那几个定好的地方。别的键、别的地方、认不出的画面，一律不发。有要花钱的字，整趟停。
+        返回按以前是哪一屏。"""
+        from src.kibo.channel import pages, scenes, tier
+        (w, h), lang = frame.shape[1::-1], server_trial.real(self)
+        look = look_at(self, frame, boxes)
+        scene = pages.recognise(look).scene
+        spots = {"map": (tier.BUTTON,), "difficulty": (tier.ENABLE, *((x, tier.SEAT_Y) for x in tier.SEATS.values()))}.get(scene, ())
+        spot = next((spot for spot in spots if op == "click" and a.get("key", "left") == "left" and not a.get("alt") and math.dist((a["x"] / w, a["y"] / h), spot) < .01), None)
+        # 「启用该难度」要整块认得，而且点的就是那一块
+        want, at = (("启用该难度",), spot) if spot == tier.ENABLE else ((), None)
+        why = protocol.foreign_stop(self._hunt_rows(boxes, frame, scene in scenes.WORLD), (w, h), server_trial.paid_in(self), want=want, at=at)
+        # 别的几处，画面上得认得出一档的名字。和调等级的（tier）同一个认法，认错一个字也行：那边认得、这里不认的话，调低了就再也调不回去
+        if not why and spot and spot != tier.ENABLE and not pages.tier(look, scenes.TIER_ZONE if scene == "map" else tier.NAME_ZONE):
+            why = "没认出世界等级写的是哪一档，先不动手"
+        if why:
+            if why == protocol.PAYING:
+                self._paying(boxes, frame)
+            self._stopped_by = frame
+            raise ValueError(why)
+        keys = {scenes.KEYS["map"][0]: (*scenes.WORLD, "battle"), scenes.KEYS["back"][0]: HUNT_SHUTS}
+        if lang not in servers.HUNTED or not spot and not (op == "key" and scene in keys.get(a["key"], ())):
+            self._stopped_by = frame
+            raise ValueError("外服反复打奇波，只替你开关大地图、换世界等级，这一下不在里面")
+        return scene
+
+    @staticmethod
+    def _hunt_rows(boxes, frame, world):
+        """外服反复打奇波，查要花钱的字看哪几块：认准了人在大世界的（world），或者战斗界面还在的，不看左边任务那一栏，那里写什么都有（国服也不看）；别的时候整屏都看。
+        骑着坐骑没有战斗界面。那时候也看那一栏的话，任务里写着「購買」的人按不开大地图，调低了的世界等级就调不回去。"""
+        from src.kibo.battle import hud
+        return _Quick._beside_the_tasks(boxes, frame) if world or hud.fighting_ui(frame) else boxes
+
+    def _hunt_paid(self, boxes, frame, before):
+        """反复打奇波按完以后，这一眼有没有要花钱的字：没有是空串，有是 "sure"。before 是按以前认成的哪一屏。
+        "fading" 是说不准的，再看几眼：刚关掉大地图，任务那一栏先画出来，别的还没有；主菜单刚关掉还没消失、或者 Esc 多按了一下正冒出来的，只看得到「商城」「觀測」「遊記」这几个入口。别的字一冒出来就是 "sure"。"""
+        from src.kibo.channel import pages, scenes
+        paid = lambda rows, **more: protocol.foreign_paid(rows, frame.shape[1::-1], server_trial.paid_in(self), **more)
+        if not paid(boxes):
+            return ""
+        scene = pages.recognise(look_at(self, frame, boxes)).scene
+        if not paid(self._hunt_rows(boxes, frame, scene in (*scenes.WORLD, "battle")), near_entry=scene == "menu"):          # 认准了是主菜单的，入口上的字和按以前一样放过
+            return ""
+        return "sure" if paid(_Quick._beside_the_tasks(boxes, frame), near_entry=before in HUNT_SHUTS) else "fading"
 
     def _paying(self, boxes, frame):
         """外服看到要花钱的字：松手，抛 Paying，由外面停整趟。"""
@@ -213,19 +263,23 @@ class AIControlMixin(LocaleOCR):
         self._release_all()
         raise protocol.Paying(f"{protocol.PAYING}，已经停手，请你自己看一眼")
 
-    def _after_foreign(self):
-        """外服按完再看两眼整屏，返回画面上的字。"""
+    def _after_foreign(self, before=None):
+        """外服按完再看两眼整屏，返回画面上的字。before 是按以前认成的哪一屏，反复打奇波才有。"""
         time.sleep(.15)
-        frame, until, looks, boxes = self._frame(), time.monotonic() + SETTLE, 0, ()
+        frame, until, looks, boxes, fading = self._frame(), time.monotonic() + SETTLE, 0, (), 0          # fading：说不准的看过几张。慢电脑认一张就过了时限，至少看两张
+        hunting = vars(self).get("_job") == servers.HUNT
         while True:
             boxes = self._boxes(frame, fresh=True)
-            if protocol.foreign_paid(boxes, frame.shape[1::-1], self._game_lang):
-                self._paying(boxes, frame)
-            looks += bool(boxes)
-            if looks > 1 or not self.enabled or self.exit_is_set() or time.monotonic() >= until:
-                return boxes
+            if paid := self._hunt_paid(boxes, frame, before) if hunting else protocol.foreign_paid(boxes, frame.shape[1::-1], server_trial.paid_in(self)):
+                if paid != "fading" or fading and time.monotonic() >= until:          # 说不准的才再看几眼，别的当场停
+                    self._paying(boxes, frame)
+            else:
+                looks += bool(boxes)
+                if looks > 1 or not self.enabled or self.exit_is_set() or time.monotonic() >= until:
+                    return boxes
             time.sleep(.1)
             newer = self._new_frame(.3)
+            fading += bool(paid) and newer is not None
             frame = frame if newer is None else newer
 
     def _yield_control(self):
@@ -685,9 +739,10 @@ class AIControlMixin(LocaleOCR):
         elif op == "click":
             if key != "left":
                 raise ValueError("子会话只支持左键点击")
+            more = {name: a[name] for name in ("alt", "expires") if name in a} | binding
+            answer = self._ai_child.call("click", x=a["x"] / w, y=a["y"] / h, **more)
             if "expires" in a:
-                return {"late": self._ai_child.call("click", x=a["x"] / w, y=a["y"] / h, expires=a["expires"], **binding).get("late", False)}
-            self._ai_child.call("click", x=a["x"] / w, y=a["y"] / h, **binding)
+                return {"late": answer.get("late", False)}
         elif op == "move":
             self._ai_child.call("hover", x=a["x"] / w, y=a["y"] / h)
         elif op == "drag":
@@ -723,7 +778,7 @@ class AIControlMixin(LocaleOCR):
             until = vars(self).get("_wheel_click_until", float("inf"))
             self._wheel_click_until = min(until, a.get("expires", float("inf")))          # 真要点下去的那一刻再看一遍时限（KiboRouteTask.click）：等小窗让开也会耗掉几秒
             try:
-                sent = self.click(a["x"], a["y"], key=key)
+                sent = self._alt_click(a["x"], a["y"], key) if a.get("alt") else self.click(a["x"], a["y"], key=key)
             finally:
                 self._wheel_click_until = until
             if sent is False:                   # 没有点：晚了，或者正好弹出了月卡
@@ -747,6 +802,29 @@ class AIControlMixin(LocaleOCR):
         if op in ("click", "drag", "key"):
             self.held.discard(held)
 
+    def _alt_click(self, x, y, key):
+        """自己的桌面上，大世界里露出鼠标点一下，和助手里那一个一样（camera_agent._alt_click）：按住 Alt、点、松开，中间不去认字。
+        他自己按着 Alt 的，在这以前就拦下了（his_keys）；等鼠标露出来的这一下他切走了、叫停了，不点。"""
+        from src.kibo.camera_agent import ALT_S
+        self.held.add("alt")
+        self._alt_held = True
+        try:
+            self.send_key_down("alt")
+            time.sleep(ALT_S[0])
+            self._check_owner()
+            if not self.hwnd.is_foreground():
+                raise ValueError("游戏已失去焦点，没有按")
+            self._wheel_click_until += ALT_S[0]
+            sent = self.click(x, y, key=key)
+            time.sleep(ALT_S[1])
+            return sent
+        finally:
+            # 这时候正好点了停止的，框架自己的松键会先抛「已经停了」，键还按着：绕过它直接松
+            getattr(self, "_force_release", self._release)("alt")
+            vars(self).get("_pressed", set()).discard("alt")
+            self.held.discard("alt")
+            self._alt_held = False
+
     def _known(self, boxes, frame):
         """有付费的字、但认准了是哪一屏，又不是付费画面。有的画面本来就写着这些字：背包的「礼包」分类、主菜单的「商城」入口、
         大世界左侧的任务和队友说话。没有可疑的字就不用费事去认。"""
@@ -758,7 +836,7 @@ class AIControlMixin(LocaleOCR):
     def _log_paid(self, boxes, frame):
         """因为付费的字停手时，记下是哪几块字、在画面哪里：认错了才查得出来。"""
         from src.kibo.channel import lost, pages
-        if words := lost.paid_words(pages.Look(pages.read(boxes, frame.shape[1], frame.shape[0]), lang=getattr(self, "_game_lang", None) or "")):
+        if words := lost.paid_words(pages.Look(pages.read(boxes, frame.shape[1], frame.shape[0]), lang=server_trial.real(self) or "")):
             self.log_info(f"像付费画面，凭的是这几块字（字，横，竖）：{words}")
 
     def _sent_out(self, boxes, frame, look=None):
@@ -860,7 +938,7 @@ class AIControlMixin(LocaleOCR):
                 raise ValueError("尚未定位：" + str(service.status))
             return "已定位", {k: getattr(state, k) for k in ("region", "x", "y", "heading", "m_per_px")}
         else:
-            if op in protocol.INPUT and getattr(self, "_game_lang", None) in servers.NAMES and (why := self._may_act()):
+            if op in protocol.INPUT and server_trial.real(self) in servers.NAMES and (why := self._may_act()):
                 raise ValueError(why)
             if self._child_readonly:
                 if op not in ("shot", "ocr"):
@@ -876,7 +954,7 @@ class AIControlMixin(LocaleOCR):
                 if field in a:
                     a[field] = protocol.pixel(a[field], w if field.startswith("x") else h)
             boxes = None
-            if (not self.allow_paid or getattr(self, "_game_lang", None) != "zh-CN"
+            if (not self.allow_paid or server_trial.real(self) != "zh-CN"
                     or not np.array_equal(vars(self).get("_locale_frame"), frame)):
                 boxes = self._boxes(frame, fresh=strict)
                 observe_boxes(self, boxes)
@@ -890,8 +968,8 @@ class AIControlMixin(LocaleOCR):
                 self._sent_out(boxes, frame)
                 if why := self._may_act():
                     raise ValueError(why)
-            if foreign := self._game_lang != "zh-CN":           # 走到这里的外服，都是放开了的那件事
-                self._foreign_check(op, a, boxes, frame)
+            if foreign := server_trial.real(self) != "zh-CN":           # 走到这里的外服，都是放开了的那件事
+                before = self._foreign_check(op, a, boxes, frame)
             elif not self.allow_paid:
                 point = (a["x1"], a["y1"]) if op == "drag" else (a["x"], a["y"]) if "x" in a else None
                 try:
@@ -934,7 +1012,7 @@ class AIControlMixin(LocaleOCR):
             if foreign and vars(self).get("_counts"):
                 self._check_owner()             # 这时候才停的，没按，不算试过
                 try:
-                    server_trial.begin(self, self._game_lang, self._job)
+                    server_trial.begin(self, server_trial.real(self), self._job)
                 except OSError as error:
                     raise ValueError("这一个没记下来，没有按：看看硬盘满没满") from error
             self._went = True
@@ -952,7 +1030,7 @@ class AIControlMixin(LocaleOCR):
             if foreign:
                 from ok.task.exceptions import CaptureBusyException, CaptureException
                 try:
-                    seen = self._after_foreign()
+                    seen = self._after_foreign(before)
                 except protocol.Paying:
                     raise
                 except (ValueError, CaptureException, CaptureBusyException) as error:
@@ -969,7 +1047,7 @@ class AIControlMixin(LocaleOCR):
                     self._release_all()
                     if self._ai_child is None and not self.hwnd.is_foreground():
                         raise ValueError("检测到氪金界面，失去焦点，无法退出")
-                    if getattr(self, "_game_lang", None) != "zh-CN":
+                    if server_trial.real(self) != "zh-CN":
                         raise ValueError(_lang_refusal(self))
                     if not (op == "key" and a["key"] == "esc"):
                         try:
@@ -1279,7 +1357,8 @@ def placed(rows):
 
 
 def look_at(task, frame, boxes):
-    """一张画面和它上面的字 → pages.Look，认是哪一屏用。还没认出是哪个服的，lang 是空串：要动手的地方都接着等，不当成国服，也不当成外服。"""
+    """一张画面和它上面的字 → pages.Look，认是哪一屏用。还没认出是哪个服的，lang 是空串：要动手的地方都接着等，不当成国服，也不当成外服。
+    他强制按国服跑的外服，lang 照游戏文件：付费的原字照查，家园、仓库那些照旧不动。"""
     import src.kibo.map_service  # noqa: F401  它会把 bsm 的位置加进搜索路径
     from bsm.calibrate import detect_minimap
     from bsm.mount import detect_mount_state
@@ -1289,7 +1368,7 @@ def look_at(task, frame, boxes):
     signs = {name for name, there in (("加载", lambda: route._loading_screen(frame) or pages.paper(frame)),
                                       ("传送面板", lambda: route._panel_visible(frame)), ("首领血条", lambda: route._boss_bar(frame))) if there()}
     return pages.Look(pages.read(boxes, w, h), detect_minimap(frame) is not None, None if mount is None else bool(mount.mounted),
-                      signs=frozenset(signs), lang=getattr(task, "_game_lang", None) or "")
+                      signs=frozenset(signs), lang=server_trial.real(task) or "")
 
 
 def _past_the_box(look):
@@ -1305,6 +1384,7 @@ def _past_the_box(look):
 class _Hands:
     """作业的眼睛和手（work.Hands）。每一下都走 _execute：发之前、发之后各查一次付费画面，和外面 AI 的命令同一个出口。"""
     inside = False                          # 见过大世界了。再到了标题页，就是半路被退出来的
+    job = ""                                # 替外服做哪一样（servers.JOBS 的编号）。作业没有，在外服一下都不许按
 
     def __init__(self, task, errand):
         from src.kibo.channel.work import Shots
@@ -1457,15 +1537,19 @@ class _Hands:
 
     def _named(self, text):
         """外服的字换成国服的叫法。直接问识字引擎的，没经过 fix_texts。"""
-        lang = vars(self.task).get("_game_lang")
+        lang = server_trial.real(self.task)
         return canonical(text, lang) if lang in servers.NAMES else text
 
+    def raw(self, part):
+        """一小块上认出来的几块原字，从左到右。"""
+        return [text for _, (text, _) in sorted(self._rows(part), key=lambda row: row[0][0][0])]
+
     def read(self, part):
-        return "".join(self._named(text) for _, (text, _) in sorted(self._rows(part), key=lambda row: row[0][0][0]))
+        return "".join(map(self._named, self.raw(part)))
 
     def boxes(self, part):
         found = placed(self._rows(part))
-        if vars(self.task).get("_game_lang") in servers.NAMES:
+        if server_trial.real(self.task) in servers.NAMES:
             for box in found:
                 box.raw_name, box.name = box.name, self._named(box.name)
         return found
@@ -1473,12 +1557,16 @@ class _Hands:
     def key(self, name, hold=.05):
         self._do("key", key=name, duration=hold)
 
-    def spot(self, x, y, what="", still=None):
+    def spot(self, x, y, what="", still=None, **more):
         """点一下。still(画面) 是点之前的最后一眼：画面已经不是要点的那张、隔得太久，就不点。给了它，就返回点出去没有，没有回执的当点出去了。"""
         if still is None:
-            self._do("click", x=x, y=y)
+            self._do("click", x=x, y=y, **more)
             return None
-        return not (self._do("click", x=x, y=y, still=still) or {}).get("late")
+        return not (self._do("click", x=x, y=y, still=still, **more) or {}).get("late")
+
+    def loose(self, x, y, what="", still=None):
+        """大世界里鼠标是锁着的，直接点就是挥一刀：按住 Alt 露出来，点一下，再松开。三下是一条命令，中间不去认字，也没有别的插得进来。"""
+        return self.spot(x, y, what, still, alt=True)
 
     def pull(self, start, end, what=""):
         self._do("drag", x1=start[0], y1=start[1], x2=end[0], y2=end[1], duration=.8)
@@ -1528,14 +1616,17 @@ class _Quick:
     或者这张画面上许按的那几个名字，转镜头叫 turn；tilt 许不许抬头低头。
     """
     FRESH, PAID_EVERY, FRONT_EVERY, ALIVE = .3, 2., 1., .5      # 画面多新才算数；多久认一遍付费的字、看一眼游戏在不在最前面；按着键时多久和助手打一次招呼（它两秒没消息就松键）
+    FAINT = 4.                                  # 星结界面里孤零零一个「￥」、后面没有数字：抓到以后飞过去的花体字「STARLINK」会认成它（12-31 实机，抓到了却说没看清），放完就没了
     DOUBT = 1.5                                 # 战斗界面还在、字却不对劲：先不许按，最多再看这么久
+    ASK_S = 12.                                 # 名字是什么文字一直说不准（asks），想出手又没出手这么久，就停下来请他看一眼
     GRAB = .05                                  # 从游戏画出来到拿到手大约这么久。等新画面的时间不算在里面
 
     def __init__(self, hands, keys=None, *, table=None, screen=None, tilt=False):
         from src.kibo import game_launcher as launch
         from src.kibo.battle import hud, play
         from src.kibo.channel.work import Halted
-        self.hands, self.task, self.Shot = hands, hands.task, play.Shot
+        self.hands, self.task, self.Shot, self.hurts = hands, hands.task, play.Shot, (*play.HURTS, "command_kibo")          # 奇波技是自己的奇波去打，一样会打到
+        self.job = getattr(hands, "job", "") if table is None and screen is None else ""          # 换了键表、换了把关的（投卡）不是打架，外服不许
         self.own, self.away = self.task._ai_child is None, False                # 游戏开在用户自己的桌面上；因为他切走停的手
         self.client = own_input(self.task) if self.own else self.task._ai_child
         if self.own:
@@ -1559,6 +1650,8 @@ class _Quick:
         self.out = None                         # 号被退出来了：work.SignedOut
         self.wary = self.lost = False           # 字不对劲，先不许按；助手连不上了
         self.unsure = False                     # 有一下发出去了、回话丢了：按没按下去不知道
+        self.asks = self.strange = self.held_off = None         # asks(名牌上的几块原字)：奇波的名字读不读得懂，懂、不懂、说不准（None），每一块都问；strange(是不是日文)：报一只看不懂的，返回该不该停；从什么时候起想打没让打
+        self.plain, self.knows = None, False    # 刚问的那一块是什么答案；读懂过一个没有，没有的时候会打到东西的键都不发
         self.held, self.news, self.over, self.reading = set(), Condition(), Event(), Lock()
         self.hand = RLock()                     # 按下和松开不能叠在一起：别的线程叫停时，松键要排在正发着的「按下」后面
 
@@ -1577,10 +1670,21 @@ class _Quick:
         except ValueError as error:
             raise Halted(f"{error}，没有开打。请从任务栏切到游戏，再试一次。") from error
 
+    def _abroad(self):
+        """不是国服，或者说不准：没认出来的、游戏文件像外服的都算。"""
+        return getattr(self.task, "_game_lang", None) != "zh-CN" or bool(server_trial.foreign(self.task))
+
+    def _barred(self):
+        """这个服为什么不许用快手打，许是空串。国服照旧。外服只许反复打奇波自己的手，字核过的服，点头、文件、画面都对得上；
+        捡东西时还手、路上去抓、投卡的一律不许。拿起来的时候问一次，打着的时候每两秒又问一次。"""
+        if not self._abroad():
+            return ""
+        return server_trial.why(self.task, self.job) if self.job == servers.HUNT and server_trial.real(self.task) in servers.HUNTED else _lang_refusal(self.task)
+
     def __enter__(self):
         from src.kibo.channel.work import Halted
-        if getattr(self.task, "_game_lang", None) != "zh-CN" or server_trial.foreign(self.task):           # 快手不走 _execute，文件说的也要自己问
-            raise Halted(f"{_lang_refusal(self.task)}，没有开打。")
+        if why := self._barred():               # 快手不走 _execute，文件说的也要自己问
+            raise Halted(f"{why}，没有开打。")
         if self.own:
             self.client.open()
         try:
@@ -1651,6 +1755,31 @@ class _Quick:
         with self.reading:
             return self.hands.read(part)
 
+    def read_name(self, part):
+        """认一块名牌。有 asks 的，每一块都拿原字去问，答案留在 plain，打法照它定这一只打不打。按键提示那些不走这里：汉化没翻到的提示不是奇波的名字。"""
+        if self.asks is None:
+            return self.read(part)
+        with self.reading:
+            rows = self.hands.raw(part)
+        self.plain = self.asks(rows)
+        if self.plain:
+            self.knows = True
+        elif self.plain is False and not self.knows:
+            self._stop("奇波的名字是日文的，一下都没打，已经停手。")
+        return "".join(map(self.hands._named, rows))
+
+    def odd_name(self, odd):
+        """打法那边报来的：眼前有一只，名字怎么都没读懂（odd：是日文的），没打它。攒了几只就停手。"""
+        if self.strange is not None and self.strange(odd):
+            self._stop("好几只奇波的名字都看不懂，已经停手。")
+
+    def _hold_off(self):
+        """还不知道奇波的名字读不读得懂：这一下不发。等太久了停下来说一声，不站着白挨打。"""
+        self.held_off = self.held_off or time.perf_counter()
+        if time.perf_counter() - self.held_off > self.ASK_S:
+            self._stop("一直没看清奇波的名字是不是简体中文，一下都没打，已经停手。请站到看得见奇波名字的地方，再点继续。")
+        return False
+
     def boxes(self, part):
         with self.reading:
             return self.hands.boxes(part)
@@ -1671,7 +1800,7 @@ class _Quick:
             if not why:
                 return
             self.release()
-            until = until or time.perf_counter() + self.DOUBT       # 从起疑那一刻算：认一遍也许就要一两秒，至少再看一眼新的
+            until = until or time.perf_counter() + (self.FAINT if sure is None else self.DOUBT)       # 从起疑那一刻算：认一遍也许就要一两秒，至少再看一眼新的
             if sure or time.perf_counter() > until:
                 return self._stop(why)
             shot = self.shot(t, .3)
@@ -1686,7 +1815,7 @@ class _Quick:
         return [box for box in boxes if not inside(box)]
 
     def _wrong(self, frame):
-        """这张画面上的字哪里不对，返回 (给用户的话, 还用不用再看)。认不成就当看到了付费的字：这一道关不能悄悄没了。"""
+        """这张画面上的字哪里不对，返回 (给用户的话, 是不是这一眼就定了；None 是多半认岔了，多看一阵)。认不成就当看到了付费的字：这一道关不能悄悄没了。"""
         from src.kibo.channel.work import SignedOut
         if self._left():                        # 他切走了，手已经松了：这时候去认字，框架会让这条线一直睡
             return "", False
@@ -1698,13 +1827,17 @@ class _Quick:
             except SignedOut as out:
                 self.out = out
                 return str(out), True
-            hit = protocol.paid_screen(boxes)
-            if hit and not self.tilt and self.screen(frame):          # 只管打斗（自动星结的 screen 是另一套把关）。战斗界面还在：左边那一栏任务写什么都有（「进行1次元素微粒转化」让狐狸尾巴挡住半截，认成了「2元」，整趟停下：20261229_192440 第 10 场），不看它
-                hit = protocol.paid_screen(self._beside_the_tasks(boxes, frame))
-            if hit and not self.task._known(boxes, frame):
-                return f"画面上出现了「{hit}」，已经停手，什么都没点。", not self.screen(frame)
-            if self.task._game_lang != "zh-CN" or server_trial.foreign(self.task):
-                return f"{_lang_refusal(self.task)}，已经停手。", True
+            if self._abroad():                  # 外服照外服查：信用卡、外币的价钱国服那一份里没有。战斗界面还在的，照样不看左边任务那一栏。不许打的当场停
+                if why := self._barred():
+                    return f"{why}，已经停手。", True
+                if protocol.foreign_paid(self._beside_the_tasks(boxes, frame) if self.screen(frame) else boxes, frame.shape[1::-1], server_trial.paid_in(self.task, self.job)):
+                    return f"{protocol.PAYING}，已经停手，请你自己看一眼。", False
+            else:
+                hit = protocol.paid_screen(boxes)
+                if hit and not self.tilt and self.screen(frame):          # 只管打斗（自动星结的 screen 是另一套把关）。战斗界面还在：左边那一栏任务写什么都有（「进行1次元素微粒转化」让狐狸尾巴挡住半截，认成了「2元」，整趟停下：20261229_192440 第 10 场），不看它
+                    hit = protocol.paid_screen(self._beside_the_tasks(boxes, frame))
+                if hit and not self.task._known(boxes, frame):
+                    return f"画面上出现了「{hit}」，已经停手，什么都没点。", None if self.tilt and hit in ("￥", "¥") else not self.screen(frame)
             if not boxes and self.screen(frame):            # 闪白、过场里本来就没有字
                 return "画面上一个字都认不出来，没法确认有没有付费画面，已经停手。", False
         except Exception:
@@ -1764,6 +1897,8 @@ class _Quick:
                 return False
             if self.keys[name] in self.held:
                 return True
+            if self.asks is not None and not self.knows and name in self.hurts:
+                return self._hold_off()
             self.held.add(self.keys[name])      # 先记下再发：发到一半出错，也知道要松哪个
             pressed = self._send("key_down", key=self.keys[name], **limit)
             if not pressed and not self.why:    # 助手说晚了，没有按

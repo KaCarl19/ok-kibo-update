@@ -21,8 +21,8 @@ from src.kibo.records import BEIJING
 from src.kibo.species_index import SPECIES
 
 logger = logging.getLogger(__name__)
-READY = False                          # 跑图路上去抓：没在游戏里试过。假的时候哪里都不露，任务也不去抓。反复打奇波不看它。
-                                       # 打开以后，跑图核对游戏设置的 那几样（KiboRouteTask._jobs）会带上 game_settings.CATCH，星结键、准心吸附一起看
+READY = True                           # 跑图路上去抓的总开关，2027-01-01 主人定了打开。改回 False：首页、自动跑图页、挂机单子里的跑图哪里都不露，任务也不去抓。反复打奇波不看它。
+                                       # 开着的时候，跑图核对游戏设置的 那几样（KiboRouteTask._jobs）会带上 game_settings.CATCH，星结键、准心吸附一起看
 PATH, SCHEMA = Path("configs") / "kibo_skips.json", 1
 KINDS = ("异色", "闪光", "闪光异色", "星彩", "闪光星彩")
 SAYS = "抓奇波："                       # 任务说的话都带这个开头，界面认得出，不弹两遍
@@ -113,7 +113,7 @@ class Skips:
         if self.broken:
             return UNREAD
         said = [_say(who, kinds) for who, kinds in (*((row.name, row.kinds) for row in self.rows), ("所有奇波", self.every)) if kinds]
-        return f"不抓、只叫你来的：{'；'.join(said)}。" if said else "没有点名不抓的，碰到什么都抓。"
+        return f"不抓、只叫你来的：{'；'.join(said)}。" if said else "没有点名不抓的，哪种特殊的都抓。"
 
     def __or__(self, other: "Skips") -> "Skips":
         """两张合起来：点过一边的都算，坏了一边的就是坏的。"""
@@ -259,14 +259,14 @@ class Catch:
     text: str = ""                      # tell() 给的那一整句
 
 
-def tell(one: Catch) -> str:
-    """手机推送、电脑通知、日志同一句。"""
+def tell(one: Catch, then: str = "接着跑图") -> str:
+    """手机推送、电脑通知、日志同一句。then：办完了接着做什么。"""
     who, place = called(one.name, one.kinds), place_text.full(one.region, one.x, one.y).removesuffix(place_text.UNKNOWN).rstrip("，")
     where, used = f"它在{place}。" if place else "", f"用掉 {one.thrown} 张卡" if one.thrown else ""
     if one.how == "caught":
-        return "，".join(filter(None, (f"抓到了{who}", used))) + "。接着跑图。"
+        return "，".join(filter(None, (f"抓到了{who}", used))) + f"。{then}。"
     if one.how == "gone":
-        return "，".join(filter(None, (f"{who}跑了", used, "没抓到"))) + "。接着跑图。"
+        return "，".join(filter(None, (f"{who}跑了", used, "没抓到"))) + f"。{then}。"
     used = used and f"{used}。"
     if one.how == "spared":
         maybe = _MAYBE.search(one.why)

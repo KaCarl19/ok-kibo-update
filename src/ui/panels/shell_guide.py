@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
 
@@ -123,7 +125,15 @@ class Guide:
     def _tip_here(self):
         """眼前这一页的那一条。整页拿出去了的，主窗口里没有。"""
         page = self.host.current()[0]
-        return None if page is None or self.host.is_out(page) else newbie.tip(self.bench.current, self.state.facts)
+        if page is None or self.host.is_out(page):
+            return None
+        tip = newbie.tip(self.bench.current, self.state.facts)
+        if tip and self.bench.current == "hunt":
+            retry = getattr(self.widgets.get("hunt"), "retry", None)
+            # 后台读完才知道有没有资料。跟着单子上的按钮换说法，收起单子或正在打时不指向藏起来的按钮。
+            if retry is not None and retry.isVisible():
+                return replace(tip, words=t("tip.hunt_missing" if retry.isEnabled() else "set.data_hunting"))
+        return tip
 
     def _show_tip(self) -> None:
         """翻了页、换了摆法。小条只在翻到这一页的那一刻自己出来，不在他看着的时候冒出来把按钮顶走。"""

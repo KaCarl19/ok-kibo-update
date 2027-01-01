@@ -445,6 +445,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
 
     claiming = {}                       # 领月卡的那一屏从什么时候起
     asked = [None, float("-inf")]       # 开着的游戏，文件说是哪个服；什么时候看的
+    numbers = [""]                      # 刚才那一眼写着的进度：百分之几、几 MB
     odd = [0]                           # 文件认不出的：连着几眼，原来的字像外服
 
     def inspect(frame):
@@ -452,6 +453,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
             asked[:] = launch.running(session), launch.time.monotonic()
             know_server(task, asked[0])
         boxes, circle = read_text(frame), detect_minimap(frame) is not None
+        numbers[0] = launch.progress_text(boxes)
         world = circle and (detect_mount_state(frame) is not None or launch.world_text([b.name for b in boxes]))
         home = asked[0] is not None and asked[0].lang == servers.CN       # 文件说是国服的，有一块字读岔了也不疑心
         raw = [] if home else launch.raw_texts(boxes)
@@ -598,7 +600,7 @@ def enter_world(task, manager, session, check, client, *, entry=True, monthly=Fa
                                    press_launcher=press_launcher if entry else None, press_home=press_home,
                                    home_confirm=lambda frame: launch.home_confirm_box(read_text(frame)),
                                    notify=say, language=language, sleep=sleep, bound_agent=agent, allow_entry=entry, walk_back=walk_back,
-                                   puzzled=puzzled, here=launch.on_own_desktop)
+                                   puzzled=puzzled, here=launch.on_own_desktop, progress=lambda: numbers[0])
             kicked.entered()
             launcher_off.in_world()
             break

@@ -144,6 +144,14 @@ def fix(region, spots, table=None):
     return got
 
 
+def nearest(region, x, y, table=None) -> float:
+    """标记上写的这个位置，离最近的刷新点几米。没有资料是无穷远。"""
+    table = table_for(region) if table is None else table
+    if table is None or not len(table.x):
+        return math.inf
+    return float((np.hypot(table.x - (x - ICON_PX[0]), table.y - (y - ICON_PX[1])) * table.scale).min())
+
+
 def _unclear(table, odds):
     """分不清是哪个点：几个点都在同一群就说是哪一群，奇波按各点的机会混着算。"""
     order = np.argsort(-odds)

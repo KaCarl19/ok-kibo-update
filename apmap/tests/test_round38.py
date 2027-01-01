@@ -36,5 +36,5 @@ class Round38MigrationTests(unittest.TestCase):
         self.assertFalse(data["sweep"]["visible"])
         defaults = sanitize({"scan_meters": 100})["sweep"]
         self.assertEqual((defaults["foot_radius"], defaults["mount_radius"]), (35, 100))
-        clamped = sanitize({"sweep": {"foot_radius": -20, "mount_radius": 250}})["sweep"]
-        self.assertEqual((clamped["foot_radius"], clamped["mount_radius"]), (5, 200))
+        clamped = sanitize({"sweep": {"foot_radius": -20, "mount_radius": 2500}})["sweep"]
+        self.assertEqual((clamped["foot_radius"], clamped["mount_radius"]), (5, 1000))

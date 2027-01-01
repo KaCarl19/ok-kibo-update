@@ -17,9 +17,9 @@ import time
 from pathlib import Path
 from threading import RLock, Thread, current_thread
 
-from src.kibo import helpers_alive, launcher_off
+from src.kibo import far_sight, helpers_alive, launcher_off, scan_range
 from src.kibo.apmap_client import MapState
-from src.kibo.kibo_marks import KiboMarks, SCREEN_ONLY, is_confirmed, is_sure
+from src.kibo.kibo_marks import FLOATS, KiboMarks, SCREEN_ONLY, SCREEN_SEEN, by_eye, is_confirmed, is_sure
 from src.kibo.live_height import LiveHeight
 from src.kibo.rings import Rings
 
@@ -189,6 +189,7 @@ def landing_place(region, x, y):
 
 
 FIX_STALE_SECONDS = 1.5
+FLOAT_SECONDS = 3.              # 浮标半秒到一秒看一次，慢的电脑两三秒；这么久没再读到才算看不到了
 WORKER_STALL_SECONDS = 10.0
 FIRST_FRAME_SECONDS = 60.0      # 刚读好地图、头一张画面还没出来：慢电脑要久一些，早早重来只会永远出不来
 LOCATOR_RESET_COOLDOWN = 600.0
@@ -223,6 +224,19 @@ def _edges(edge):
     return () if edge is None else (edge,) if len(edge) and isinstance(edge[0], str) else tuple(edge)
 
 
+def _beyond(service, edges, precise):
+    """这一拍边上的哪几个（第几个）证明得出在很远的地方，或者就是先前证明过的那一只。说不准的、只凭画面上浮标的都不算。出了错当谁都不算，照旧提醒。"""
+    try:
+        looks = {n: look for n, one in enumerate(edges) if (look := far_sight.looked(one)) is not None}
+        if not looks:
+            return frozenset()
+        near = [one[1:3] for one in (*precise, *(one for one in edges if far_sight.reach(one) < far_sight.FAR_M))]
+        return frozenset(n for n, far in zip(looks, service.far_today().see(list(looks.values()), near)) if far)
+    except Exception:
+        logger.exception("看特殊奇波离得多远的时候出了错，当说不准")
+        return frozenset()
+
+
 def _consistent_sightings(payload):
     """同拍的方向线索和精确点各走原有通道。错位或残缺的一拍不占用时刻。"""
     if len(payload) == 5:
@@ -247,6 +261,7 @@ class MapService:
     _beat_at = 0.               # 最近一次定位线程交了一拍画面。太旧、不能用的也算：线程没卡住
     _framed = True              # 这个定位线程交过画面没有
     _polled_at, _late_said = 0., -60.  # 上一次收取的时候；上一次记「画面来得太晚」的时候
+    _ring_far = False           # 提醒还留着的这几秒里，小地图上看到的全是证明过在远处的（far_sight.py）：不当成就在旁边
 
     @classmethod
     def instance(cls) -> "MapService":
@@ -279,6 +294,7 @@ class MapService:
         self.clock = clock or (marks.clock if isinstance(marks, KiboMarks) else time.time)
         self._day = KiboMarks._day(self.clock())
         self._created_mono = time.perf_counter()
+        self._last_contact = None
         self._special_stamp = None
         self.worker = None
         self._child_session = None
@@ -289,6 +305,7 @@ class MapService:
         self.fix_frame_at = None
         self._source_at = None   # 包含失锁、弱跟踪帧，用于拦截后来才送到的更早结果
         self._sure = None        # 最后一次认准（不是临时）的位置，换代也留着：传送后用它排除「人其实没走成」
+        self._sure_at = 0.       # 那是什么时候。传送、换图、重启定位就清掉：lately() 不许拿走之前的地方
         self._frame_revision = 0
         self._await_mount = False
         self.fix_at = 0.0       # 最近一次收到定位结果的时间：太久没更新就不算已定位
@@ -303,10 +320,12 @@ class MapService:
         self.loading: str | None = None
         self.fps = 0.0
         self.special_kibo_at = 0.0
+        self.by_float = False           # 上面那一声是画面上的浮标报的，不是小地图图标
         self.kibo_sights = deque(maxlen=64)         # 最近几拍在小地图上看到的特殊奇波：(什么时候, 看准了位置的几只, 只看到方向的几只)，每一只的格式和 special_kibo_seen 一样。响了可没看出在哪的，两样都空着
         self._mark_feedback = None
         self._alert_unlocated = False
         self._rings = Rings()
+        self.far, self._far_of = far_sight.FarSight(self.clock), None         # 哪几只离得很远；是照哪一份标记记的，见 far_today
         self.special_alerts = None
         self._recorded_marks = set()
         self._retry_after = {}
@@ -342,7 +361,7 @@ class MapService:
 
     def _clear_pose(self, *, keep_stamp=False):
         self.fix = self.fix_frame_at = self.heading = self.mounted = None
-        self.fix_at = 0.
+        self.fix_at = self._sure_at = 0.
         if not keep_stamp:
             self._source_at = None
         self._frame_revision += 1
@@ -375,6 +394,7 @@ class MapService:
             self._mark_feedback = None
             self._alert_unlocated = False
             self._rings = Rings()
+            self.far.reset()
             if self.special_alerts is not None:
                 self.special_alerts.stop()
             self._day = day
@@ -444,7 +464,7 @@ class MapService:
             self.worker = worker
             self._native_only = native_only
             self._framed = False
-            self.frame_at = time.time()
+            self.frame_at = self._contact()
             self.status = "正在加载地图"
 
     def stop(self):
@@ -460,6 +480,7 @@ class MapService:
             self.special_alerts.stop()
         self._mark_feedback = None
         self.special_kibo_at = 0
+        self.far.reset()                         # 定位线程停了、重来：中间可能换过服
         self._pending_locator_reset = None
         self.restart_requested = False
         if worker is not None:
@@ -602,6 +623,18 @@ class MapService:
             self._await_mount = False
         return True
 
+    def _contact(self):
+        """对外仍给系统时刻。定位等了多久看另一只钟，不受系统校时影响。"""
+        stamp = time.time()
+        self._last_contact = stamp, time.perf_counter()
+        return stamp
+
+    def _silence(self, now):
+        stamps = self.frame_at, self._no_helper_at, self._beat_at
+        if self._last_contact and self._last_contact[0] in stamps:
+            return now - self._last_contact[1]
+        return time.time() - max(stamps)          # 外部直接给的时刻，没有配对的单调时间
+
     def _patience(self):
         """多久没有新画面算卡住。线程还活着、头一张还没出来的时候多等一会儿。"""
         if self._framed:
@@ -613,7 +646,7 @@ class MapService:
         """画面送到时已经旧了、位置不能用：一分钟最多记一句，不然日志里看不出是电脑太忙。"""
         age = self.clock() - payload[6] if len(payload) == 8 and _number(payload[6]) else 0
         if age > FIX_STALE_SECONDS and payload[1] is None and payload[2] == "抓屏失败":      # 等了几秒也没等到画面，多半是游戏最小化了
-            self.frame_at, self.status, self.fix, self.heading = time.time(), payload[2], None, None
+            self.frame_at, self.status, self.fix, self.heading = self._contact(), payload[2], None, None
             return
         now = time.perf_counter()
         if age > FIX_STALE_SECONDS and not 0 <= now - self._late_said < 60:
@@ -625,16 +658,22 @@ class MapService:
             now, before = time.perf_counter(), self._polled_at
             self._polled_at = now
             frozen = before and now - before > 2      # 界面自己停了一阵，排着队的画面还没收，这一轮先不判
-            self._check_day()
+            today = self._check_day()
             if self.worker is None:
                 return
             if self._pending_locator_reset is not None:
                 self._restart_worker()
                 return
             if helpers_alive.KEEPER.broken and self._child_session is not False:      # 用自己的桌面时，画面不从它那里来
-                self._no_helper_at = time.time()     # 没有助手就没有画面，重启定位没用，还要重新加载整张地图。接上以后重新等
-            stalled = (not frozen and self.frame_at and self.status != "正在加载地图"
-                       and time.time() - max(self.frame_at, self._no_helper_at, self._beat_at) > self._patience())
+                self._no_helper_at = self._contact()     # 没有助手就没有画面，重启定位没用，还要重新加载整张地图。接上以后重新等
+            elif today and self._source_at is not None and self._source_at > self.clock() + FIX_STALE_SECONDS:
+                # 系统时钟大幅回拨。旧队列里有“未来”的画面，不能放宽先后顺序，也不能等它一小时。
+                logger.warning("电脑时间往回调了，重新定位")
+                self._restart_worker()
+                return
+            waited = 0. if frozen or not self.frame_at else self._silence(now)
+            loading = self.status == "正在加载地图"
+            stalled = not loading and waited > self._patience()
             if self.restart_requested or stalled:
                 logger.warning("定位卡住（%s），重启定位线程", "跑图请求" if self.restart_requested else "没有新画面")
                 self._restart_worker()
@@ -651,6 +690,11 @@ class MapService:
                 return
             # 重启会换队列并递增 generation。监听器也可能在轮询中重入并换掉工作线程。
             source = self.worker
+            # 读底图不限时。线程确实退了也先收完它留下的消息，免得盖住读图失败的缘故。
+            exited = False
+            if loading and waited > WORKER_STALL_SECONDS:
+                alive = getattr(getattr(source, "thread", None), "is_alive", None)
+                exited = callable(alive) and alive() is False
             for event, payload in source.drain():
                 if source is not self.worker or self.restart_requested or self._pending_locator_reset is not None:
                     break
@@ -682,7 +726,7 @@ class MapService:
                         self.apply_sightings(payload[2], stamp)
                     continue
                 if event in ("frame", "sweep_fix"):
-                    self._framed, self._beat_at = True, time.time()
+                    self._framed, self._beat_at = True, self._contact()
                 if event == "frame":
                     if not self._accept_frame(payload):
                         self._note_late(payload)
@@ -707,6 +751,26 @@ class MapService:
                 if day != self._day:
                     continue
                 self._notify(event, payload[:6] if event == "frame" else payload)
+            if exited and source is self.worker and self.status == "正在加载地图":
+                logger.warning("读地图时定位线程已经退出，重启定位线程")
+                self._restart_worker()
+
+    def far_today(self):
+        """看远近的那一份。换了一天、换了游戏号，今天的标记换了一份，先前证明过的也都不算了：图名、坐标一样，可不是同一批奇波。"""
+        if (book := getattr(self.kibo_marks, "data", None)) is not self._far_of:
+            self.far.reset()
+            self._far_of = book
+        return self.far
+
+    def _all_beyond(self):
+        """提醒留着的这几秒里，小地图上看到的是不是全在很远的地方。看准过近处的一只、有一个说不准的、最后一拍没看出在哪的，都不是。
+        头一两拍还说不准、后来走过一段才证明的也算：提醒要留八秒，人这时候多半刚落地。浮标报的不看，和 beside 一样。"""
+        now, rows = self.clock(), []
+        for at, sure, edges in tuple(self.kibo_sights):
+            icons = [one for one in edges if len(one) < 6 or one[5] not in FLOATS]
+            if 0 <= now - at <= NOTICE_SECONDS + 1 and (sure or icons or not edges):
+                rows.append((at, sure, icons))
+        return bool(rows) and bool(rows[-1][2]) and all(not sure and self.far.all_far(icons, at) for at, sure, icons in rows)          # 最后一拍说的是眼前：证明以前的那几眼才放宽着认
 
     def _kibo_batch(self, generation, stamp, edge, precise, alerted):
         """同一拍的提示只认该拍实际保存的结果，绝不反查附近的历史标点。"""
@@ -723,7 +787,11 @@ class MapService:
         if not self._same_day(day, generation, stamp):
             return
         said = self._mark_feedback if precise else None
-        edges = waiting = list(_edges(edge))
+        edges = list(_edges(edge))
+        beyond = _beyond(self, edges, precise)
+        # 证明在很远的那几个，不交给标记本：猜在 71 米外的那个点跟着人走，飞一路就多出一长串没用的。范围调大了的照旧交，那一套自己会去对刷新点
+        beyond = beyond if scan_range.metres() <= 100 else frozenset()
+        waiting = [one for n, one in enumerate(edges) if n not in beyond]
         while waiting:
             index = self.kibo_marks.next_edge(waiting, stamp) if len(waiting) > 1 else 0
             one, waiting = waiting[index], waiting[:index] + waiting[index+1:]
@@ -735,20 +803,26 @@ class MapService:
             if not self._same_day(day, generation, stamp):
                 return
         self._mark_feedback = said or self._mark_feedback       # 看清了的那句比「只看到个方向」要紧
-        alerted = self._rings.ring([mark and {**mark, "source": one[5] if len(one) > 5 else ""} for one, mark in pairs], confirmed, stamp, alerted)       # 刚响过一只，一分钟里冒出来的另一只也要响；同一只不响两回
+        if edges and not precise and len(beyond) == len(edges):         # 边上看到了、而且个个都在很远的地方：不响。一个图标都没看出在哪的不算这种，照旧响。同一拍里还有方向没定下来的，晚一两拍定下来，由 Rings 补响（special-kibo.md）
+            alerted = False
+        else:
+            alerted = self._rings.ring([mark and {**mark, "source": one[5] if len(one) > 5 else ""} for one, mark in pairs], confirmed, stamp, alerted)       # 刚响过一只，一分钟里冒出来的另一只也要响；同一只不响两回
         if alerts is not None and alerts is self.special_alerts:
             try:
-                alerts.receive(generation, stamp, pairs, alerted)
+                alerts.receive(generation, stamp, pairs if alerted else [pair for pair in pairs if len(pair[0]) < 6 or pair[0][5] != SCREEN_ONLY], alerted)       # 路过时顺眼看到的，不弹提示
             except Exception:
                 alerts.stop()
         if not self._same_day(day, generation, stamp):
             return
+        self._ring_far = self._all_beyond()                     # 先算这个，再记几时响的：打的那条线随时会问
         if alerted:
+            by_float = bool(edges) and not precise and all(len(one) > 5 and one[5] in FLOATS for one in edges)
+            self.by_float = by_float and not self.beside()          # 图标刚报过的那只还在眼前，浮标接着又报了远处的：照旧当眼前有
             self.special_kibo_at = self.clock()
             self._alert_unlocated = not edges and not precise
             # 仅汇总本拍证据；边缘方向和旧星标都不是本次精确坐标。
             outcome = ("有坐标，精确确认" if confirmed else "无确认坐标，候选待核" if precise else
-                       "无确认坐标，仅边缘方向" if edges else "本帧无可信定位，等待新的独立观测")
+                       "画面标记，位置是推的" if by_float else "无确认坐标，仅边缘方向" if edges else "本帧无可信定位，等待新的独立观测")
             notice_log.info("特殊奇波提醒：%s，精确确认数=%d", outcome, len(confirmed))
         for mark in confirmed:
             if not self._same_day(day, generation, stamp):
@@ -851,10 +925,10 @@ class MapService:
                 self.loading = payload
                 if self.status == "正在加载地图" and not payload:
                     self.status = "定位中"
-                    self.frame_at = time.time()
+                    self.frame_at = self._contact()
             elif event in ("status", "worker_failed"):
                 if self.status == "正在加载地图":
-                    self.frame_at = time.time()      # 有一张图没读成时没有「读好了」那一声，从这里数起
+                    self.frame_at = self._contact()      # 有一张图没读成时没有「读好了」那一声，从这里数起
                 self.status = payload
             elif event == "frame":
                 _generation, fix, state, _elapsed, fps, heading, *source = payload
@@ -862,12 +936,12 @@ class MapService:
                 self._source_at = source[0] if len(source) == 2 else None
                 self.fix_frame_at = None
                 self.status, self.fps = state, fps
-                self.frame_at = time.time()
+                self.frame_at = self._contact()
                 if state == "已定位" and fix is not None:
                     self.fix, self.region = fix, fix.region
                     self.fix_at = self.frame_at
                     if not getattr(fix, "provisional", False):
-                        self._sure = fix
+                        self._sure, self._sure_at = fix, self.frame_at
                         launcher_off.in_world()
                     if (len(source) == 2 and source[1] is False and _generation == self.generation
                             and not getattr(fix, "provisional", False) and type(source[0]) in (float, int)
@@ -891,6 +965,8 @@ class MapService:
                     reason = "这附近你说过看错了，没有再标"
                 elif detail and detail[0] == SCREEN_ONLY and not is_confirmed(mark):
                     reason = "画面上看到了它头上的标记，大概在这一带，飞近了才知道在哪"
+                elif detail and detail[0] == SCREEN_SEEN and not by_eye(mark):
+                    reason = f"照它头上的标记标在地图上了，位置是推的，可能差 {detail[1]:.0f} 米"
                 elif not is_confirmed(mark):
                     reason = "以前就没看清，这次也还没" if mark.get("review") else "只看到个方向，飞近了才知道在哪"
                 elif mark.get("same_as") and not (mark.get("snap") or {}).get("id"):
@@ -908,7 +984,7 @@ class MapService:
                 self._mark_feedback = (region, reason, now)
                 return mark
             elif event == "special_kibo":
-                self._alert_unlocated = False
+                self._alert_unlocated = self._ring_far = False
                 self.kibo_sights.append((self.clock(), (), ()))
                 self.special_kibo_at = self.clock()
                 feedback = self._mark_feedback
@@ -916,6 +992,11 @@ class MapService:
                         or (self.region is not None and self.region != feedback[0])):
                     self._mark_feedback = None
                 notice_log.info("特殊奇波提醒：无本拍精确坐标（独立通知）")
+
+    def beside(self) -> bool:
+        """这几秒里提醒过，特殊奇波就在附近。放哨的问这个，打的时候每一帧都问，所以不等锁。
+        浮标报的不算：那一只可能在几十米外，它自己会看画面。证明在一百多米以外的也不算。"""
+        return not self.by_float and not self._ring_far and 0 <= self.clock() - self.special_kibo_at < NOTICE_SECONDS
 
     def mark_notice(self, region):
         """仅用于大地图提示，不改变跑图判断或已确认数量。"""
@@ -1000,8 +1081,8 @@ class MapService:
     @staticmethod
     def no_go(region):
         """图上画的红圈。有真实地形就画照它飞时不去的那些：捡蛋、捡宝箱、打群落、去这里都一定照真实地形飞，跑图平常也是。"""
-        from src.kibo.no_go import definitions
-        return definitions(region, True)
+        from src.kibo.no_go import drawn
+        return drawn(region)
 
     def route_snapshot(self, region):
         with self._lock:
@@ -1039,6 +1120,7 @@ class MapService:
         self._generation += 1
         self._mark_feedback = None
         self._rings.lost()
+        self.far.moved()                        # 传送前看到的一只和后来看到的另一只，别连成一条视线。证明过的留着
         self.special_kibo_at = 0.
 
     def _change_search(self):
@@ -1059,6 +1141,26 @@ class MapService:
             yield
         finally:
             screen.held -= 1
+
+    @staticmethod
+    @contextmanager
+    def looking():
+        """这一段是专门去看「那里像有一只」的：画面上的浮标连着三眼对得上，就算看到了。"""
+        screen = getattr(sys.modules.get("apmap_app"), "kibo_screen", None)
+        if not hasattr(screen, "keen"):
+            yield
+            return
+        screen.keen += 1
+        try:
+            yield
+        finally:
+            screen.keen -= 1
+
+    @staticmethod
+    def floating(now=None):
+        """画面上这会儿还看得到的浮标：(图, 最近的几米, 推出来的 (x, y, 差几米) 或 None)。看不到是 None。"""
+        seen = getattr(getattr(sys.modules.get("apmap_app"), "kibo_screen", None), "floating", None)
+        return seen[1:] if seen and 0 <= (time.perf_counter() if now is None else now) - seen[0] <= FLOAT_SECONDS else None
 
     @staticmethod
     def face(way: float | None):
@@ -1095,6 +1197,17 @@ class MapService:
             if isinstance(thread, Thread):
                 rows.append("定位线程在跑" if thread.is_alive() else "定位线程没了")
             return "，".join(rows)
+
+    def lately(self, seconds):
+        """刚刚丢了位置的：最后一次认准在哪，(那时候的 MapState, 过了几秒)。太久的、传送过的、换过图的是 None。
+        只拿来问「离哪里还有多远」，不当成现在的位置：fix 是假，朝向一律不给。"""
+        with self._lock:
+            fix, age = self._sure, time.time() - self._sure_at
+            if fix is None or not self._sure_at or not 0 <= age <= seconds or self._check_day() is None:
+                return None
+            from apmap.bsm.render import METERS_PER_PIXEL
+            return MapState(region=fix.region, x=float(fix.x), y=float(fix.y), heading=None, score=float(fix.score), fix=False,
+                            m_per_px=METERS_PER_PIXEL.get(fix.region), notice=None, t=self._sure_at), age
 
     def state(self) -> MapState:
         with self._lock:

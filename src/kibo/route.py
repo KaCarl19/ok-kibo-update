@@ -21,6 +21,7 @@ from src.kibo.climb_budget import LEAST_M
 from src.kibo.coverage import HeightBound
 from src.kibo.exact_follow import ExactFollow
 from src.kibo.flight_rates import Hold
+from src.kibo.json_file import replace_json
 
 
 @dataclass
@@ -132,7 +133,7 @@ class Route:
             data["horizon"] = self.horizon
         if self.mesh_metadata:
             data["mesh_metadata"] = self.mesh_metadata
-        Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        replace_json(path, data, indent=2)
 
 
 def avoid_field_obstacles(route, scale):

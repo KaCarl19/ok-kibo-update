@@ -1,7 +1,10 @@
-"""大地图上「有蛋的蛋巢」：跑图路过时认出来的，画个蛋，旁边写有几处，点「去捡蛋」就让自动跑图去捡。只读 user_data/eggs.json，不产生键鼠输入。"""
+"""大地图上的蛋巢：现在有蛋的画个蛋；空着的画小一点、淡一点，固定的那几处下面写还要等多久；点一下说清楚这一处怎么样。
+旁边写有几处、几时换一批，点「去捡蛋」就让自动跑图去捡。只读 user_data/eggs.json，不产生键鼠输入。"""
+from math import dist
+
 from ok.ui.qt.kit import Button
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QPainter
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QMessageBox
 
 from src.kibo import consent, data_pack, egg_sightings, server_trial, servers, side_way
@@ -12,7 +15,8 @@ from src.ui import actions
 from src.ui.texts import t
 
 ICON = "UI/Atlas/MapNode/tex_icon_mapnode_kiboegg.png"
-SIZE = 30                     # 图标多大（屏幕像素）
+SIZE, DOT = 30, 9             # 图标多大、空着的蛋巢那个小点多大（屏幕像素）
+FULL = (egg_sightings.HAS, egg_sightings.DUE)
 MINUTES = 1.2                 # 一个蛋大约几分钟，连飞过去带捡。照真跑过的：16 个 20 分钟，20 个 23 分钟
 GO = "好，马上开始。想停就点「停止」。"
 REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说什么、带他去哪里（line_layer.DOORS）
@@ -26,7 +30,7 @@ REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说
     "far": (t("toast.egg_far"), ""),
     "none": ("软件还没准备好，等几秒再点。", "")}
 NOWHERE = ("现在还不知道哪里有蛋。\n\n先跑一趟图：路过蛋巢时，软件会认出里面有没有蛋，画在大地图上。跑完再点「去捡蛋」，它就一个一个飞过去捡。\n\n"
-           "大部分蛋巢每周三凌晨 4 点换一批蛋。")
+           "大部分蛋巢每 3 天凌晨 4 点换一批蛋。")
 ELSEWHERE = "{here}现在没有要去捡的，{there}蛋巢有蛋。\n\n先把地图换过去，再点「去捡蛋」。"
 NOT_KEPT = "没存下来，这次先不去。请再点一次。"
 ABROAD = "你上回玩的是{server}，那边现在还不能捡蛋，要在国服捡。"
@@ -42,47 +46,113 @@ def first_words(where: str, count: int) -> str:
     return ahead + "\n\n" + t("daily.first_egg_do", beset=t("daily.beset_hit"), far=far)
 
 
+def span(left) -> str:
+    """还要多久，写给人看的：「2 天 3 小时」「41 小时」「35 分钟」。"""
+    minutes = max(1, int(left.total_seconds() // 60))
+    hours = minutes // 60
+    return f"{hours // 24} 天 {hours % 24} 小时" if hours >= 48 and hours % 24 else f"{hours // 24} 天" if hours >= 48 else f"{hours} 小时" if hours else f"{minutes} 分钟"
+
+
+def words(nest, when=None) -> str:
+    """这一处现在怎么样、几时再有。"""
+    when = when or egg_sightings.now()
+    at, own = egg_sightings.next_at(nest, when), f"，软件去不了（{nest.shut}），要自己去捡" if nest.shut else ""
+    seen = f"{nest.at:%m-%d %H:%M}" if nest.at is not None else ""
+    if nest.fixed:
+        said = {egg_sightings.HAS: "有蛋，捡走以后过 70 小时再有", egg_sightings.DUE: "空了满 70 小时，应该又有蛋了"}.get(nest.state)
+        if nest.state == egg_sightings.TAKEN:
+            own, said = "", f"{seen} 捡走的，还要等 {span(at - when)}"
+        elif nest.state == egg_sightings.NONE:          # 什么时候被捡走的不知道，只知道那时候已经空了
+            own, said = "", f"{seen} 看过没有蛋，最多再等 {span(at - when)}"
+        return f"固定蛋点：{said or '还没看过有没有蛋，捡走以后过 70 小时再有'}{own}"
+    said = {egg_sightings.HAS: "有蛋", egg_sightings.TAKEN: "这一批捡走了", egg_sightings.NONE: "这一批没有蛋"}.get(nest.state, "这一批还没看过")
+    return f"会换的蛋巢：{said}{own if nest.state == egg_sightings.HAS else ''}。{egg_sightings.next_day(when)}换一批，还有 {span(at - when)}"
+
+
 class EggLayer:
-    """on 关掉就不画。文件变了、换了图、过了换蛋的时候、游戏数据重装过，才重新读。"""
+    """on 关掉就不画。文件变了、换了图、过了换蛋的时候、哪一处等满了 70 小时、游戏数据重装过，才重新读。"""
 
     def __init__(self, canvas):
         self.canvas, self.on, self._key, self._nests = canvas, True, None, []
 
     def nests(self):
+        """现在有蛋的，或者等满了、该又有了的。"""
+        return [nest for nest in self.every() if nest.state in FULL]
+
+    def every(self):
+        """这张图上每一处。一趟都没记过的图是空的。"""
         if data_pack.busy():                    # 游戏数据正在后台展开，现在去问，界面要陪着停十来秒：先照旧，下次再问
             return self._nests if self._key and self._key[0] == self.canvas.region else []
         try:
             stamp = egg_sightings.FILE.stat().st_mtime_ns
         except OSError:
             stamp = None
-        key = self.canvas.region, stamp, egg_sightings.circles(), egg_sightings.week_of(egg_sightings.now()), data_pack.changes()
+        key = self.canvas.region, stamp, egg_sightings.circles(), egg_sightings.turns(), data_pack.changes()
         if key != self._key:
-            self._key, self._nests = key, egg_sightings.there(self.canvas.region)
+            self._key, self._nests = key, egg_sightings.seen(self.canvas.region)
         return self._nests
 
+    def _size(self, nest):
+        """画多大。空着的随机蛋巢一张图几十处，缩小了看就不画。"""
+        far = self.canvas.zoom < .25
+        return SIZE * (.75 if far else 1.) if nest.state in FULL else SIZE * (.6 if far else .75) if nest.fixed else 0 if far else DOT
+
     def paint(self, painter):
-        icon = self.canvas._icon(ICON) if self.on and self.nests() else None
+        icon = self.canvas._icon(ICON) if self.on and self.every() else None
         if icon is None or icon.isNull():
             return
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        size = SIZE * (.75 if self.canvas.zoom < .25 else 1.)
-        for nest in self.nests():
-            at = self.canvas._screen(nest.x, nest.y)
-            painter.setOpacity(.5 if nest.shut else 1.)               # 软件去不了的淡一点，他可以自己去
-            if -size < at.x() < self.canvas.width() + size and -size < at.y() < self.canvas.height() + size:
-                painter.drawPixmap(QRectF(at - QPointF(size / 2, size / 2), at + QPointF(size / 2, size / 2)), icon, QRectF(icon.rect()))
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        painter.setFont(QFont("Microsoft YaHei UI", 9, QFont.Bold))
+        now = egg_sightings.now()
+        for nest in sorted(self.every(), key=self._size):             # 有蛋的压在上面
+            size, at = self._size(nest), self.canvas._screen(nest.x, nest.y)
+            if not size or not (-size < at.x() < self.canvas.width() + size and -size < at.y() < self.canvas.height() + size):
+                continue
+            full = nest.state in FULL
+            if not full and not nest.fixed:
+                painter.setOpacity(.75)
+                painter.setPen(QPen(QColor("#FFFFFF"), 1.6 if (blank := nest.state == egg_sightings.UNKNOWN) else 1.))
+                painter.setBrush(Qt.NoBrush if blank else QColor("#6B7280"))          # 没看过的是空心圈：不能画得和没有蛋一样
+                painter.drawEllipse(at, size / 2, size / 2)
+                continue
+            painter.setOpacity((.5 if nest.shut else 1.) if full else .45)               # 软件去不了的淡一点，他可以自己去
+            painter.drawPixmap(QRectF(at - QPointF(size / 2, size / 2), at + QPointF(size / 2, size / 2)), icon, QRectF(icon.rect()))
+            if nest.fixed:
+                painter.setOpacity(1.)
+                self._label(painter, at + QPointF(0, size / 2 + 2), self._short(nest, now))
         painter.setOpacity(1.)
+
+    def _short(self, nest, now):
+        """固定蛋点下面那几个字。"""
+        at = egg_sightings.next_at(nest, now)
+        return span(at - now) if at is not None else {egg_sightings.HAS: "固定", egg_sightings.DUE: "该有了"}.get(nest.state, "没看过")
+
+    def _label(self, painter, top, said):
+        wide, high = painter.fontMetrics().horizontalAdvance(said) + 10, painter.fontMetrics().height() + 2
+        box = QRectF(top.x() - wide / 2, top.y(), wide, high)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(12, 28, 43, 216))
+        painter.drawRoundedRect(box, 5, 5)
+        painter.setPen(QColor("white"))
+        painter.drawText(box, Qt.AlignCenter, said)
+
+    def at(self, pos):
+        """鼠标底下最近的一处，没有是 None。"""
+        near = [(far, k) for k, nest in enumerate(self.every() if self.on else ()) if (size := self._size(nest))
+                and (far := dist(((here := self.canvas._screen(nest.x, nest.y)).x(), here.y()), (pos.x(), pos.y()))) <= max(size / 2, 8) * 1.2]
+        return self.every()[min(near)[1]] if near else None
 
 
 class EggToggle(Button):
-    """「有蛋的 24 处」，点一下藏起来、再点一下又画上。一处都不知道时不显示。放进页面以后再 refresh，不然会单独弹成一个窗口。"""
+    """「有蛋的 24 处，19 小时后换」，点一下藏起来、再点一下又画上。一处都没看过时不显示。放进页面以后再 refresh，不然会单独弹成一个窗口。"""
 
     def __init__(self, layer):
         super().__init__("", size="small")
         self.layer = layer
         self.setCheckable(True)
         self.setChecked(True)
-        self.setToolTip("跑图路过时认出来的，这些蛋巢现在有蛋，图上画着蛋。会换的那些每周三凌晨 4 点换一批。画得淡的软件去不了，要自己去捡。点一下就不画")
+        self.setToolTip("跑图路过时认出来的，这些蛋巢现在有蛋，图上画着蛋。灰色小点是空着的，空心圈是这一批还没看过的，每 3 天凌晨 4 点换一批。\n"
+                        "下面写着字的是固定蛋点，捡走以后过 70 小时再有，写的是还要等多久。\n画得淡的软件去不了，要自己去捡。点一下就不画，点图上的蛋看它几时再有")
         self.toggled.connect(self._show)
 
     def _show(self, on):
@@ -90,9 +160,10 @@ class EggToggle(Button):
         self.layer.canvas.update()
 
     def refresh(self):
-        count = len(self.layer.nests())
-        self.setText(f"有蛋的 {count} 处")
-        self.setVisible(count > 0)
+        now, count = egg_sightings.now(), len(self.layer.nests())
+        blank = sum(nest.state == egg_sightings.UNKNOWN and not nest.fixed for nest in self.layer.every())
+        self.setText(f"有蛋的 {count} 处，" + (f"{blank} 处没看过，" if blank else "") + f"{span(egg_sightings.round_of(now) + egg_sightings.ROUND - now)}后换")
+        self.setVisible(bool(self.layer.every()))
 
 
 class EggGo(Button):

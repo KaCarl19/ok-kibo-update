@@ -23,6 +23,7 @@ MOUNT_SPACE = (.250, .030, .048)   # (中心, 骑乘最小宽, 骑乘最大宽)
 MOUNT_SHIFT = (.171, .022, .040)
 FOOT_Q_MAX, FOOT_E_MAX = .018, .014
 FOOT_SHIFT = (.342, .020, .040)    # 步行时最左边的 Shift；低分辨率下单个 E 太小，靠它补充确认
+FOOT_E = (.1769, .1565, .9583, .9731)          # 步行的 E 那一小块：左右各到黑底的边上，上下只留字
 KEYCAP_MIN = .002
 KEYCAP_GAP = (.211, .010)          # 两个胶囊之间必须是空的；世界地图标题等整条文字会在这里有字
 
@@ -44,6 +45,20 @@ def _keycap_span(frame_bgr, dx_h, width, height, half=KEYCAP_HALF):
     mask = (cv2.subtract(gray, darker) > 70) & (hsv[:, :, 2] > 185) & (hsv[:, :, 1] < 50)
     cols = np.flatnonzero(mask.any(axis=0))
     return (cols[-1] - cols[0] + 1) / height if cols.size >= 2 else 0.0
+
+
+def _single_letter(frame_bgr, width, height):
+    """右数第二格底下是不是只有一个字母，两边都是黑底。骑着的时候那里是 Shift 或者 Space，两边也是白字
+    （真图两边都有中间的七成亮）。小图上字糊了，_keycap_span 会把 Shift 量短，不能只看它。"""
+    left, right, top, bottom = FOOT_E
+    y, x = height - frame_bgr.shape[0], width - frame_bgr.shape[1]
+    part = frame_bgr[max(0, round(top * height) - y):max(0, round(bottom * height) - y),
+                     max(0, round(width - left * height) - x):max(0, round(width - right * height) - x)]
+    if part.shape[0] < 3 or part.shape[1] < 5:
+        return False
+    low = cv2.resize(part, (22, 16), interpolation=cv2.INTER_AREA).min(axis=2).max(axis=0).astype(int)
+    letter = low[7:19].max()
+    return bool(letter >= 130 and max(low[:5].max(), low[18:].max()) <= .6 * letter)
 
 
 def mount_crop(width, height):
@@ -155,11 +170,16 @@ def detect_mount_state(frame_bgr, client_size=None):
     width, height = client_size or frame_bgr.shape[1::-1]
     if height < 200 or width < 320:
         return None
+    space = _keycap_span(frame_bgr, MOUNT_SPACE[0], width, height)
     if detect_flight_keycaps(frame_bgr, height):
-        return MountState(True)
+        # 下了坐骑，游戏有时还把「提升高度」「降低高度」两行留在右边（2026-12-31 实机）：右下角已经是步行那一排的，就是下来了。
+        # 步行那一排：E 只有一个字母，左边是 Q 和 Shift；没带奇波的一打起来 Q 那一格没了，Shift 挪到它那里
+        left = _single_letter(frame_bgr, width, height) and (
+            FOOT_SHIFT[1] <= space <= FOOT_SHIFT[2] or KEYCAP_MIN <= space <= FOOT_Q_MAX
+            and FOOT_SHIFT[1] <= _keycap_span(frame_bgr, FOOT_SHIFT[0], width, height) <= FOOT_SHIFT[2])
+        return MountState(not left)
     if _keycap_span(frame_bgr, KEYCAP_GAP[0], width, height, KEYCAP_GAP[1]) > 0:
         return None
-    space = _keycap_span(frame_bgr, MOUNT_SPACE[0], width, height)
     shift = _keycap_span(frame_bgr, MOUNT_SHIFT[0], width, height)
     if MOUNT_SPACE[1] <= space <= MOUNT_SPACE[2] and MOUNT_SHIFT[1] <= shift <= MOUNT_SHIFT[2]:
         return MountState(True)

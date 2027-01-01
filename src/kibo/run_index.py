@@ -16,12 +16,12 @@ from statistics import median
 from threading import Lock
 import time
 
-from src.kibo import account, catch_skips
+from src.kibo import account, catch_skips, scan_range
 from src.kibo.game_launcher import ASKS
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import classify
 from src.kibo.records import BEIJING, game_day
-from src.kibo.run_summary import CLOSED as REFILL_OFF, UNSURE
+from src.kibo.run_summary import BACK, CLOSED as REFILL_OFF, UNCLEAR, UNSURE
 
 ROOT = Path("user_data") / "runs"
 BOTH = "两图都跑"
@@ -35,7 +35,7 @@ LIVE_S = 180.                          # 日志这么久没动静，才当作那
 TIME = "%Y-%m-%d %H:%M:%S"
 FOLDER = re.compile(r"\d{8}_\d{6}")
 CODES = {name: code for code, name in MAPS.items()}
-ASIDE = ("eggs", "goto", "hunt", "chest")       # Run.route 里不是跑图的那几种：去捡蛋、去一个地方、反复打奇波、去捡宝箱。它们没动过那张图飞到第几段了
+ASIDE = ("eggs", "goto", "hunt", "chest", "look")       # Run.route 里不是跑图的那几种：去捡蛋、去一个地方、反复打奇波、去捡宝箱、只回头看没看清的那几只。它们没动过那张图飞到第几段了
 logger = logging.getLogger(__name__)
 
 
@@ -66,10 +66,11 @@ class Run:
     minutes: dict = field(default_factory=dict)      # 从头到尾飞完的图各飞了几分钟，不算最后的补漏
     tail: float | None = None          # 飞完最后一段以后又用了几分钟，主要是回头补漏
     whole: bool = True                 # 飞的是随包的整图路线。画的线、录的路线是假：它的第几段和整图的对不上，不能接着跑
-    route: str = ""                    # ASIDE 里的一种，跑图的空着
+    route: str = ""                    # ASIDE 里的一种；auto 是「让软件规划」，飞的也是那张图，只是只飞没看过的；别的跑图的空着
     kills: int | None = None           # 反复打奇波的那种打掉了几只
     daily: tuple = ()                  # 从「每天刷新」开始的：(做哪张图, 勾着的几样…)，照它接着做剩下的。别处开始的空着
     who: str = ""                      # 哪个游戏号跑的，见 account.py。软件还不认得号的时候跑的空着
+    scan: int | None = None            # 照几米的扫描范围飞的，100 米的空着。范围不一样，飞一遍的时间差好几倍，不能拿来互相估
 
     @property
     def ended_day(self) -> str:
@@ -77,7 +78,7 @@ class Run:
         return game_day(self.end) if self.end else self.day
 
     def row(self) -> dict:
-        return {"from" if key == "first" else key: value for key, value in asdict(self).items()}
+        return {"from" if key == "first" else key: value for key, value in asdict(self).items() if key != "scan" or value is not None}
 
     @classmethod
     def of(cls, row) -> "Run":
@@ -88,7 +89,7 @@ class Run:
         data = {names[key]: value for key, value in row.items() if key in names}
         whole = lambda value: type(value) is int
         kinds = {**dict.fromkeys(("id", "day", "start", "end", "choice", "ended", "why", "route", "who"), lambda v: isinstance(v, str)),
-                 **dict.fromkeys(("seg", "total", "found", "missed", "blocked", "reopened", "kills"), lambda v: v is None or whole(v)),
+                 **dict.fromkeys(("seg", "total", "found", "missed", "blocked", "reopened", "kills", "scan"), lambda v: v is None or whole(v)),
                  "tail": lambda v: v is None or isinstance(v, (int, float)),
                  "first": whole, "frames": lambda v: isinstance(v, bool), "whole": lambda v: isinstance(v, bool),
                  **dict.fromkeys(("regions", "daily"), lambda v: isinstance(v, list) and all(isinstance(r, str) for r in v)),
@@ -106,14 +107,57 @@ class Run:
 BEFORE = {"xysg": (15, 10, 13, 11, 24, 5, 6, 12, 5), "fls": (10, 42, 9, 5, 11, 13, 19, 6, 15, 13, 3)}
 
 
+def scan_now() -> int | None:
+    """Run.scan 该写几：现在的扫描范围，100 米的空着。"""
+    metres = round(scan_range.metres())
+    return None if metres == scan_range.LOW_M else metres
+
+
+
+
+def _planned(region, text):
+    """日志里最后飞的那一段，是哪一套照扫描范围现排的（sweep_plan 写在文件名里的记号）；飞随包的是空的。"""
+    found = re.findall(rf"段：full-{region}-(?:(r\d+[0-9a-f]{{6}})-)?\d+\.json", text)
+    return found[-1] if found else ""
+
+
+def same_set(region, files, root=ROOT) -> bool:
+    """要飞的 files，和这张图上一回飞的是不是同一套。不是的话，存着的段号对不上，接着跑会漏掉前面几段。以前没飞过、看不出来的当是。"""
+    try:
+        folders = sorted((p for p in Path(root).iterdir() if FOLDER.fullmatch(p.name)), reverse=True)[:30]
+    except OSError:
+        return True
+    for folder in folders:
+        try:
+            text = (folder / "log.jsonl").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if f"段：full-{region}-" in text:
+            return _planned(region, text) == _planned(region, f"段：{Path(files[0]).name}")
+    return True
+
+
 @lru_cache(maxsize=32)
-def _old_set(region, log):
-    """这一趟飞的是不是换新线以前随包的那套。认日志里写的段数、文件名、几个点；日志不在了、飞自己的、飞录制的当不是。"""
+def _mark(region, log):
+    """那一趟飞的是哪一套现排的，见 _planned。日志不在了当是随包的。"""
+    try:
+        return _planned(region, Path(log).read_text(encoding="utf-8", errors="ignore"))
+    except OSError:
+        return ""
+
+
+@lru_cache(maxsize=32)
+def _old_set(region, log, plan="", same=True):
+    """这一趟飞的是不是换新线以前随包的那套，或者不是现在这一套现排的（plan 是现在那一套的记号，飞随包的是空的）。
+    same：那一趟和现在是同一个扫描范围。范围一样、飞的却不是现排的，是他自己放的、录制的那套：不当成换过，真换了由任务拿到文件再认（same_set）。
+    认日志里写的段数、文件名、几个点；日志不在了、飞自己的、飞录制的当不是。"""
     was = BEFORE.get(region, ())
     try:
         text = Path(log).read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
+    if (mark := _planned(region, text)) != plan and (mark or not same):
+        return True
     return any(int(total) == len(was) and (int(k), int(points)) in enumerate(was, 1)
                for total, k, points in re.findall(rf"第 \d+/(\d+) 段：full-{region}-(\d+)\.json，(\d+) 个点", text))
 
@@ -129,6 +173,7 @@ class RunIndex:
         self.root = Path(root)
         self.path = self.root / "index.jsonl"
         self._lock = Lock()            # 界面线程读和记，后台线程补旧趟
+        self._plans = {}               # 图 → (那时的范围、排过几回, 排好存着的那一套)
         self.version = 0               # 记一次加一，界面靠它知道要不要重新算
         self._runs, self._newest, bad = {}, (), 0
         self._account = account.at(self.root.parent)
@@ -173,18 +218,47 @@ class RunIndex:
         """首页「接着上次跑」照这个段号：停在换新线以前那套半路的，从头。"""
         return replace(run, seg=1) if run is not None and self._other_order(run) else run
 
+    def _kept(self, region):
+        """现在这个范围排好存着的那一套；飞随包的、还没排的是 None。界面每半秒问几次，范围没改、没重排就不再读盘。"""
+        from src.kibo import sweep_plan
+        if not sweep_plan.wanted():
+            return None
+        key = scan_range.metres(), sweep_plan.made()
+        if self._plans.get(region, (None,))[0] != key:
+            self._plans[region] = key, sweep_plan.current(region)
+        return self._plans[region][1]
+
+    def _plan_now(self, region):
+        kept = self._kept(region)
+        return kept.tag if kept else ""
+
     def _other_order(self, run):
         """停在半路的这一趟，飞的是换新线以前的那套：段数、每段看哪里都不一样，照老的段号接着跑会漏一大片，所以从头跑。"""
-        return bool(run.whole and run.regions) and run.ended != "done" and (run.seg or 0) > 1 and _old_set(run.regions[-1], self.root / run.id / "log.jsonl")
+        return bool(run.whole and run.regions) and run.ended != "done" and (run.seg or 0) > 1 and _old_set(run.regions[-1], self.root / run.id / "log.jsonl", self._plan_now(run.regions[-1]), run.scan == scan_now())
 
     def flown(self, region, day) -> Flown:
         """这个游戏日里，这张图飞到哪了。停在第 5 段、再从第 5 段接着跑完，也算飞齐；4 点以前开始的不算，那几段已经换了一批。"""
-        legs, sizes = [], []
+        rows = []
         for run in self.recent(len(self._newest)):
-            if run.day != day or not run.whole or run.route or region not in run.regions:
-                continue
+            if run.day != day or not run.whole or run.route or region not in run.regions or (run.scan or scan_range.LOW_M) > scan_range.metres():
+                continue                                       # 照更大的范围飞的，照现在的算没看全
+            rows.append(run)
+        # 同一个范围里分几次飞齐的就是飞齐了，后来路线重排过也算：排几段变了，看过的地方没变。没齐的，才照现在这一套说从第几段接着
+        for scan in {run.scan for run in rows}:
+            if self._reached(region, [run for run in rows if run.scan == scan], lambda run: False) == math.inf:
+                return Flown(True)
+        mark = lambda run: _mark(region, self.root / run.id / "log.jsonl") if run.scan else ""          # 一百米的飞的都是随包那套，不用看日志
+        newest = mark(rows[0]) if rows else ""                                    # 新的在前。和它不是一套的，停下的段号接不到一起
+        seg = self._reached(region, rows, lambda run: mark(run) != newest or self._other_order(run))
+        return Flown(True) if seg == math.inf else Flown(False, seg)
+
+    @staticmethod
+    def _reached(region, rows, other):
+        """这几趟接起来，飞到第几段了；飞到头是无穷大。other(哪一趟)：它停下的段号和现在的对不上。"""
+        legs, sizes = [], []
+        for run in rows:
             last = region == run.regions[-1]
-            reached = math.inf if run.ended == "done" or not last else 1 if self._other_order(run) else run.seg or 0      # 飞完了它前面的那几段
+            reached = math.inf if run.ended == "done" or not last else 1 if other(run) else run.seg or 0      # 飞完了它前面的那几段
             legs.append((run.first if region == run.regions[0] else 1, reached, run.total if last else None))
             sizes += [run.total] if last and run.total else []
         seg = 1
@@ -192,7 +266,7 @@ class RunIndex:
             alone = first == 1 and reached == math.inf                                   # 一口气飞完的不用拼
             if alone or first <= seg and total in (None, *sizes[:1]):                    # 换过版本，分的段不一样，就接不到一起
                 seg = max(seg, reached)
-        return Flown(True) if seg == math.inf else Flown(False, seg)
+        return seg
 
     def append(self, *runs: Run) -> None:
         """记下来。同一趟再记一次就换成新的。写不进磁盘也先留在内存里，这次开着的时候照样看得到。"""
@@ -250,14 +324,19 @@ class RunIndex:
 
     # ---- 还要多久 ----
     def _flown(self, region, fill) -> tuple:
-        """飞一遍这张图要几分钟，是不是量出来的：同一种飞法最近三趟的中间那个。"""
+        """飞一遍这张图要几分钟，是不是量出来的：同一种飞法、同一个扫描范围，最近三趟的中间那个。没有就照排路线时估的。
+        只看飞整张图的：「让软件规划」那几分钟是飞剩下的几处用的，算进来就成了整张图只要十分钟。"""
+        scan = scan_now()
         spent = [run.minutes[region] for run in self._newest
-                 if region in run.minutes and ((run.tail or 0) >= TAIL_MIN) == bool(fill)][:3]
-        return (median(spent), True) if spent else (BUNDLED.get(region), False)
+                 if run.whole and region in run.minutes and run.scan == scan and ((run.tail or 0) >= TAIL_MIN) == bool(fill)][:3]
+        if spent:
+            return median(spent), True
+        kept = self._kept(region) if scan else None
+        return (max(1, math.ceil(kept.minutes)) if kept else BUNDLED.get(region)), False
 
     def _tail(self, fill) -> tuple:
         """飞完以后补漏要几分钟。fill 是设置里最长给几分钟，0 是不补。"""
-        spent = [run.tail for run in self._newest if run.minutes and (run.tail or 0) >= TAIL_MIN][:3]
+        spent = [run.tail for run in self._newest if run.whole and run.minutes and (run.tail or 0) >= TAIL_MIN][:3]
         return (min(median(spent) if spent else TAIL, fill), bool(spent) or not fill)
 
     def typical(self, regions, *, fill: float = 0) -> tuple:
@@ -366,37 +445,61 @@ def _reason(text: str) -> str:
     return skipped[3] if skipped else text if text.startswith((FINISHED, PARTLY, REOPENED)) or any(word in text for word in FINAL) else ""
 
 
+def _with_field(data, field):
+    """日志里绝大多数行都是定位。先找字段再取整行，避免整晚的记录拆成几十万个副本。"""
+    start = 0
+    while (at := data.find(field, start)) >= 0:
+        left = data.rfind(b"\n", 0, at) + 1
+        right = data.find(b"\n", at)
+        if right < 0:
+            right = len(data)
+        # 老记录里单独的回车也认作分行，和原来的 splitlines 一样。
+        for line in data[left:right].splitlines():
+            if field in line:
+                yield line
+        start = right + 1
+
+
 def _events(data: bytes):
-    """(第几秒, 那句话)，和最后一行是第几秒。只认真解析有话的行，三兆的日志约二十毫秒。"""
-    events, end = [], 0.
-    lines = data.splitlines()
-    for line in lines:
-        if b'"event"' in line:
-            try:
-                row = json.loads(line)
-                events.append((float(row["t"]), str(row["event"])))
-            except (ValueError, KeyError, TypeError):
-                continue
-    for line in reversed(lines):
+    """(第几秒, 那句话)，和最后一行有时刻的记录是第几秒。"""
+    events = []
+    for line in _with_field(data, b'"event"'):
         try:
-            end = float(json.loads(line)["t"])
-            break
+            row = json.loads(line)
+            events.append((float(row["t"]), str(row["event"])))
         except (ValueError, KeyError, TypeError):
             continue
-    return events, end
+    end = len(data)
+    while end > 0:
+        start = data.rfind(b"\n", 0, end) + 1
+        for line in reversed(data[start:end].splitlines()):
+            try:
+                return events, float(json.loads(line)["t"])
+            except (ValueError, KeyError, TypeError):
+                continue
+        end = start - 1
+    return events, 0.
 
 
 def _daily(data: bytes) -> tuple:
     """这一趟是从「每天刷新」开始的话，做哪张图、勾着哪几样。任务开跑时写在记录里。"""
-    for line in data.splitlines():
-        if b'"daily"' in line:
-            try:
-                row = json.loads(line).get("daily")
-            except (ValueError, AttributeError):
-                continue
-            if isinstance(row, list) and all(isinstance(one, str) for one in row):
-                return tuple(row)
+    for line in _with_field(data, b'"daily"'):
+        try:
+            row = json.loads(line).get("daily")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(row, list) and all(isinstance(one, str) for one in row):
+            return tuple(row)
     return ()
+
+
+def _scan_of(data: bytes) -> int | None:
+    """头一行写着照几米飞的（run_recorder 写的），没写就是 100 米，空着。"""
+    try:
+        metres = json.loads(data[:data.find(b"\n")]).get("scan_m")
+    except (ValueError, AttributeError):
+        return None
+    return metres if type(metres) is int else None
 
 
 def read_run(folder: Path) -> Run | None:
@@ -410,6 +513,7 @@ def read_run(folder: Path) -> Run | None:
     events, end = _events(data)
     begun, sizes, names, skipped, closed, marked, whole_map = {}, {}, [], set(), {}, {}, True
     head = numbers = picked = None
+    planned = False
     daily, picking = _daily(data), ""                          # picking：只去捡的一趟，最后在捡哪一样
     for t, text in events:
         if match := STARTED.fullmatch(text):
@@ -418,6 +522,7 @@ def read_run(folder: Path) -> Run | None:
                 names.append(name)
             begun.setdefault((name, k), t)
             sizes[name], last, whole_map = total, (name, k), whole_map and match[4].startswith("full-")
+            planned = planned or match[4].startswith("left-")          # 「让软件规划」现排的几段
         elif match := CLOSED.match(text):
             closed[match[1], int(match[2])] = t
         elif match := SKIPPED.fullmatch(text):
@@ -470,5 +575,5 @@ def read_run(folder: Path) -> Run | None:
                height=(round(height[len(height) // 4]), round(median(height))) if height else (),
                frames=next((folder / "frames").glob("*.jpg"), None) is not None, minutes=minutes, whole=bool(begun) and whole_map,
                tail=0. if any(text.startswith(REFILL_OFF) for text in said) else round(((end if picked is None else picked) - max(closed.values())) / 60, 1) if ended == "done" and closed else None,
-               daily=daily,
-               route="chest" if head and CHEST_HEAD.match(head) else "eggs" if head and head.startswith(EGG_SUMMARY) else "goto" if head and WENT.match(head) else "" if head else picking)
+               daily=daily, scan=_scan_of(data),
+               route="chest" if head and CHEST_HEAD.match(head) else "eggs" if head and head.startswith(EGG_SUMMARY) else "goto" if head and WENT.match(head) else "look" if head and f"，{BACK}{UNCLEAR}，" in head else "auto" if planned else "" if head else picking)

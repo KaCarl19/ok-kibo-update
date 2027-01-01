@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import logging
 
+from src.kibo.json_file import replace_json
+
 logger = logging.getLogger(__name__)
 
 FAR_M, CAP_M = 5., 12.      # 隔这么远还打得中，才说明够得着远处；最远只信到这么远
@@ -81,6 +83,6 @@ class Arms:
     def _save(self, slot):
         if self.path:
             try:
-                self.path.write_text(json.dumps({"slot": slot, "metres": round(max(self.hits[slot]), 1)}), encoding="utf-8")
+                replace_json(self.path, {"slot": slot, "metres": round(max(self.hits[slot]), 1)}, ensure_ascii=True)
             except OSError:
                 logger.warning("哪个号位够得着远处没记下来，下一趟从头试", exc_info=True)

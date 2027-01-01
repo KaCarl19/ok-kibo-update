@@ -1,4 +1,4 @@
-"""「小工具」一页：不是天天用、想用的时候要找得到的小东西，一样一块。现在只有「找宝箱」，约定见 docs/spec/world-chests.md。
+"""「小工具」一页：不是天天用、想用的时候要找得到的小东西，一样一块。这里是「找宝箱」，约定见 docs/spec/world-chests.md；「抓眼前这一只」在 p_grab.py，「手机上看」在 p_phone.py。
 
 加一样：在这里写一块（Setting），registry.TOOLS 里添一条 PanelSpec，摆法里写上它的编号。"""
 from __future__ import annotations

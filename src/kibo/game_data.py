@@ -44,9 +44,23 @@ class Grid:
         out[ok] = np.where(raw == NODATA, np.nan, raw * UNIT_M)
         return out
 
+    def _point(self, x, z):
+        """一个点的高度和格子。挑落脚点时要查几千遍，不为单点建数组。"""
+        if x is None or z is None or not self.cell:
+            return None, None
+        i, j = (float(x) - self.x0) / self.cell, (float(z) - self.z0) / self.cell
+        # 先判范围再取整，负的小数不能落到第零格，非有限数也不能当坐标。
+        if not (0 <= i < self.values.shape[1] and 0 <= j < self.values.shape[0]):
+            return None, None
+        index = int(j), int(i)
+        if self.values.dtype != np.int16:      # 非标准高度表仍照原来的精度换算
+            value = float(self.sample([x], [z])[0])
+            return (None if math.isnan(value) else value), index
+        raw = int(self.values[index])
+        return (None if raw == NODATA else raw * UNIT_M), index
+
     def at(self, x, z):
-        value = float(self.sample([x], [z])[0])
-        return None if math.isnan(value) else value
+        return self._point(x, z)[0]
 
 
 @dataclass(frozen=True)

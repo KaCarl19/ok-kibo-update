@@ -2,6 +2,7 @@
 
 from collections import deque
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 import sys
 import time
@@ -12,7 +13,7 @@ import numpy as np
 
 from math import hypot, radians, remainder, tau
 from .locator import CENTER, FRAME_SIZE, RADIUS
-from .kibo_screen import RIM_MIN, place
+from .kibo_screen import RIM_MIN, whereabouts
 from .sweep import BEIJING, sweep_day_key
 
 DETECT_INTERVAL = 0.25
@@ -28,9 +29,8 @@ SCREEN_SLACK_M = 3.
 SCREEN_MOVE_M = 12.
 SCREEN_CHANGE_M = 4.
 SCREEN_CHANGE_X = .04
-SCREEN_TRIP_M = 20.
-SCREEN_NEAR_M = 60
-SCREEN_R = 30.
+SCREEN_TURN = 20            # 站着看的时候，镜头转过这么多度，和人挪过一样算
+SCREEN_R, SCREEN_LOOSE, SCREEN_ROUGH = 15., 15., 20.        # 推出来的位置至少写差这么多米；平均差到这么多米的不标；只用来认朝哪边飞的，放宽到这么多
 MIN_TEMPLATE_SIZE = 16
 MIN_SCORE = 0.50
 MIN_PURPLE = 40
@@ -148,6 +148,15 @@ def _supported_faded_icon(hsv, template, scale):
 ICON_REACH = .95          # 图标中心离圆心最多几个半径。核对过的 337 处真图标最远 .83；实机认错的两处在 1.08、1.10（20261225_065351）
 
 
+@lru_cache(maxsize=4, typed=True)
+def _outside(shape, width, height, cx, cy, reach):
+    """只记小地图圆外的位置，换画幅、模板大小或圆就重算。每张画面的分数都重新比。"""
+    ys, xs = np.ogrid[:shape[0], :shape[1]]
+    mask = np.hypot(xs + width / 2 - cx, ys + height / 2 - cy) > reach
+    mask.setflags(write=False)
+    return mask
+
+
 def detect_location(frame_bgr, template, *, scaled_templates=None, extra=None, circle=None):
     """circle 是小地图的圆（圆心、半径，照 frame_bgr 的像素）：给了就只认圆里的。游戏的图标中心最远到半径的八成多，再往外是游戏画面，紫色的光点会认错。"""
     frame_h, frame_w = frame_bgr.shape[:2]
@@ -164,8 +173,7 @@ def detect_location(frame_bgr, template, *, scaled_templates=None, extra=None, c
             scaled_templates[size] = scaled
     scores = cv2.matchTemplate(frame_bgr, scaled, cv2.TM_CCOEFF_NORMED)
     if circle is not None:
-        ys, xs = np.ogrid[:scores.shape[0], :scores.shape[1]]
-        scores[np.hypot(xs + width / 2 - circle[0], ys + height / 2 - circle[1]) > ICON_REACH * circle[2]] = -1
+        scores[_outside(scores.shape, width, height, circle[0], circle[1], ICON_REACH * circle[2])] = -1
     _, best_score, _, _ = cv2.minMaxLoc(scores)
     first = None
     faded = None
@@ -299,9 +307,12 @@ class IconTracks(_DailySamples):
         self.looks = deque(maxlen=24)
         self.screen_stats = None
         self.screen_until = -1.
+        self.rough = None           # 眼数还没凑够时，最近那处大概在哪：要飞过去的，先知道朝哪边。只在专门去看的时候算
 
-    def on_screen(self, fix, heading, readings, now, scale):
-        """浮标能不能提醒、能不能估位置。每一拍只挑一处与当前米数对得上的。"""
+    def on_screen(self, fix, view, readings, now, scale, *, still=False):
+        """浮标算不算看到了三眼、它在哪：(算不算, (x, y, 差几米) 或 None)。view 是镜头朝哪边几度。每一拍只挑最近的一处。
+        still：专门去看的，人不动、镜头转过去了也算。"""
+        self.rough = None
         if not self._current_day(now):
             return False, None
         if self.looks and (self.looks[-1][1].region != fix.region or now < self.looks[-1][0]):
@@ -311,18 +322,24 @@ class IconTracks(_DailySamples):
         current = [r for r in readings if r[1] is not None and getattr(r, "inside", True)]
         if not current or self.looks and self.looks[-1][0] == now:
             return False, None
-        self.looks.append((now, fix, heading, current))
+        self.looks.append((now, fix, view, current))
 
         def apart(a, b):
             return hypot(a.x-b.x, a.y-b.y) * scale
 
+        def turned(rows):
+            ways = [way for _, way, _ in rows if way is not None]
+            return max((abs(remainder(a-b, 360)) for a in ways for b in ways), default=0) >= SCREEN_TURN
+
         heard, best = False, None
-        for horizontal, metres in current:
+        for horizontal, metres in sorted(current, key=lambda r: r[1]):
             matched = []
             for _, old, way, choices in self.looks:
                 reading = min(choices, key=lambda r: (abs(r[1]-metres), abs(r[0]-horizontal)))
                 if abs(reading[1]-metres) <= apart(old, fix) + SCREEN_SLACK_M + 1e-9:
                     matched.append((old, way, reading))
+            if still and self.rough is None and (guess := whereabouts(matched, scale)) and guess[2] <= SCREEN_ROUGH:
+                self.rough = guess
             if len(matched) < SCREEN_LOOKS:
                 continue
             # 第三眼就要挡住粘在屏幕上的图案，不能等到走够估位置的距离。
@@ -330,23 +347,15 @@ class IconTracks(_DailySamples):
             if max(distances)-min(distances) < SCREEN_CHANGE_M and max(xs)-min(xs) + 1e-9 < SCREEN_CHANGE_X:
                 continue
             moved = max(apart(a, b) for i, (a, _, _) in enumerate(matched) for b, _, _ in matched[:i])
-            if moved + 1e-9 < SCREEN_MOVE_M:
+            if moved + 1e-9 < SCREEN_MOVE_M and not (still and turned(matched)):
                 continue
-            heard = True
-            near = min(distances)
-            if best is not None and near >= best[0]:
-                continue
-            stats = len(matched), distances[0], distances[-1], moved
-            if best is None:
-                self.screen_stats = stats
-            if moved + 1e-9 < SCREEN_TRIP_M or near > SCREEN_NEAR_M or any(way is None for _, way, _ in matched):
-                continue
-            points = [place(*row) for row in matched]
-            spot = points[distances.index(near)]
-            if all(hypot(x-spot[0], y-spot[1]) * scale <= moved/2 + 1e-9 for x, y in points):
-                best = near, spot
-                self.screen_stats = stats
-        return heard, best[1] if best else None
+            spot = whereabouts(matched, scale)
+            if spot is not None and spot[2] > SCREEN_LOOSE:
+                spot = None
+            if not heard or best is None and spot is not None:
+                self.screen_stats = len(matched), distances[0], distances[-1], moved
+            heard, best = True, best or spot
+        return heard, best and (*best[:2], max(SCREEN_R, 2 * best[2]))
 
     def confirmed(self, candidates, frame, now, scale):
         if not self._current_day(now):

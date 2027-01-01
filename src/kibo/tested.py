@@ -34,6 +34,7 @@ SERVERS = {CN: "国服", **{lang: NAMES[lang] for lang in MADE}}
 BACK, DESKTOP = "后台桌面", "自己的桌面"
 DESK = False                            # 用自己的桌面跑时，软件会不会也去翻游戏的设置页。2026-12-25 实机四页全读对，打开过；12-26 玩家说翻完以后键盘走不动，要重开游戏，没查清以前关着
 
+LEFT = "只飞今天没看过的"                                       # 同 KiboRouteTask.LEFT_ONLY
 FULL, MINE, MY_REPLAY, AUTO = "整图全覆盖", "路线文件", "回放我的录制", "自动规划未扫奇波"      # 「路线来源」的几个值
 LENT = "去捡蛋", "反复打一种奇波", "去一个地方"                      # 这几件事的路线是软件自己借好的，不是用户选的
 FOLLOW, LIFT, LOW = "贴地 30 米（试验）", "地形提前爬升", "贴地离地高度(米)"
@@ -115,7 +116,7 @@ def _choice(names, other="{}"):
 # 趟数是从记录和设置的备份里数的，到 2026-12-24。132 是认得出的趟数，不是都跑完了；同一个值下跑完过整趟，这一点是真的。
 # 测过：至少有一趟从头到尾没出错。跑图跑完一张图，捡蛋走完一轮，打群落打满 10 分钟。
 
-D25, D24, D23 = "2026-12-25", "2026-12-24", "2026-12-23"
+D30, D25, D24, D23 = "2026-12-30", "2026-12-25", "2026-12-24", "2026-12-23"
 
 
 def _game(id, tab, name, tried, act, proof, why, **more):
@@ -162,9 +163,8 @@ ITEMS = (
 
     # ---- 软件自己的设置。值是 soft() 算出来的 ----
     _soft("s.ride", "骑乘方式", "骑乘方式", (Tried("长按空格", 132, D24),), ADAPT, PLAYER, "软件会改回「长按空格」", put={"骑乘方式": "长按空格"}),
-    # 画的线飞过多趟，都是短的，没飞完过一张图。让软件规划 0 趟，玩家跑坏过；跑完一整趟再加一格
-    _soft("s.route", "路线来源", "路线", (Tried(FULL, 132, D24),), WARN, GUESS, "作者没这样从头到尾跑完过一趟", jobs=(RUN,), fine=LENT, put={"路线来源": FULL},
-          odd={AUTO: (ASK, PLAYER, "软件现排的路线，作者一趟都没跑完过。有玩家这样跑，没跑成")},
+    # 画的线飞过多趟，都是短的，没飞完过一张图。让软件规划：20261230_111656 新芽 8/8，26 分钟，一次没撞
+    _soft("s.route", "路线来源", "路线", (Tried(FULL, 132, D24), Tried(AUTO, 1, D30, (RUN,))), WARN, GUESS, "作者没这样从头到尾跑完过一趟", jobs=(RUN,), fine=LENT, put={"路线来源": FULL},
           show=_choice({FULL: "默认路线", MINE: "我画的", MY_REPLAY: "我录的", AUTO: "让软件规划"} | dict.fromkeys(LENT, "软件排好的"), "试验路线")),
     _soft("s.mount", (SLOT,), "用哪只坐骑", (Tried(STAY, 132, D24),), WARN, GUESS, "软件自己换坐骑，没有从头到尾跑完过一趟", put={SLOT: STAY},
           odd={SLOT_AUTO: (WARN, LIVE, "软件自己选坐骑试过 6 趟，都没选成，有 2 趟还换上了别的")},
@@ -316,6 +316,8 @@ def _number(value):
 def route_of(get) -> str | None:
     """这趟跑哪种路线。选了「路线文件」又没选文件的，任务会当成跑整张图。"""
     source = get("路线来源")
+    if get(LEFT) is True:                                       # 「让软件规划」跑的时候借的是整图：记下来的、开跑前核对的都照他选的那一种
+        return AUTO
     return FULL if source == MINE and not str(get("路线文件") or "").strip() else source
 
 
@@ -332,10 +334,10 @@ def soft(get, default, kind="") -> dict:
             seen[id] = value
     note("s.ride", "骑乘方式")
     seen["s.route"] = route
-    # 跑整张图不换坐骑；回放自己录的、捡蛋捡宝箱、打奇波、去一个地方，「自动」也不换：当「不切换」（KiboRouteTask._prepare_mounts）
-    note("s.mount", SLOT, lambda slot: STAY if get(BATCH) is not True and (route == FULL or slot == SLOT_AUTO and route in (MY_REPLAY, "去捡宝箱", *LENT)) else slot)
+    # 跑整张图不换坐骑，「让软件规划」走的也是跑整图那一套；回放自己录的、捡蛋捡宝箱、打奇波、去一个地方，「自动」也不换：当「不切换」（KiboRouteTask._prepare_mounts）
+    note("s.mount", SLOT, lambda slot: STAY if get(BATCH) is not True and (route in (FULL, AUTO) or slot == SLOT_AUTO and route in (MY_REPLAY, "去捡宝箱", *LENT)) else slot)
     follows = get(FOLLOW) is True and get(LIFT) is not False
-    height = _number(get(LOW)) if follows else ROUGHLY if route in (MINE, AUTO) else RECORDED
+    height = _number(get(LOW)) if follows else ROUGHLY if route == MINE else RECORDED
     if height is not None:
         seen["s.height"] = height
     if kind:
@@ -350,7 +352,7 @@ def soft(get, default, kind="") -> dict:
     note("s.cruise", "巡航离地高度(米)", _number)
     note("s.first", "从第几段开始", _number)
     note("s.prior", "传送先验重定位")
-    unused = {"自动传送到起点"} if route in (FULL, MY_REPLAY, *LENT) else ()             # 这几种路线总会先传送
+    unused = {"自动传送到起点"} if route in (FULL, AUTO, MY_REPLAY, *LENT) else ()             # 这几种路线总会先传送
     seen["s.tuning"] = {key: (now, old) for key in TUNING if key not in unused and None not in (now := get(key), old := default(key)) and now != old}
     note("s.after.fill", "跑完后补飞(分钟)", _number)
     note("s.after.eggs", "跑完顺便捡蛋")
@@ -431,11 +433,23 @@ LOCAL = {JA: JAPANESE, TW: TAIWANESE}
 SHEET = 1                               # 单子换了内容就加一：对过旧单子的，请他再对一遍
 
 
-def sheet(lang) -> tuple:
-    """软件看不到游戏设置的人，请他自己对的三样：(在哪一页, 名字, 选什么, 不对会怎样)。外服写那个服自己的写法。"""
+def home(name) -> tuple:
+    """游戏设置里的这一项在国服怎么写：(分页, 哪一项, 该选什么)。"""
+    return next((item.tab, item.name, str(item.tried[0].value)) for item in ITEMS if item.place == GAME and item.name == name)
+
+
+def written(lang, home, text=()) -> tuple:
+    """这一项在他画面上怎么写：(分页, 哪一项, 该选什么)。home 是国服的三样；text 是画面上的文字（game_locale.written），没认出来的照这个服自己的；国服的只有简体，不看它。
+    翻译补丁只翻了一半的，说不准这一项翻没翻，两种都写。"""
+    rows = [home if one == CN else LOCAL[one].get(home[1], home) for one in (text if lang in LOCAL else ()) or (lang,) if one == CN or one in LOCAL] or [home]
+    return tuple(rows[0][i] if rows[0][i] == rows[-1][i] else f"{rows[0][i]}（{rows[-1][i]}）" for i in range(3))
+
+
+def sheet(lang, text=()) -> tuple:
+    """软件看不到游戏设置的人，请他自己对的三样：(在哪一页, 名字, 选什么, 不对会怎样)。外服写他画面上看得到的写法，见 written。"""
     told = {"g.mount": "没改过的都不对，坐骑会叫不出来。", "g.minimap": "不对的话，软件认不出你在哪。", "g.smooth": "不是 0 的话，转向可能不准。"}
     items = {item.id: item for item in ITEMS}
-    return tuple((*(LOCAL[lang][items[id].name] if lang in LOCAL else (items[id].tab, items[id].name, str(items[id].tried[0].value))), bad) for id, bad in told.items())
+    return tuple((*written(lang, home(items[id].name), text), bad) for id, bad in told.items())
 
 
 # ---- 停下来的话 ----
@@ -461,17 +475,17 @@ def stop_shape(frame, screen=None) -> str:
     return f"游戏画面的长宽比例不对，现在是 {_size(frame)}。请在游戏的 设置 → 图像 里{_shape_fix(frame, screen)}，再点开始。"
 
 
-def stop_sheet(lang) -> str:
+def stop_sheet(lang, text=()) -> str:
     """软件看不到他的游戏设置，单子又没对过。"""
-    rows = "；".join(f"{tab} → {name}，选「{want}」" for tab, name, want, _bad in sheet(lang))
+    rows = "；".join(f"{tab} → {name}，选「{want}」" for tab, name, want, _bad in sheet(lang, text))
     who = f"认出是{SERVERS[lang]}，" if lang in SERVERS and lang != "zh-CN" else ""
     return f"{who}软件看不到游戏里的设置。请先对好这三样：{rows}，都对好了，再点开始。"
 
 
-def stop_mount(lang, known) -> str:
+def stop_mount(lang, known, text=()) -> str:
     """这一趟一次都没骑上过。known 是这一趟在游戏设置里看到「空中骑乘快捷操作」选着什么，没看过是 None：看过、是对的，就别再叫他去改。
     「召唤坐骑都没成功」这几个字首页要认（plain_words.CASES）。"""
-    tab, name, want, _bad = sheet(lang)[0]
+    tab, name, want, _bad = sheet(lang, text)[0]
     look = "长按 T 看看轮盘里有没有会飞的坐骑，站到空旷的平地上"
     if known is not None and str(known) == want:
         return f"这一趟召唤坐骑都没成功，飞不起来。请{look}，再点开始。"

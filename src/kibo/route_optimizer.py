@@ -186,6 +186,16 @@ def pick(root, region, exact, log=print):
     return sorted(folder.glob(f"full-{region}-*.json"))
 
 
+def choose(root, region, exact, log=print, clearance=None):
+    """这一趟飞哪几个文件。扫描范围和随包那套排的时候不一样、又真能按真实地形飞的，照现在的范围现排（sweep_plan）；
+    用户自己放的、改过的照旧飞他的。没排成的照旧飞随包那套。clearance：设的离地几米。"""
+    from src.kibo import sweep_plan
+    files = pick(root, region, exact, log)
+    if not exact or not sweep_plan.wanted() or not files or not _same(files, shipped(root, DESIGNED, region)):
+        return files
+    return sweep_plan.files(region, min(80., max(5., float(clearance or 15.))), log) or files
+
+
 def meta_file(folder: Path, region: str) -> Path:
     """这套路线规划时绕开了哪些常卡点（用来判断要不要重新规划）。"""
     return Path(folder) / f"full-{region}.avoid.json"

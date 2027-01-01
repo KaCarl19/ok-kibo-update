@@ -18,7 +18,7 @@ from src.kibo.no_go import walled_off
 from src.kibo.route import (BLOCK_APPROACH_COST, BLOCK_CUT_COST_M, BLOCK_FAR_COST, BLOCK_FREE_M, BLOCK_MIN_M, BLOCK_NEAR_M, BLOCK_OVER_COST, Route,
                             Waypoint)
 from src.kibo.route_cost import CELL_M, NEVER, SINK, SPEED_MPS, WAYS, slow_start, transfer_s
-from src.kibo.swept import DWELL_S, GAP_S, RULE, Rule
+from src.kibo.swept import DWELL_S, GAP_S, Rule, rule_now
 from src.kibo.teleport import lookout
 
 FIRST_M = (40., 30., 50., 20., 60., 80., 110., 140.)    # 第一个航点离落脚处多远，前面的优先：近了软件才会选这个传送点
@@ -38,7 +38,7 @@ ARRIVE_M, LOOK_M = 10., 5.         # 离航点这么近就算到了；软件大�
 STAY_S = 2.              # 补漏的每一程飞到头，软件悬停着再看这么久才传送走（KiboRouteTask._backfill_point）
 SPARE_M, CLOSER_M = 15., 20.       # 补漏照估计飞，和模拟比，每个站位的富余 98% 最多乐观 17 米：修边时比平时多留 15 米。再去一遍的，再多留 20 米
 ALMOST_M = 10.           # 补漏照估计飞，差这么多以内的真飞起来还可能看得到，差得更多的不去
-NO_TIME = "剩下的补飞时间不够"
+NO_TIME = "剩下的时间不够了"
 TOO_TIGHT = "只有很窄的一小块地方勉强看得到它，飞不准"
 
 
@@ -54,7 +54,7 @@ class Spot:
 
 @dataclass(frozen=True)
 class Options:
-    rule: Rule = RULE            # 离多近算扫得到
+    rule: Rule | None = None     # 离多近算扫得到，不给就照现在的扫描范围
     transfer_s: float = None     # 传送一次几秒；不给就照这张图的（route_cost.transfer_s）
     block_m: float = 2500.       # 一块飞得比这远、中间又经过传送点附近，就在那里切开；0 是不管。弗利斯 2300 米的两段飞过八趟，高度只差 1 到 4 米
     margin_m: float = 14.        # 找走法时，离扫描范围的边要留多少余地：实际会切弯、往低处偏
@@ -67,11 +67,12 @@ class Options:
     seed: int = 1
 
 
-def _paced(options, region):
-    return options if options.transfer_s is not None else replace(options, transfer_s=transfer_s(region))
+def _filled(options, region):
+    """没写明的，照这张图、照现在的扫描范围补上。"""
+    return replace(options, rule=options.rule or rule_now(), transfer_s=transfer_s(region) if options.transfer_s is None else options.transfer_s)
 
 
-CATCH_UP = Options(block_m=0., margin_m=30., starts=2, tries=8)       # 补漏：人在半空等着算，几秒里要排好
+CATCH_UP = Options(block_m=0., margin_m=30., starts=2, tries=8, search=0)       # 补漏：人在半空等着算，几秒里要排好。search 是 0：照有几处定
 
 
 @dataclass(frozen=True)
@@ -180,10 +181,14 @@ class Sight:
     """view[方向][格子]：飞过那里时看得到哪些站位，记成一个整数的各个二进制位；always[格子] 是不管朝哪边飞都看得到的。
     cells[站位]：停在哪些格子看得到它。离扫描范围的边都要富余 margin_m 米；那样能停的不到五格的，少留一些。reached：每格飞不飞得到。"""
     HIGH_M = 2.              # 高差多算这么多
+    MOST = 4000              # 每个站位最多记几格：范围一大，看得到一处的有六万格，全记要占好几百兆，用的时候本来也只挑几十格
 
     def __init__(self, sky, spots, rule, margin_m, reached):
         self.sky, self.spots, self.rule, self.reached = sky, tuple(spots), rule, reached
         self.view, self.always, self.cells = [[0] * sky.size ** 2 for _ in range(WAYS)], [0] * sky.size ** 2, []
+        if math.isfinite(rule.ball) and math.isinf(rule.flat) and math.isinf(rule.tall):
+            self._look_round(margin_m)
+            return
         for k in range(len(self.spots)):
             (cells, rooms), margin = self.window(k), margin_m
             free = reached[cells] & (not caves.room(sky.region, self.spots[k].x, self.spots[k].y, self.spots[k].z))      # 隔着空气墙、洞顶飞过，账上不算看过
@@ -198,13 +203,46 @@ class Sight:
                     side[c] |= 1 << k
             self.cells.append(cells[every if every.sum() >= 5 else some])
 
-    def window(self, k):
-        """站位 k 周围的格子：(格子编号, 每个方向上离「扫不到」还富余几米)。"""
+    def _look_round(self, margin_m):
+        """判据是个球的时候一次算一整片，和上面一格一格算的一样：范围一大，那样算一张图要几分钟。"""
+        sky, n = self.sky, self.sky.size
+        bits = np.zeros((WAYS + 1, n, n, len(self.spots) // 64 + 1), np.uint64)        # 最后一层是不管朝哪边飞都看得到的
+        high, free, ball = np.stack(sky.high).astype(np.float32), self.reached.reshape(n, n), self.rule.ball ** 2
+        for k, s in enumerate(self.spots):
+            i0, i1, j0, j1, far = self._around(k)
+            away = (high[:, j0:j1, i0:i1] - np.float32(s.z)).__abs__() + np.float32(self.HIGH_M)
+            away *= away
+            here = free[j0:j1, i0:i1] & (not caves.room(sky.region, s.x, s.y, s.z))              # 隔着空气墙、洞顶飞过，账上不算看过
+            margin = margin_m
+            while True:
+                seen = (away + ((far + margin) ** 2).astype(np.float32) <= ball) & here
+                some = seen.any(0)
+                if margin <= 0. or np.count_nonzero(some) >= 5:
+                    break
+                margin = max(0., margin - 1.)
+            every = seen.all(0)
+            bits[:WAYS, j0:j1, i0:i1, k >> 6] |= seen.astype(np.uint64) << np.uint64(k & 63)
+            bits[WAYS, j0:j1, i0:i1, k >> 6] |= every.astype(np.uint64) << np.uint64(k & 63)
+            j, i = np.nonzero(every if np.count_nonzero(every) >= 5 else some)
+            skip = len(j) // self.MOST + 1
+            self.cells.append(((j + j0) * n + i + i0)[::skip])
+        wide = bits.shape[3] * 8
+        for side, layer in zip((*self.view, self.always), bits.reshape(WAYS + 1, n * n, -1)):
+            rows, raw = np.flatnonzero(layer.any(1)), layer.tobytes()
+            for c in rows.tolist():
+                side[c] = int.from_bytes(raw[c * wide:(c + 1) * wide], "little")
+
+    def _around(self, k):
+        """站位 k 看得到的那一片：(左, 右, 上, 下) 第几格，每格平着离它几米。"""
         sky, s = self.sky, self.spots[k]
         u, v, reach = s.x * sky.scale, s.y * sky.scale, self.rule.reach
         i0, i1, j0, j1 = (min(sky.size, max(0, math.floor(p / CELL_M) + more)) for p, more in ((u - reach, 0), (u + reach, 1), (v - reach, 0), (v + reach, 1)))
-        x, y = (np.arange(i0, i1) + .5) * CELL_M, (np.arange(j0, j1) + .5) * CELL_M
-        far = np.hypot(x[None] - u, y[:, None] - v)
+        return i0, i1, j0, j1, np.hypot(((np.arange(i0, i1) + .5) * CELL_M - u)[None], ((np.arange(j0, j1) + .5) * CELL_M - v)[:, None])
+
+    def window(self, k):
+        """站位 k 周围的格子：(格子编号, 每个方向上离「扫不到」还富余几米)。"""
+        sky, s = self.sky, self.spots[k]
+        i0, i1, j0, j1, far = self._around(k)
         cells = np.arange(j0, j1)[:, None] * sky.size + np.arange(i0, i1)[None]
         return cells, [room(self.rule, far, np.abs(z[j0:j1, i0:i1] - s.z) + self.HIGH_M) for z in sky.high]
 
@@ -220,7 +258,7 @@ class Tour:
     CUT_S = 35.              # 太长的一块要在中间切开：每切一刀多传送一次，再从传送点飞回来
 
     def __init__(self, sky, spots, options, legal=None):
-        options = _paced(options, sky.region)
+        options = _filled(options, sky.region)
         self.sky, self.rng, self.block_m = sky, random.Random(options.seed), options.block_m or math.inf
         self.toll = options.transfer_s + slow_start(self.block_m)
         # 头顶压着石头的传送点不用：模拟里弗利斯的瀑布湖起飞 12 次有 4 次被困，别的传送点 400 次一次没有
@@ -789,7 +827,7 @@ class _Trimmer:
 def design(sky, spots, options=Options(), fly=None, legal=None, cut=None, tell=None):
     """排一张图。fly(航点, 传送点, 第几趟) 在模拟里飞一块，返回带 seconds、metres、track、looks、passed、hits、stuck、jumps 的结果；不给就只按估计排。
     legal(传送点, 点)：软件从那里起飞会不会选这个传送点、连线合不合法。cut(航点)：太长的块该在哪几个航点之前切开，[(第几个, 从哪个传送点接着飞)]。"""
-    say, scale, options = tell or (lambda text: None), sky.scale, _paced(options, sky.region)
+    say, scale, options = tell or (lambda text: None), sky.scale, _filled(options, sky.region)
     tour, best = Tour(sky, spots, options, legal), (math.inf, [])
     for turn in range(1, options.starts + 1):
         runs = tour.solve([], options.search)
@@ -859,9 +897,9 @@ def catch_up(sky, places, left_s=math.inf, legal=None, closer=False, options=CAT
     人在半空等着，没工夫模拟，照估计飞（coast），所以每处多留些余地；closer：上一遍去过还不算扫到的，再靠近些。
     legal 和 design 的一样。返回 Plan，missed 是没去的 (Spot, 为什么)，Spot.key 是那一处的编号。"""
     spots, scale, closer = [replace(s, key=p.id) for s, p in zip(spots_at(sky.ground, places), places)], sky.scale, CLOSER_M * closer
-    options = _paced(options, sky.region)
+    options = _filled(options, sky.region)
     tour = Tour(sky, spots, replace(options, margin_m=options.margin_m + closer), legal)
-    search = min(9000, max(1500, 150 * len(spots)))      # 60 处找 9000 次比 3000 次多等两秒，省下二十秒；不到十处的，再找也省不了一两秒
+    search = options.search or min(9000, max(1500, 150 * len(spots)))      # 60 处找 9000 次比 3000 次多等两秒，省下二十秒；不到十处的，再找也省不了一两秒
     runs = min((tour.solve([], search) for _ in range(options.starts)), key=lambda runs: tour.total(runs)[0])
     aimed = tour.total(runs)[1]
     trimmer = _Trimmer(sky, tour.sight, aimed, lambda points, station, _: coast(sky, station, points), legal, None)

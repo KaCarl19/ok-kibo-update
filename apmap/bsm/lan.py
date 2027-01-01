@@ -68,7 +68,8 @@ def is_local_ipv4(value):
     return any(address in network for network in LOCAL_NETWORKS)
 
 
-def windows_lan_addresses():
+def windows_lan_ranks():
+    """{地址: 0 真网卡有网关、1 真网卡、2 虚拟的有网关、3 别的}"""
     # Include secondary IPv4 addresses and virtual adapters, with physical default routes first.
     script = """
     Get-NetIPConfiguration -All | ForEach-Object {
@@ -88,12 +89,17 @@ def windows_lan_addresses():
             capture_output=True, text=True, encoding="ascii", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW, timeout=8, check=True)
     except (OSError, subprocess.SubprocessError):
-        return []
+        return {}
     ranked = {}
     for line in result.stdout.splitlines():
         rank, _, ip = line.strip().partition(" ")
         if rank in ("0", "1", "2", "3") and is_local_ipv4(ip) and not ip.startswith("127."):
             ranked[ip] = min(int(rank), ranked.get(ip, 3))
+    return ranked
+
+
+def windows_lan_addresses():
+    ranked = windows_lan_ranks()
     return sorted(ranked, key=lambda ip: (ip.startswith("169.254."), ranked[ip], IPv4Address(ip)))
 
 

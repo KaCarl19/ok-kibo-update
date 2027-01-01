@@ -45,7 +45,7 @@ def tally(points):
 
 
 def rule_words():
-    return f"按离角色 {swept.RULE.reach:.0f} 米以内算"
+    return f"按离角色 {swept.rule_now().reach:.0f} 米以内算"
 
 
 def _image(pixels):
@@ -124,6 +124,8 @@ class SweptLayer(QObject):
         last, self._tracker = self._tracker, swept.live()
         for tracker in {last, self._tracker} - {None}:      # 刚跑完的那趟，最后不到一秒记下的也要并进来
             self._join(tracker)
+        if self._tracker is None and key in self._books and key not in self._failed and self._books[key].rule != swept.rule_now():
+            self._fresh.discard(key)                        # 开着地图的时候改了扫描范围，照新的重读
         if key is not None and key not in self._fresh and self._busy is None:
             self._load(key)
         if self._grew:
@@ -452,7 +454,7 @@ class SweptPanel(QWidget):
         if shown:
             guessed = layer.points[MAYBE]
             self.note.setText(f"看没看过，{rule_words()}。" + (f"其中 {guessed} 个是估计看到的，飞过时高度没认准。" if guessed else ""))
-            self.note.setToolTip(f"离角色{swept.RULE.words()}，连着待满 {swept.DWELL_S:g} 秒，才算看过")
+            self.note.setToolTip(f"离角色{swept.rule_now().words()}，连着待满 {swept.DWELL_S:g} 秒，才算看过")
             self.areas.setText(_table([("全图", layer.points), *swept.by_area(book)]))
             self.title.setText(f"还没看的 {layer.points[MISSED]} 个分在 {len(rows)} 处，{'离你近的' if self._here else '个数多的'}在前，点一下跳过去")
             guess = swept.left_over_words(book)
@@ -502,7 +504,7 @@ def _seen(mark):
 def mark_lines(mark):
     """点开一只看到的几行：在哪、标过的写怎么样了、可能是哪种、几点看到的、位置怎么来的。认出来的原始位置留在最后一行，好核对。"""
     snapped, (x, y) = mark.get("snap") or {}, spot(mark)
-    how = f"大约差 {mark.get('radius', 55 if mark.get('edge') else 8):.0f} 米"
+    how = "没看清，" * (not is_confirmed(mark)) + f"大约差 {mark.get('radius', 55 if mark.get('edge') else 8):.0f} 米"
     if snapped.get("id"):
         how = "位置已经对准到刷新点"
     elif snapped.get("why"):
@@ -510,7 +512,8 @@ def mark_lines(mark):
     seen, last = _seen(mark), f"{datetime.fromtimestamp(max(mark.get('near_at') or mark.get('last') or 0, mark['first']), BEIJING):%H:%M}"
     seen += " 看到的" if seen.endswith(last) else f" 看到的，最后一次 {last}"
     over = [{"caught": "已经抓到了", "gone": "它跑了", "away": "你标的去了没有"}[outcome(mark)]] if is_over(mark) else []
-    return [place_text.full(mark["region"], x, y), *over, snap.words(snapped), f"{seen}（北京时间） · {mark.get('source', '小地图')}",
+    what = "特殊的宝箱怪，每日宝箱里开出来的" if mark.get("mimic") else snap.words(snapped)
+    return [place_text.full(mark["region"], x, y), *over, what, f"{seen}（北京时间） · {mark.get('source', '小地图')}",
             how, f"标在 {x:.0f}, {y:.0f} · 认出来的原始位置 {mark['x']:.0f}, {mark['y']:.0f}"]
 
 

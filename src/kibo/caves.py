@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import no_go, teleport
+from src.kibo import no_go, scan_range, teleport
 
 SHIPPED = Path(__file__).resolve().parents[2] / "assets" / "caves.json"
 ID = 100                 # 空气墙围着的从 1 数，不是墙围着的洞从这里往后数
@@ -22,7 +22,7 @@ STRIDE_M, CALM_S, TURN_S = 36., .7, 4.5         # 一口气最多飞多远；停
 SPEED, BRAKE_S = 8.9, .45                       # 平飞每秒几米，起步加刹车多花的（spot_approach.py 里的那两个数）
 BENT_DEG = 12.           # 拐得比这还小的，路上顺手就转了
 REST_M = 44.             # 停着不走要离洞里的首领这么远：点它的图标传送进来就落在 48 米外，站几分钟没惹它
-SEE_M, LONG_M = 90., 20. # 扫图时离它这么近、这么近的路至少有这么长，才算一定看得够一秒半
+INSIDE_M, LONG_M = 10., 20.             # 扫图时离范围的边还有这么多、这么近的路至少有这么长，才算一定看得够一秒半
 logger = logging.getLogger(__name__)
 
 
@@ -129,8 +129,13 @@ class Cave:
         legs = np.hypot(*np.diff(at[:, :2], axis=0).T)
         far = np.r_[0., np.cumsum(legs)]
         here = np.stack([np.interp(np.arange(0., far[-1] + 1.), far, at[:, k]) for k in range(3)], 1)
-        near = [np.linalg.norm(here - (x * self.scale, y * self.scale, z), axis=1) <= SEE_M for x, y, z in spots]
+        near = [np.linalg.norm(here - (x * self.scale, y * self.scale, z), axis=1) <= see_m() for x, y, z in spots]
         return tuple(k for k, on in enumerate(near) if _longest(on) >= min(LONG_M, len(here) - 1))
+
+
+def see_m():
+    """洞里离它这么近才算看得到。"""
+    return scan_range.metres() - INSIDE_M
 
 
 def _longest(on):

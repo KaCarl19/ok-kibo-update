@@ -84,8 +84,22 @@ def abroad_at():
 
 
 def server():
-    """是哪个服：他自己选的，没选就是上回认出来的。zh-CN、zh-TW、ja。没选、也没碰到过外服的是 None。"""
-    return chosen() or _servers()[0]
+    """是哪个服：他自己选的，没选就是上回认出来的。zh-CN、zh-TW、ja。没选、也没碰到过外服的是 None。
+    他强制按别的服跑的，还是上回认出来的那个：地形、点位、开放哪些功能都照游戏文件，不照他选的。"""
+    seen = _servers()[0]
+    return seen if seen and forced(seen) else chosen() or seen
+
+
+def forced(lang):
+    """开着的游戏文件是 lang，他选的是另一个服，还点过「我知道，就按我选的跑」：返回他选的那个，不是这样的是空串（主人 2026-12-30）。"""
+    from src.kibo import consent
+    return pick if (pick := chosen()) not in ("", lang) and consent.given("force_server", f"{pick}:{lang}") else ""
+
+
+def clash():
+    """(他选的服, 上回开着的游戏是哪个外服)，两个不一样的时候。一样、没选、没碰到过外服的是空的。界面照它给「就按我选的跑」。"""
+    pick, seen = chosen(), _servers()[0]
+    return (pick, seen) if pick and seen in MADE and pick != seen else ()
 
 
 def chosen():
@@ -138,13 +152,36 @@ def met(lang, game_exe=""):
         at = abroad_at() if home else round(time.time())        # 大家的统计要问：在外服的那天不传
         if (lang, now) == (was, known) and at - abroad_at() < 60 or home and was is None and not known:
             return
-        SERVER.parent.mkdir(parents=True, exist_ok=True)
-        temp = SERVER.with_name(SERVER.name + ".tmp")
-        temp.write_text(json.dumps({"lang": lang, "foreign": sorted(now), "at": at}, ensure_ascii=False), encoding="utf-8")
-        os.replace(temp, SERVER)
+        _mark(lang, now, at, text(lang))
         if path in now - known and CN in (book := _seen()):         # 国服那一条多半就是照它记的；国服另外装着的话，下一眼会补记
             del book[CN]
             _keep(STORE, book)
+    except Exception:
+        return
+
+
+def _mark(lang, foreign, at, text=()):
+    SERVER.parent.mkdir(parents=True, exist_ok=True)
+    temp = SERVER.with_name(SERVER.name + ".tmp")
+    temp.write_text(json.dumps({"lang": lang, "foreign": sorted(foreign), "at": at} | ({"text": list(text)} if text else {}), ensure_ascii=False), encoding="utf-8")
+    os.replace(temp, SERVER)
+
+
+def text(lang):
+    """上回在这个外服的画面上看到的是什么文字（game_locale.written），没记过的是 ()。界面没有画面可看，照它写设置的名字。"""
+    try:
+        data = json.loads(SERVER.read_text(encoding="utf-8"))
+        return tuple(one for one in data["text"] if one in (CN, *MADE)) if data["lang"] == lang else ()
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
+
+
+def note_text(lang, seen):
+    """记下这个外服的画面上是什么文字，和上回一样的不写。出任何问题都不影响跑图。"""
+    try:
+        was, known = _servers()
+        if was == lang and seen and tuple(seen) != text(lang):
+            _mark(lang, known, abroad_at(), seen)
     except Exception:
         return
 

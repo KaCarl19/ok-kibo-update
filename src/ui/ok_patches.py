@@ -82,24 +82,27 @@ def number_box_commits_while_typing():
     NumberBox._kibo_patched = True
 
 
-def remember_if_the_hotkey_works(bar_module):
-    """停止键被别的软件占着时，框架只写一句日志，用户按了没反应也不知道。记在顶栏上，状态条照它提醒换一个。
-    隔几秒再试：占它的软件可能关了，换语言时旧窗口也可能刚放手。"""
-    if getattr(bar_module.RunBar, "_kibo_hotkey", False):
+KEYS_OUT_HERE = True          # 点进后台桌面那个小窗以后，组合键留在外面
+
+
+def keys_stay_out_here(view_class):
+    """框架连后台桌面时写着组合键都送进里面去（KeyboardHookMode 1）。平时「仅查看」开着，点不进去；关了它、点进去以后，外面占着的停止键、暂停键就收不到了。
+    改成 0：和 Windows 自带的远程桌面开在窗口里时一样，普通的键照样送进去。只能在连上以前写；框架写完它那一句、去连以前，正好要叫一次 _sync_native_window。
+    退回：KEYS_OUT_HERE 改成 False。"""
+    sync = view_class._sync_native_window
+    if getattr(sync, "_kibo_patched", False):
         return
 
-    def rebind(bar, hotkey):                       # 框架写成静态方法，换成普通方法才知道是哪一个顶栏
-        user, key = bar_module.windll.user32, bar_module.HOTKEY_KEYS.get(hotkey)
-        user.UnregisterHotKey(None, bar_module.HOTKEY_ID)
-        worked, bar._kibo_hotkey_ok = getattr(bar, "_kibo_hotkey_ok", True), key is None or bool(
-            user.RegisterHotKey(None, bar_module.HOTKEY_ID, 0x4000, key))         # 按住不放只算一下。不然攒下一大串，松开以后好几秒再按都不算新的一下
-        if not bar._kibo_hotkey_ok:
-            if worked:
-                logging.getLogger("ok.kibo.ok_patches").warning("停止键 %s 被别的软件占着", hotkey)
-            bar.handler.post(lambda: bar.current_hotkey == hotkey and rebind(bar, hotkey), 5)
+    def _sync_native_window(self, *args, **kwargs):
+        if KEYS_OUT_HERE and self._session_active and self._rdp is not None and not self.is_connected:
+            try:
+                self._rdp.SecuredSettings3.KeyboardHookMode = 0
+            except Exception:                          # 写不进去就照旧，别耽误连
+                logging.getLogger("ok.kibo.ok_patches").warning("组合键没能留在外面", exc_info=True)
+        return sync(self, *args, **kwargs)
 
-    bar_module.RunBar._rebind_hotkey = rebind
-    bar_module.RunBar._kibo_hotkey = True
+    _sync_native_window._kibo_patched = True
+    view_class._sync_native_window = _sync_native_window
 
 
 def no_desktop_shortcut_by_default():
@@ -974,12 +977,12 @@ def apply():
 
     from ok.ui.qt.MainWindow import MainWindow, ui_config
     from ok.ui.qt.shell import run_bar
-    from src.ui import app_icons
+    from src.ui import app_icons, hotkeys
     app_icons.install()
     small_boxes_follow_the_theme()
     touch_guards_sleep()
     mica_waits_for_the_drag()
-    remember_if_the_hotkey_works(run_bar)
+    hotkeys.install(run_bar)
     install_theme_defaults(MainWindow, ui_config)
     install_start_page(MainWindow)
     install_child_login_items()
@@ -1006,6 +1009,7 @@ def apply():
             return task.enabled or tasks_page.start_pending(task) or ""
         if enters and not asks and not (getattr(task, "enabled", False) and getattr(task, "paused", False)):
             kicked.go_on(going)
+        _plan_the_new_way(task)
         done = original(task, parent)
         if enters and asks and task.config.get("_first_run_alert"):
             kicked.go_on(going)
@@ -1013,6 +1017,16 @@ def apply():
 
     start_task._kibo_patched = True
     tasks_page.start_task = start_task
+
+
+def _plan_the_new_way(task):
+    """从任务列表那一页点开始的，不经过 actions：选着「让软件规划」的，也照首页那样借成整图、只飞没看过的。不借的话跑的是停用了的老规划。
+    只量不跑的、暂停着接着跑的不借。没开成的，那边自己会还（actions._tick）。"""
+    from src.ui import actions
+    from src.ui.window_fixes import TEST_ONLY
+    if (type(task).__name__ == "KiboRouteTask" and task is actions._task() and not (task.enabled and task.paused)
+            and not any(task.config.get(key) is True for key in TEST_ONLY) and (route := actions.planned())):
+        actions._borrow(task, {**route, actions.FIRST: 1})          # 上回「接着第几段」留下的段号不能带进来：现排的几段是另一套
 
 
 _ai_keeper = None
@@ -1166,6 +1180,11 @@ def dress(window):
     from src.ui.mode import install as install_mode
     from src.ui.window_fixes import install as install_fixes
     safely("界面修正", lambda: install_fixes(window))
+    def reach():
+        from src.kibo import scan_auto
+        scan_auto.start()
+
+    safely("扫描范围", reach)
     safely("认游戏号", who)               # 赶在开始定位之前：没认准是哪个号的时候，看到的奇波先攒着
     QTimer.singleShot(DOOR_MS, window, lambda: safely("给 AI 的通道", door))      # 等窗口画出来再说，不拖慢打开
     QTimer.singleShot(DOOR_MS, window, lambda: safely("看游戏是哪一版", version))
@@ -1283,8 +1302,12 @@ def _why_not_in(tab):
 def install_child_login_items():
     from threading import Thread
     from ok.ui.qt.child_session.child_session_tab import ChildSessionTab
+    from ok.ui.qt.child_session.rdp_view import RdpView
     from src.ui.desk import remember
 
+    from src.kibo import startup_apps
+    startup_apps.install()
+    keys_stay_out_here(RdpView)
     _after_session_login(ChildSessionTab)
     original = ChildSessionTab._apply_status
     if getattr(original, "_kibo_patched", False):

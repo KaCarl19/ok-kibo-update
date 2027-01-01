@@ -18,8 +18,9 @@ GAME_PREFIX = "AzurPromilia"
 GAME_EXES = [GAME_PREFIX + suffix + ".exe" for suffix in ("", "JP", "TW", "HK", "Global", "KR", "EN", "SEA")]
 JAPANESE_PAID = tuple("ショップ 課金 课金 購入 购入 チャージ ガチャ スカウト 月パス マンスリー パック 有償 有偿".split())
 PAID_WORDS = tuple("商城 充值 购买 支付 礼包 月卡 通行证 抽卡 抽取 祈愿 招募 唤星 星石 钻石 代币兑换 首充 累充 储值 续费 ¥ ￥".split()) + JAPANESE_PAID
-PRICE = re.compile(r"[¥￥元$€£₩￦]\s*\d+(?:\.\d+)?|(?:NT\$|KRW)\s*\d+|\d+(?:\.\d+)?\s*(?:[円圆](?![滚腹月流毛満满熟])|元(?![素气件纪单宵旦])|USD|CNY|RMB|TWD|JPY|HKD|KRW|원(?![가-힣]))", re.I)
-UNKNOWN = {"hint_unknown": "飞行和骑乘提示", "map_title": "地图标题", "teleport_panel": "传送面板",
+# 「元」写在前面的，数字后面紧跟着汉字就不是价钱：大地图最上边露出半截的地名认成「元1白明站」，跑图当成要付钱、停住等人（2027-01-02 实机）
+PRICE = re.compile(r"[¥￥$€£₩￦]\s*\d+(?:\.\d+)?|元\s*\d+(?:\.\d+)?(?![\d.]|[^\S\n]*[\u4e00-\u9fff])|(?:NT\$|KRW)\s*\d+|\d+(?:\.\d+)?\s*(?:[円圆](?![滚腹月流毛満满熟])|元(?![素气件纪单宵旦])|USD|CNY|RMB|TWD|JPY|HKD|KRW|원(?![가-힣]))", re.I)
+UNKNOWN = {"hint_unknown": "飞行和骑乘提示", "map_title": "地图标题", "teleport_panel": "传送面板", "teleport_button": "传送按钮",
            "world_map": "世界地图", "toast": "限制提示条", "wheel": "骑乘轮盘", "esc_menu": "主菜单",
            "paid_screen": "商城、充值及抽卡", "hud": "大世界界面",
            "launcher": "启动器、标题、登录及公告"}
@@ -90,6 +91,13 @@ def _cc():
 
 # 国服画面上 OCR 偶尔把「力 口 工 夕 二 八 卜」读成形近的片假名；这些字不算日文证据。Claude
 KANA_LOOKALIKE = set("カロエタニハトヘへミノーﾞﾟ")
+
+
+def _kana(text):
+    """有没有一个不会和汉字认混的假名：「銀の宝箱」只有一个。"""
+    return any(c not in KANA_LOOKALIKE for c in re.findall(r"[ぁ-ヺｦ-ﾟ]", text))
+
+
 VOTES_MIN = 3        # 繁中/日文至少累计这么多框
 VOTES_SHARE = .2     # 且占全部有文字框的两成以上，国服偶发误读不会被判成外服
 HOME_AGAIN = 8       # 认成外服以后，又看到这么多块不一样的、只有国服才这么写的字，外服的又不到两成：刚才认错了，改回国服
@@ -118,9 +126,17 @@ def _new_form(char):
     return char not in "予秘才台群床痺峰疏痴欠岳" and _cc()[1].convert(char) == char != _cc()[0].convert(char)
 
 
+@lru_cache(maxsize=4096)
+def _only_japanese(char):
+    """日文这么写、简体不这么写的字（観、伝、済）。「国」「会」「体」两边都这么写，不算。"""
+    return _new_form(char) and _convert(char) != char
+
+
 def _simplify(text, lang):
-    """转成简体。是繁体的不先走日文那一步：它把「連」改成「聯」、「予」改成「豫」，「重新連接」就成了「重新联接」。"""
-    plain = detect(text) != JA if lang == TW else lang is None and detect(text) == TW and not any(map(_new_form, text))
+    """转成简体。是繁体的不先走日文那一步：它把「連」改成「聯」、「予」改成「豫」，「重新連接」就成了「重新联接」。日服画面上本来就是简体的也不走；
+    里面还有日文写法的（「観测」）、有假名的，是日文自己的词读岔了几个字，照旧走：不走的话抽卡、月卡、付款都认不出来。"""
+    plain = detect(text) != JA if lang == TW else (lang == JA and detect(text) == CN and _written_here(text) and not _kana(text) and not any(map(_only_japanese, text))
+                                                  or lang is None and detect(text) == TW and not any(map(_new_form, text)))
     return _cc()[1].convert(text).replace("痺", "痹") if plain else _convert(text)
 
 
@@ -190,6 +206,8 @@ def canonical(text, lang=None):
     one = found.words[0] if len(found.words) == 1 else ""
     if one and found.how == "must":
         return one
+    if one and detect(text) == CN and server_words.fold(one, TW) == server_words.fold(text, TW):          # 画面上本来就是国服的写法：再走一遍日文转换会改坏，「赐予」成「赐豫」
+        return text
     old, hits = _by_phrase(text, lang)
     if one and server_words.fold(one, TW) == server_words.fold(old, TW):       # 只差标点的，用画面上的
         return old
@@ -321,6 +339,9 @@ def _vote(task, seen, names):
     if not new:
         return
     seen.update(new)
+    proof = task.__dict__.get("_server_proof")
+    if proof and proof.lang in MADE and proof.sure and proof.lang == task._screen_lang:      # 画面认出来的和确凿的游戏文件一样了，就不再改：打久了，人名、认错的字越攒越多，会数成国服
+        return
     counts = Counter(seen.values())
     # 有假名就是日服：日文汉字里「報酬」「強化」也算繁体票，常比假名还多
     if foreign := [lang for lang in (JA, TW) if counts[lang] >= VOTES_MIN and counts[lang] >= VOTES_SHARE * len(seen)]:
@@ -328,6 +349,21 @@ def _vote(task, seen, names):
     elif (counts[CN] >= counts[JA] + counts[TW] and any(detect(name) == CN and mainland(name) for name in names)
           and (task._screen_lang not in MADE or sum(lang == CN and _written_here(name) for name, lang in seen.items()) >= HOME_AGAIN)):
         task._screen_lang = CN
+
+
+def written(task):
+    """这一趟画面上是什么文字，数票数出来的：没数出来是 ()，外服的翻译补丁只翻了一半的是两种 (JA, CN)。
+    怎么读字不用问它：外文先查、查不到再当简体（server_words.look）。给他看的话、日志才问。
+    外服的要有几块国服才这么写的字才说是简体：「公告」「背包」繁中服也这么写，头一眼只读到这几个字的，还说不准。
+    确凿的日服，汉字的词（「報酬」「強化」）都算繁体票，头一眼常比假名多：像繁体的就是日文。"""
+    seen, screen, proof = (task.__dict__.get(name) for name in ("_server_votes", "_screen_lang", "_server_proof"))
+    plain = sum(lang == CN and _written_here(name) and mainland(name) for name, lang in (seen or {}).items())
+    if screen == TW and proof is not None and proof.sure and proof.lang == JA:
+        screen = JA
+    if screen in MADE:
+        return (screen, CN) if plain >= VOTES_MIN and plain >= VOTES_SHARE * len(seen) else (screen,)
+    abroad = task.__dict__.get("_game_lang") in MADE or proof is not None and proof.sure and proof.lang in MADE
+    return (screen,) if screen and (plain >= VOTES_MIN or not abroad) else ()
 
 
 def observe_boxes(task, boxes):
@@ -341,10 +377,14 @@ class LocaleOCR:
             box.raw_name = box.name
         observe(self, [b.name for b in detected_boxes])
         result = super().fix_texts(detected_boxes)
-        lang = getattr(self, "_game_lang", None)
+        lang, proof = getattr(self, "_game_lang", None), self.__dict__.get("_server_proof")
+        file = proof.lang if proof and proof.sure and proof.lang in MADE and proof.lang != lang else ""
         for box in detected_boxes:                                  # 外服的拿原来的字转：电脑是繁体的，框架先走过一遍日文转换，字已经改坏了
-            abroad = lang in SERVERS or lang is None and detect(box.raw_name) in SERVERS
-            box.name = canonical(box.raw_name.strip() if abroad else box.name, lang)
+            seen = detect(box.raw_name)
+            own = file and (seen in SERVERS and lang == CN or seen == file == self.__dict__.get("_screen_lang") or file in (seen, JA) and _kana(box.raw_name))          # 他强制按别的服读，画面上真是文件那个服的文字的，那几块照文件读
+            one = file if own else lang
+            abroad = one in SERVERS or one is None and seen in SERVERS
+            box.name = canonical(box.raw_name.strip() if abroad else box.name, one)
         return result
 
 

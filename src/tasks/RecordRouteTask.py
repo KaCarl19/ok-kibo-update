@@ -1,5 +1,4 @@
 """只读截屏，记录玩家手动飞行的路线。"""
-import json
 import math
 import threading
 import time
@@ -9,6 +8,7 @@ from pathlib import Path
 from ok import BaseTask
 
 from src.kibo.game_locale import LocaleOCR
+from src.kibo.json_file import replace_json
 from src.kibo.map_service import MapService
 from src.kibo.records import BEIJING
 from src.kibo.route_recorder import save_recording
@@ -160,9 +160,9 @@ class RecordRouteTask(LocaleOCR, BaseTask):
             stem = result[0].stem if result else name
             try:
                 folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"{stem}.keys.json").write_text(json.dumps(
-                    {"poll_s": KEY_POLL_S, "frames": str(frames_dir) if frames_dir else None,
-                     "events": key_log.events, "mouse": key_log.mouse}, ensure_ascii=False), "utf8")
+                replace_json(folder / f"{stem}.keys.json",
+                             {"poll_s": KEY_POLL_S, "frames": str(frames_dir) if frames_dir else None,
+                              "events": key_log.events, "mouse": key_log.mouse})
                 self.log_info(f"按键记录 {len(key_log.events)} 次按下/松开，鼠标移动 {len(key_log.mouse)} 次")
             except Exception as error:
                 self.log_info(f"按键记录保存失败：{error}")

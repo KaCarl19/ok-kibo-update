@@ -25,6 +25,7 @@ PAGES = 189, 193, 490, 590                                  # 栏右边的翻页
 BIG, SMALL = (89., -5.2, .664, .721, .044), (79.9, -2.9, .514, .545, .032)      # 选中的、没选中的卡面怎么摆：从编号圆圈往右、往下多少，横竖缩多少，歪多少
 LOWER, SHORTER = .58, .007           # 选中的每往下一格，低这么多像素、竖着再少这么多。以前的照片选中的全是第 1 格，主号选着第 4 格就认不出来
 ELSEWHERE = tuple(range(333, 782, 112))         # 选中的在另一页时，五格的编号圆圈各在多高
+SOFT = 1.25                         # 画面小，图样要多糊：照 720p 的 46 张真图量的，选中的那格糊到 1.35、别的格糊到 1.55 最像
 SURE, APART, RAINBOWISH = .9, .025, .75                     # 认一张卡：要有多像、比第二像的高出多少；有几分像幻彩就当它是幻彩
 CROSS = (1164, 985, 1196, 1017)                             # 「退出星结模式」的红叉，骑着坐骑时量的
 AIM, RING = (870, 450, 1050, 630), 36.9                     # 准心和外面那圈弧；没压住东西时那个白圈的半径，压住了只有 28
@@ -33,6 +34,7 @@ HUES = {"红": ((0, 9), (173, 180)), "黄": ((13, 28),), "绿": ((78, 96),)}    
 # 照实机照片量的（2026-12-22）
 BLOOD = (826, 996, 1144, 1006)      # 底下那条血
 SEARCH, NEAR = (480, 14, 1440, 870), (330, 190, 210)        # 找名牌：正中这一块刚好不用缩小就能认字，再大就漏四分之一；知道它在哪以后，只看它左右、上面、下面这么远
+FULL = 999                          # 一种卡有这么多以上，画面只写「999+」，用掉一张也不变：读到它不等于真数过（2026-12-31 实机，两回）
 RESULT = SEARCH, (480, 900, 1440, 1060), (60, 100, 560, 200)            # 投完看这几处：正中的 STARLINK、介绍页底下那排按钮、左上角的名字。整屏一起认会漏掉 STARLINK
 MODEL = 300, 120, 1170, 650          # 介绍页上那只站的地方
 RARE, CHAR = 58, (8.4, 12.2)        # 离得远时 SPECIAL 那行多宽、一个字母和一个汉字多宽。近到六米以内才跟着变大
@@ -119,11 +121,25 @@ _U, _V = np.meshgrid(np.arange(16, 100, 2, np.float32), np.arange(14, 122, 2, np
 _U, _V = (axis[~((_U > 56) & (_V < 40))] for axis in (_U, _V))                                      # 右上角可能盖着「推荐」
 
 
+class Bank:
+    """认卡用的样子，照画面多大各备一套：画面比 1080p 小，卡面放大回来是糊的，图样也要糊成那样再比。
+    旧约定：不管多大都用同一套。改的理由：实机 1280×720（20261230_193643）选中的那张只有 0.894 分，差一点没到 0.9，一张都没投；照这样糊过是 0.969。退回：SOFT 填 0。"""
+
+    def __init__(self, faces):
+        self.keys, self.faces, self.made = tuple(faces), tuple(faces.values()), {}
+
+    def at(self, k):
+        """k：画面是 1080p 的几倍。返回 (哪几种, 选中的那格用的, 别的格用的)。"""
+        k = min(1., round(k, 2))
+        if k not in self.made:
+            blurs = ((blur ** 2 + SOFT * (1 / k ** 2 - 1)) ** .5 for blur in (.5, .9))
+            self.made[k] = self.keys, *(np.stack([_even(cv2.GaussianBlur(face, (0, 0), blur), _U, _V) for face in self.faces]) for blur in blurs)
+        return self.made[k]
+
+
 def templates(faces):
     """capture_plan.faces() → 认卡用的样子。没有卡面就是 None，那时一张都认不出来，也就一张都投不了。"""
-    if not faces:
-        return None
-    return tuple(faces), *(np.stack([_even(cv2.GaussianBlur(face, (0, 0), blur), _U, _V) for face in faces.values()]) for blur in (.5, .9))
+    return Bank(faces) if faces else None
 
 
 def _even(image, x, y):
@@ -219,7 +235,7 @@ def look(frame, bank):
         return Sight()
     view = _View(frame, box)
     column = view.crop(*COLUMN)
-    chosen, slots = _slots(column, bank)
+    chosen, slots = _slots(column, bank and bank.at(view.k))
     blue, green, red = (channel.astype(np.int16) for channel in cv2.split(view.crop(*CROSS)))
     cross = np.count_nonzero((red > 215) & (abs(green - 113) < 40) & (abs(blue - 99) < 40))
     part = view.crop(*AIM)
@@ -253,7 +269,7 @@ def count(frame, sight, n, read):
     if view is None or not 1 <= n <= len(sight.slots):
         return None
     slot = sight.slots[n - 1]
-    digits, many = _digits(view.crop(slot.x - 34, slot.y - 14, slot.x + 34, slot.y + 14))
+    digits, many = _digits(view.crop(slot.x - 34, slot.y - 14, slot.x + 34, slot.y + 14), view.k)
     if not many:
         return None
     gap = np.zeros((digits.shape[0], 9), np.uint8)              # 孤零零一位数常常认不到，并排写三遍就稳了，三遍还能互相核对
@@ -266,11 +282,12 @@ def count(frame, sight, n, read):
     return None
 
 
-def _digits(part):
-    """(只剩数字的灰度图, 几位)。卡的白边、花纹也是亮的，靠高矮和站的位置把数字挑出来。
+def _digits(part, k=1.):
+    """(只剩数字的灰度图, 几位)。卡的白边、花纹也是亮的，靠高矮和站的位置把数字挑出来。k：画面是 1080p 的几倍，小的放大回来笔画发暗，门槛跟着低：
+    720p 照 190 切，笔画断成几截，184 读成 1、348 读成 4（20261230_193643）；低到 130 到 160，46 张真图五格全读对。
     「3」和后面那位常粘成一块（134 的「34」宽 17），不能当花纹丢掉，不然 134 稳稳地读成 1：照宽度算它是几位。"""
     light = part.min(axis=2)
-    bright = (light > 190).astype(np.uint8)
+    bright = (light > 190 - 135 * (1 - min(1., k))).astype(np.uint8)
     bright[:6] = bright[23:] = 0                                # 花纹偶尔也和数字连着，从数字上下切开
     total, labels, boxes, _ = cv2.connectedComponentsWithStats(bright, connectivity=8)
     strokes = [n for n in range(1, total) if boxes[n, 3] >= 9 and 6 <= boxes[n, 1] <= 11

@@ -33,7 +33,7 @@ SEATS = {-2: .1044, -1: .2711, 1: .7294, 2: .8961}      # 面板上四个小球�
 SEAT_Y = .212           # 小球在 .182–.243 之间上下浮动，点正中间总在球里（球的半径 .041）
 OPEN, LOCK, NONE, UNCLEAR = "能选", "锁", "没有", "看不清"
 NOW, FREE, SHUT = "就是现在这一档", "可以启用", "还没解锁"
-STATES = (("当前地图等级", NOW), ("启用该难度", FREE), ("后解锁", SHUT))      # 最后一句取自客户端文字「完成主线任务…后解锁」，没有真图
+STATES = (("当前地图等级", NOW), ("启用该难度", FREE), ("后解锁", SHUT), ("目前地图等级", NOW))      # 第三句取自客户端文字「完成主线任务…后解锁」，没有真图。最后一句是繁中服可能的写法：那边常把「当前」写成「目前」
 OPENING, APPLYING, OPENED = "点等级按钮", "点「启用该难度」", "自己开过大地图"
 BESIDE, SHUTTING = "teleport", "收起传送点那一栏"         # 自己开的大地图上冒出来的那一栏，按 Esc 收起来接着做，上面的按钮一个都不点（20261225_194221：点小球的时候冒出来过一回，缘故没查清）
 COVERED = "请看看左上角的小地图、右侧的按键提示是不是被挡住了，再点继续。"        # 停在大世界时说这一句：人就在那里，不能叫他「回到大世界」
@@ -84,6 +84,8 @@ class Tap:
     x: float                    # 0–1
     y: float
     what: str                   # 点的是什么，给日志看
+    loose: bool = False         # 大世界里鼠标是锁着的：按住 Alt 露出来再点（work.Hands.loose）
+    still: object = None        # still(画面)：点之前的最后一眼，要点的那样东西还在不在原处。空的是不用再看
 
 
 @dataclass(frozen=True)
@@ -195,8 +197,10 @@ class _Job:
     """
     here = HERE
 
-    def __init__(self, region="", *, consent=False, keys=None, log=lambda row: None, standing=False):
-        """standing：定位说人就站在 region 上。自己从大世界打开的大地图，开出来的就是脚下这张：图名被头像整个压住的时候靠它。"""
+    def __init__(self, region="", *, consent=False, keys=None, log=lambda row: None, standing=False, langs=("zh-CN",)):
+        """standing：定位说人就站在 region 上。自己从大世界打开的大地图，开出来的就是脚下这张：图名被头像整个压住的时候靠它。
+        langs：哪几个服的画面做得了。外服只有反复打奇波会多给，别处一律只做国服。"""
+        self.langs = langs
         self.region, self.standing = REGIONS.get(region, region), standing          # 在哪张图上，编号和名字都行；给了就核对，两张图是各调各的
         self.consent, self.keys, self.log = consent, keys, log
         self.tier, self.tries, self.end = 0, Counter(), None        # 大地图上读到的第几档；每一步发过几次；做完以后的 Done
@@ -205,6 +209,7 @@ class _Job:
         self._answer, self._scene, self._paid = None, "unknown", 0      # 结论；现在是哪一屏；连着几眼都像付费画面
         self._last = self._view = self._sent = None         # 上一张画面；上一眼看到了什么；发出去还没等到证据的那一步
         self._same, self._clear, self._stale, self._said = 0, None, "", ""
+        self.shut_out = False                               # 停下的时候，大地图一眼都没见过，人又像是还在大世界里：可能是游戏一下按键都不理了（deaf_hands）
 
     @property
     def doing(self):
@@ -242,7 +247,7 @@ class _Job:
             if now - self._clear > UNKNOWN_S:
                 raise _Stop(UNSURE, whole=True)
             return Rest()
-        if look.lang != "zh-CN":
+        if look.lang not in self.langs:
             raise _Stop(FOREIGN, whole=True)
         self._scene, self._said = recognise(look).scene, refusal(look)
         if self._scene == "paid":                           # 画面切换的那一眼也会认错（2026-12-22 实机：换好以后的大地图），所以多看两眼，一下都不按
@@ -315,11 +320,13 @@ class _Job:
         """一直看不清。"""
         if place == "panel" and not self._ours():
             return self._leave(now)                         # 本来就不信它，退出去就行
+        self.shut_out = place in ("", "world") and not self.shown and not self.tier
         raise _Stop({"world": "画面时认得出、时认不出", "map": "读不出这是哪张图、现在是哪一档", "panel": "看不清小球和下面的字"}.get(place, ""))
 
     def _spent(self, step, now):
         """这一步发满了次数还没成。"""
         key = s.key_for("map", self.keys).upper()
+        self.shut_out = self._scene in s.WORLD and not self.shown and not self.tier
         raise _Stop(f"{step}试了 {TRIES} 次都不行",
                     f"请在游戏的 设置 → 按键 里看看「地图」是不是 {key}，不是就改回 {key}，再点继续。" if self._scene in s.WORLD else "")
 

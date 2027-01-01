@@ -21,10 +21,11 @@ logger = logging.getLogger(__name__)
 ICON = "UI/Atlas/MapNode/tex_icon_mapnode_box.png"       # 和「找宝箱」用的不是一个：两样一起画着也分得开
 LOOK_MS, AGAIN_S = 1000, .5          # 隔这么久看一眼账变没变；账正被别的程序占着，至少隔这么久再读
 SIZE, CLOSE = 26, 1.3                # 图标多大（屏幕像素）；离多近算点中，是半径的几倍
-LEFT, THERE, UNCLEAR, SHUT, OVER = "left", "there", "unclear", "shut", "over"
+LEFT, THERE, UNCLEAR, SPECIAL, SHUT, OVER = "left", "there", "unclear", "special", "shut", "over"
 STATES = {SEEN: THERE, OPENED: "opened", NONE: "none", MIMIC: "mimic", UNSURE: UNCLEAR, FAILED: UNCLEAR}
 # 画成什么 → (右下角的字, 字的底色, 圈的颜色, 图标多浓, 多大)。每一种的字都不一样，不光靠颜色和浓淡分
 MARKS = {LEFT: ("", "", "#FFD167", 1., 1.), THERE: ("有", "#15803D", "#4ADE80", 1., 1.25), UNCLEAR: ("?", "#8A5A00", "#FF9A35", .9, 1.),
+         SPECIAL: ("奇", "#8A5A00", "#FF9A35", .9, 1.),
          "opened": ("✓", "#15803D", "", .6, .85), "none": ("无", "#4B5563", "", .6, .85), "mimic": ("怪", "#B42318", "", .6, .85), OVER: ("齐", "#4B5563", "", .6, .85),
          SHUT: ("×", "#4B5563", "", .4, .75)}
 SAYS = {SEEN: "daily.spot_seen", OPENED: "daily.spot_opened", NONE: "daily.spot_none", MIMIC: "daily.spot_mimic", UNSURE: "daily.spot_unsure", FAILED: "daily.spot_failed"}
@@ -83,7 +84,8 @@ class DayChestLayer(QObject):
         self.tally, self.others, self._rows = tally, others, {}
         for spot in spots:
             why = shut(spot, leave)
-            self._rows[spot.id] = spot, STATES.get(spot.state) or (LEFT if spot.id in left else SHUT if why else OVER), why
+            sign = SPECIAL if chest_book.by_special(spot.state, spot.why) else STATES.get(spot.state)
+            self._rows[spot.id] = spot, sign or (LEFT if spot.id in left else SHUT if why else OVER), why
 
     def look(self) -> None:
         if self.on and self.canvas.isVisible():
@@ -107,8 +109,9 @@ class DayChestLayer(QObject):
         """这一处今天怎么样。没看过的只能说可能。"""
         spot, sign, why = self.rows[id]
         if spot.state:
-            said = t(SAYS[spot.state], at=f"{spot.at:%H:%M}")
-            return said + (t("daily.spot_wont", why=why) if why and spot.state == SEEN else "")
+            known = spot.state == MIMIC and spot.why and any(mark.get("mimic") == id for mark in self.canvas.service.kibo_marks.marks(spot.region))          # 他自己走过去认准了是特殊的，账上那句「没看清是不是特殊的」没人改
+            said = t("daily.spot_special" if sign == SPECIAL else SAYS[spot.state], at=f"{spot.at:%H:%M}")
+            return said + (t("daily.spot_wont", why=why) if why and spot.state == SEEN else f"{spot.why}。" if spot.state == MIMIC and spot.why and not known else "")          # 宝箱怪没看成是不是特殊的，写明为什么
         always = spot.kind == MIMIC_ONLY
         if sign == OVER:
             return t("daily.spot_over")
@@ -175,7 +178,7 @@ class DayChestLayer(QObject):
                     brush.drawPixmap(QRectF(middle - half, middle + half), icon, QRectF(icon.rect()))
                 if ring:
                     brush.setBrush(Qt.BrushStyle.NoBrush)
-                    brush.setPen(QPen(QColor(ring), 2.4, Qt.PenStyle.DashLine if sign == UNCLEAR else Qt.PenStyle.SolidLine))
+                    brush.setPen(QPen(QColor(ring), 2.4, Qt.PenStyle.DashLine if sign in (UNCLEAR, SPECIAL) else Qt.PenStyle.SolidLine))
                     brush.drawEllipse(middle, size / 2, size / 2)
                 if word:
                     brush.setOpacity(max(thick, .7))             # 图标可以淡，字要认得出
@@ -220,8 +223,9 @@ class DayChestBar(QWidget):
         if layer.on:
             rows, count = layer.rows, layer.tally
             said = "daily.map_none" if not rows else "daily.map_line" if count.left else "daily.map_odd" if count.odd else "daily.map_done"
+            what = "".join(t(key, n=n) for key, n in (("daily.map_odd_some", count.odd - count.special), ("daily.map_special", count.special)) if n)
             others = "，".join(t("daily.map_other_at", map=MAPS[region], n=n) for region, n in layer.others.items())
-            self.line.setText(t(said, map=MAPS.get(layer.canvas.region) or t("daily.map_unknown"), n=round(count.daily), left=count.left, odd=count.odd)
+            self.line.setText(t(said, map=MAPS.get(layer.canvas.region) or t("daily.map_unknown"), n=round(count.daily), left=count.left, what=what)
                               + (t("daily.map_other", where=others) if others else ""))
             self.key.setVisible(bool(rows))
             self.look()

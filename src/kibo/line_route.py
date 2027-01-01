@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import json
 import math
 import random
 import re
@@ -21,7 +20,8 @@ import cv2
 import numpy as np
 
 from src.kibo import caves
-from src.kibo.swept import RULE, Rule
+from src.kibo.json_file import replace_json
+from src.kibo.swept import Rule, rule_now
 
 TERRITORY = Path(__file__).resolve().parents[2] / "user_data" / "boss_territory.json"
 MAP_PX = 8192
@@ -62,12 +62,12 @@ SIDE_M, SIDE_COST = (-16., -8., 0., 8., 16.), .3   # 飞行时会自己往低处
 GEARS = ((.870, 10.), (.913, 10.), (.957, 10.))    # 骑上以后速度每 10 秒涨一档，30 秒到顶
 UNKNOWN_SLOWER = 1.15    # 没有地形数据，不知道要翻多少山，多估一成半
 
-# 离多近算扫到用全项目同一个 swept.RULE（现在是 100 米的球）。扣掉的误差比跑图账本 coverage.observe_exact 还多 3 米（水平方向）：
+# 离多近算扫到用全项目同一个 swept.rule_now()（现在是 100 米的球）。扣掉的误差比跑图账本 coverage.observe_exact 还多 3 米（水平方向）：
 # 真飞会切弯、往低处偏。模拟里只扣 5 米时，说能扫到的有 2% 其实漏了，都是压在范围边上的
 SCAN_SLACK_M, SCAN_SIDE_M, SCAN_HIGH_M = 4., 8., 6.
 SCAN_STAY_M = 16.        # 要连续 1.5 秒在范围里
 CAVE_M = 20.             # 站的地方比地表低这么多，就说它在洞里
-SCAN_BLIND = .8          # 没有地形数据时按平面的八成算（80 米），和现有规划一致
+SCAN_BLIND = .8          # 没有地形数据时按平面的八成算（100 米时是 80 米），和现有规划一致
 
 
 class Cancelled(Exception):
@@ -80,7 +80,7 @@ class Options:
     transfer_s: float = 25.  # 从打开地图到骑上坐骑（2026-12-21 实跑 60 次：中位 22 秒，平均 25 秒）
     block_m: float = 800.    # 连着飞这么远就找个传送点切一块，0 为不切
     limit_s: float = 60.     # over_targets 最多算这么久，到点就用目前最好的
-    rule: Rule = RULE        # 离多近算扫到
+    rule: Rule | None = None # 离多近算扫到，不给就照现在的扫描范围
 
 
 @dataclass(frozen=True)
@@ -180,7 +180,7 @@ class LineRoute:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.to_route(name or path.stem).save(path)
         track = dict(region=self.region, m_per_px=self.scale, samples=[])
-        path.with_suffix(".track.json").write_text(json.dumps(track), encoding="utf-8")
+        replace_json(path.with_suffix(".track.json"), track, ensure_ascii=True)
         return path
 
 
@@ -755,7 +755,7 @@ def from_line(world, points, options=Options(), stopped=None, progress=None):
         station, way, far = way_in
         changes.append(Change("approach", f"起点附近没有传送点，先传送到「{station.name}」，再飞 {far:.0f} 米过来", (),
                               (station.spot, *way, strokes[0][0])))
-    result = _finish(world, strokes, options, job, _Spots(world, world.targets, options.rule), changes, troubles)
+    result = _finish(world, strokes, options, job, _Spots(world, world.targets, options.rule or rule_now()), changes, troubles)
     job.tell(1., "算好了")
     return result
 
@@ -839,7 +839,7 @@ def over_targets(world, targets, options=Options(), stopped=None, progress=None)
     """排出把这些登记点都扫一遍、总用时短的走法，能传送就传送。targets 是带 x、y（和 id）的对象，或 (x, y)。
     扫不到的列在 missed 里，写明原因。"""
     job, targets = _Job(stopped, progress), list(targets)
-    spots = _Spots(world, targets, options.rule)
+    spots = _Spots(world, targets, options.rule or rule_now())
     if not targets:
         job.tell(1., "没有要看的登记点")
         return LineRoute(world.region, world.scale, exact=world.ground is not None, clearance=world.clearance,

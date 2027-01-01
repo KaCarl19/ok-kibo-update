@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import shutil
 import sqlite3
 from collections import Counter
@@ -19,7 +18,6 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Protocol
 
 import cv2
@@ -29,6 +27,7 @@ from src.kibo import account, game_launcher, game_settings
 from src.kibo.channel import pages, scenes, tier
 from src.kibo.channel.navigate import STEP, Navigator, Options, Tools
 from src.kibo.channel.pages import Look, recognise
+from src.kibo.json_file import replace_json
 from src.kibo.records import BEIJING
 
 logger = logging.getLogger(__name__)
@@ -38,11 +37,13 @@ CREW_FILE = USER / "home" / "crew.json"                 # 家园中枢里该换�
 TIER_FILE = USER / "tier_read" / "now.json"             # 名字以 _read 结尾的文件夹跟着游戏号走
 SHOTS, TERRITORY = USER / "errand_shots", USER / "boss_territory.json"
 GLANCES = 20            # 做完一步以后最多看这么多眼，每眼隔 STEP 秒
+KEPT_S, KEPT_MPS = 5., 13.5          # 位置这一会儿认不出来：这么多秒以内认准过的还拿来问离首领多远；人每秒最多走开这么多米（骑着坐骑最快）
 AWAY = "你切到别的窗口去了，已经停手"        # 用自己的桌面，游戏不在最前面
 
 
 class Halted(Exception):
     """停下。写的话直接给用户看。"""
+    scene = ""                                              # 走路那一套停下的，停在哪一屏（scenes.SCENES 里的名字）；半路给打断的是空的
 
 
 class Away(Halted):
@@ -64,6 +65,7 @@ class Hands(Protocol):
     def read(self, part) -> str: ...                        # 认一小块上的字，连成一串
     def boxes(self, part) -> list: ...                      # 认一小块上的字，一块一块的：name、x、y、width、height
     def key(self, name: str, hold: float = .05) -> None: ...
+    def loose(self, x: float, y: float, what: str = "", still=None): ...          # 大世界里：按住 Alt 露出鼠标，点一下，松开。还的和 spot 一样
     def spot(self, x: float, y: float, what: str = "", still=None) -> bool | None: ...      # still(画面) 是点之前的最后一眼，说假的就不点，返回 False
     def pull(self, start, end, what: str = "") -> None: ... # 按住从 start 拖到 end
     def hover(self, x: float, y: float) -> None: ...        # 鼠标停过去，不点
@@ -128,7 +130,9 @@ def go(hands, need):
         hands.open()
         result = walk.ensure(need)
     if not result.ok:
-        raise Halted(result.message)
+        halt = Halted(result.message)
+        halt.scene = result.scene
+        raise halt
     return result.scene
 
 
@@ -148,7 +152,7 @@ def drive(hands, job, say=False):
         if isinstance(step, tier.Press):
             hands.key(step.key, step.hold)
         elif isinstance(step, tier.Tap):
-            hands.spot(step.x, step.y, step.what)
+            (hands.loose if step.loose else hands.spot)(step.x, step.y, step.what, *((step.still,) if step.still else ()))
         hands.sleep(step.seconds if isinstance(step, tier.Rest) else STEP)
         look = hands.look()
 
@@ -187,12 +191,7 @@ def stamp():
 def keep(path, value):
     """存一份 JSON，先写临时文件再换名。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile("w", dir=path.parent, suffix=".tmp", delete=False, encoding="utf-8", newline="\n") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=1)
-    try:
-        os.replace(stream.name, path)
-    finally:
-        Path(stream.name).unlink(missing_ok=True)
+    replace_json(path, value, indent=1, newline="\n")
 
 
 class Shots:
@@ -1194,16 +1193,15 @@ def on_foot(hands):
         if where == "步行":
             return look
         hands.say("正在从坐骑上下来")
-        if where == "空中":                     # 只会飞的坐骑落了地也这么写，分不清，也请用户自己下
-            if drops == DROPS:
-                raise Halted("看着还在天上，怕你摔下去，没有下坐骑，也没有开打。请自己落到地上、下了坐骑，再点一次。")
+        if where == "空中" and drops < DROPS:
             hands.key("ctrl", 1.8)
             drops += 1
         elif tries == 2:
             raise Halted("没能从坐骑上下来，没有开打。请自己下来，再点一次。")
         else:
+            # 按够了还写着在天上的：只会飞的坐骑（蝴蝶）落了地也这么写；真还悬着的，掉下去也不掉血（主人 2026-12-24）
             hands.key(tier.s.key_for("mount"), .08)
-            hands.sleep(1.5)
+            hands.sleep(3. if where == "空中" else 1.5)
             tries += 1
 
 
@@ -1219,21 +1217,39 @@ def boss_within(here, spare=0.):
     return None
 
 
+def boss_edge(here):
+    """离最近的首领领地边还有几米，已经在里面的是负的；这张图上没有首领是无穷远。"""
+    from src.kibo import boss_territory, susu
+    from src.kibo.sweep_store import region_index
+    learned = boss_territory.load(TERRITORY)
+    return min((math.dist((point.x, point.y), (here.x, here.y)) * here.m_per_px - boss_territory.radius(learned, here.region, (point.x, point.y))
+                for point in region_index(susu.load(), here.region).points if point.category == "地区首领"), default=math.inf)
+
+
 def clear_of_bosses(hands, look):
-    """首领的领地里不开打。认不出人在地图上哪里，就看不出附近有没有首领，也不打。"""
+    """首领的领地里不开打。认不出人在地图上哪里，就看不出附近有没有首领，也不打。
+    这一会儿认不出、几秒前还认得的（2026-12-31 实机：弗利斯一片黄土上空，悬着不动半分钟都续不上），照那时候的位置问，人这几秒里最多能走多远都算在里面。
+    返回 (人在哪, 可能差几米)。"""
     from src.kibo.map_service import MapService
     if look is not None and ((seen := recognise(look)).scene == "boss_battle" or seen.territory):
         raise Halted("这里是首领的领地，没有开打。请走远一点，再点一次。")
-    service = MapService.ensure_running()
-    for _ in range(GLANCES):
+    service, kept, slack, asked = MapService.ensure_running(), None, 0., hands.now()
+    for n in range(GLANCES):
         here = service.state() if service else None
         if here is not None and here.fix and here.m_per_px:
+            break
+        if n == 0 and service:
+            kept = service.lately(KEPT_S)
+        far = KEPT_MPS * (kept[1] + hands.now() - asked) if kept else 0.              # 等的这两眼里人也还能走开
+        if n == 2 and kept and kept[0].m_per_px and boss_within(kept[0], far) is None:          # 先等两眼，认得出最好
+            here, slack = kept[0], far
             break
         hands.sleep(STEP)
     else:
         raise Halted("没认出你在地图上的哪里，看不出附近有没有首领，没有开打。请打开「地图」那一页，等它认出位置再点一次。")
     if (away := boss_within(here)) is not None:
         raise Halted(f"这里离首领只有 {away:.0f} 米，在它的领地里，没有开打。请走远一点，再点一次。")
+    return here, slack
 
 
 def special_near(service):
@@ -1249,7 +1265,7 @@ def special_near(service):
 def fight(hands, minutes=3):
     """走到眼前这一群跟前，打到没有为止。看到特殊奇波马上停手，绝不打死它。打的那一段在 battle/play.py，约定见 docs/spec/fight.md。"""
     from src.kibo.battle import data as battle, play, profile, roster
-    from src.kibo.map_service import NOTICE_SECONDS, MapService
+    from src.kibo.map_service import MapService
     quick = hands.quick()                       # 没有能用的输入就不打。先问清楚，别白白下了坐骑
     hands.say("正在看周围")
     look = hands.look()
@@ -1272,7 +1288,7 @@ def fight(hands, minutes=3):
 
     def told():
         """定位线程这会儿是不是在提醒附近有特殊奇波。只看一个数，不等它的锁：打的时候每一帧都要问。"""
-        return service is not None and 0 <= service.clock() - service.special_kibo_at < NOTICE_SECONDS
+        return service is not None and service.beside()
     # 名单里没写谁在队里，拿等级最高的三个当队伍；角色档案一律用通用的
     levels = sorted((one.level for one in roster.load(battle.load()).characters if one.level), reverse=True)
     # 星决技、合击先不放：一放好几秒收不回来，过场里也看不到特殊奇波。实机看清楚了再放开

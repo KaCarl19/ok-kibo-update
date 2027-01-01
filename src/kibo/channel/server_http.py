@@ -139,15 +139,15 @@ class _Handler(BaseHTTPRequestHandler):
         """谁在用，只记进账本。中文名字按网址的写法转码放在 X-Client 里。"""
         return unquote(self.headers.get("X-Client") or "") or (self.headers.get("User-Agent") or "").split("/")[0]
 
-    def _read(self):
-        """请求体 → (工具名, 参数)。模型接口返回的 tool_call 原样发来也认。"""
+    def _json(self, most=BODY):
+        """请求体里写的，不是 JSON 的是 None。手机网页的服务（phone/server.py）也用它。"""
         length = self.headers.get("Content-Length")
         if length is None or self.headers.get("Transfer-Encoding"):
             raise _Refuse(411, "要写明 Content-Length，不收分块的。")
         if not (length.isascii() and length.isdigit()):
             raise _Refuse(400, "Content-Length 要是一个数。")
-        if len(length) > 9 or int(length) > BODY:
-            raise _Refuse(413, f"太长了，最多 {BODY // 1024} KB。")
+        if len(length) > 9 or int(length) > most:
+            raise _Refuse(413, f"太长了，最多 {most // 1024} KB。")
         data, need, until = b"", int(length), time.monotonic() + self.server.slow_s
         try:
             while len(data) < need:
@@ -159,9 +159,13 @@ class _Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             raise _Refuse(408, "传得太慢了。") from None
         try:
-            body = json.loads(data.decode("utf-8"))
+            return json.loads(data.decode("utf-8"))
         except (ValueError, RecursionError):
-            body = None
+            return None
+
+    def _read(self):
+        """请求体 → (工具名, 参数)。模型接口返回的 tool_call 原样发来也认。"""
+        body = self._json()
         if isinstance(body, dict) and isinstance(body.get("function"), dict):
             body = body["function"]
         if not isinstance(body, dict):

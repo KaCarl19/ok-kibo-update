@@ -266,3 +266,7 @@ msgstr "工具按键"
 
 msgid "In Game Hotkey for Skills"
 msgstr "游戏内技能快捷键"
+
+# 键名是存档用的，不改；玩家看到的是下面这个名字
+msgid "跑完后补飞(分钟)"
+msgstr "跑完回头补漏(分钟)"

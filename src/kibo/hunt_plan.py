@@ -1154,9 +1154,9 @@ def landing(data, stands, *, shut=None, step=2., others=(), here=None, near=LAND
     return None, inf
 
 
-def perches(data, stand, *, shut=None, others=(), wide=False):
+def perches(data, stand, *, shut=None, others=(), wide=False, roof=False):
     """骑着停在哪几处投得到它：[(横, 竖, 人在多高)]，一个方向最多一处。上面一直到天都没有盖的才算（人是从上面降下来的，有树冠、石头盖着的多半停不进去），处处都有盖的只给一处试试。
-    停偏几米也看得见它的排前面，再是离旁边那些（others）远的。wide：近处没有的，远到 WIDE_M 也行。一处都没有是空的；看不出中间挡没挡着的（没有碰撞体、没有地面）是 None。
+    停偏几米也看得见它的排前面，再是离旁边那些（others）远的。wide：近处没有的，远到 WIDE_M 也行。roof：上面有盖的也算，人就在旁边、从侧面挪过去的才这样。一处都没有是空的；看不出中间挡没挡着的（没有碰撞体、没有地面）是 None。
     2026-12-27 实机四次都中的站位：平着离它 11 到 18 米、比它高 0 到 6 米。停在它头顶上的，名牌被准心和「100%」盖住，套着也认不出是它。"""
     x, z, feet = stand
     feet = data.surface.at(x, z) if feet is None else feet
@@ -1175,7 +1175,7 @@ def perches(data, stand, *, shut=None, others=(), wide=False):
                 spot = *at, feet + up
                 if degrees(atan2(up, flat)) > PERCH_DEG or not _throws(data, spot, (x, z, feet)):
                     continue
-                rank = _bare(data, *spot), _loose(data, spot, (x, z, feet))
+                rank = roof or _bare(data, *spot), _loose(data, spot, (x, z, feet))
                 if best is None or rank > best[0] or rank == best[0] and alone > best[1] + 3.:
                     best = rank, alone, spot
                 if rank == (True, True):
@@ -1225,6 +1225,19 @@ def drift(data, spot, way, far, shut=None):
         if not _hangs(data, *at, spot[2]) or shut is not None and shut(*at):
             return n - 1.
     return float(far)
+
+
+def open_low(data, at, way, far):
+    """人有多高不知道的时候，从 at 照 way（弧度）平着挪 far 米行不行，往坏里算：这一路的地都不比脚下的高半米以上，没有任何东西比脚下的地高出来。"""
+    if data.solids is None or (foot := data.surface.at(*at)) is None:
+        return False
+    for n in range(1, ceil(far) + 1):
+        for dx, dz in AROUND:
+            x, z = at[0] + n * sin(way) + dx, at[1] + n * cos(way) + dz
+            ground = data.surface.at(x, z)
+            if ground is None or ground > foot + .5 or any(top > foot + .5 for _, top in data.solids.intervals(x, z)):
+                return False
+    return True
 
 
 def _sees(data, a, b):

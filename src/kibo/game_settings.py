@@ -186,15 +186,16 @@ def keys_of(job):
     return "、".join(dict.fromkeys([_shown(key) for key, jobs in KEYS.values() if job in jobs] + ["1、2、3"] * (job in (RUN, HUNT))))
 
 
-def abroad(lang):
-    """外服开跑前说的：(不改就跑不成的几项，一句话；全部要看的，写进日志)。软件不翻外服的设置页，也不核对。国服是两个空串。"""
+def abroad(lang, text=()):
+    """外服开跑前说的：(不改就跑不成的几项，一句话；全部要看的，写进日志)。软件不翻外服的设置页，也不核对。国服是两个空串。
+    text 是画面上的文字，选项的名字写他看得到的那种（tested.written）。"""
     if lang not in LOCAL:
         return "", ""
     must, better = [], []
     for rule in RULES:
         if rule.want is None or rule.name not in LOCAL[lang]:
             continue
-        tab, name, want = LOCAL[lang][rule.name]
+        tab, name, want = tested.written(lang, (rule.tab, rule.name, str(rule.want)), text)
         (must if rule.stop else better).append((rule.maybe, f"{tab} → {name}，选「{want}」"))
     short = "请先自己打开游戏设置改好这几项，软件不会替你核对：" + "；".join(text for maybe, text in must if not maybe) + "。没改过的请先点停止，改好再开始。"
     rows = [text + ("（没接手柄的看不到这一项，不用管）" if maybe else "") for maybe, text in must]

@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from threading import local
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -27,7 +28,7 @@ ITEMS = {"in_battle": "在不在战斗", "active": "主控是几号位", "hp1": 
          "energy1": "1 号位能量", "energy2": "2 号位能量", "energy3": "3 号位能量",
          "join1": "1 号位星携技好了没有", "join2": "2 号位星携技好了没有", "join3": "3 号位星携技好了没有", "skill": "星鸣技好了没有", "skill_left": "星鸣技冷却还剩几成",
          "ultimate": "星决技亮不亮", "ultimate_energy": "主控能量", "kibo": "奇波技好了没有", "kibo_left": "奇波技冷却还剩几成",
-         "dodge": "还能闪几次", "coop": "合击提示", "can_catch": "首领血量到没到捕捉线", "marks": "队伍印记"}
+         "bare": "技能栏是不是少了 Q 那一格", "dodge": "还能闪几次", "coop": "合击提示", "can_catch": "首领血量到没到捕捉线", "marks": "队伍印记"}
 ELEMENTS = "无火风地木冰水雷光暗"         # 下标就是属性编号
 WORDS = {"boss_level": "首领等级", "boss_name": "首领名字", "foe_level": "敌人等级", "skill_s": "星鸣技还剩几秒", "kibo_s": "奇波技还剩几秒",
          "prompts": "屏幕提示"}
@@ -43,6 +44,7 @@ SPOILS = 20, 600, 90, 900            # 左边那一列掉落的图标，一行�
 LEFTOVER = 1650, 556, 1914, 630     # 下了坐骑，按键提示顶上有时还留着「提升高度」「降低高度」（12-23 实机）：白键帽上的字母让红花映着，看着就是一颗星。只有认白星时避开，名牌、血条照认
 ICONS = 1278, 1350, 1424, 1495, 1567, 1638, 1710, 1781, 1854        # 右上角图标；打首领时只剩最后两个
 COUNTER, DODGE, KIBO, SKILL, ULTIMATE = (1450.5, 991.5), (1550.2, 991.7), (1643.8, 986.), (1742., 987.), (1839.2, 985.8)
+MOVED = (1649.9, 991.7)                 # 没带奇波、正打着的时候，闪避挪到这里，反击挪到 DODGE
 # 属性圆标的色相。风和地、无和水的色相挨着，再靠亮度和饱和度分
 HUES = {1: 0, 3: 13, 8: 26, 4: 43, 5: 89, 6: 103, 7: 114, 9: 130}
 ORBS = {1: 2, 3: 10, 2: 15, 8: 21, 4: 60, 5: 88, 6: 100, 7: 117, 9: 131}        # 印记小球的色相
@@ -247,12 +249,19 @@ _DIGIT_Y, _DIGIT_X = np.nonzero(_DIGIT)
 _DISC_Y, _DISC_X = np.nonzero(_DISC)
 
 
+def _levelled(img, i):
+    """第 i 位的血条是不是让升级那块天蓝色的横幅（「LV.60」）盖着：从右边滑出来，挡住血条右半截，一秒半以后收回去。
+    血没掉，读出来却是 100 → 70 → 40：20261231_091637 照它算「自己还在掉血」，当成还有一只在打我们。"""
+    b, g, r = cv2.split(img[46 + 85 * i:65 + 85 * i, 81:144])
+    return ((cv2.subtract(b, r) > 90) & (cv2.subtract(g, r) > 50) & (b > 170)).mean() > .6
+
+
 def _team(view, items):
     img = view.crop(*TEAM)
     low = _darkest(img)
     rows = lambda a, z, x0, x1: np.stack([low[a + y:z + y, x0:x1].mean(axis=0) for y in _ROWS])
     cores, arounds, befores = rows(54, 57, 11, 98), np.maximum(rows(50, 52, 11, 98), rows(59, 60, 11, 98)), rows(54, 57, 3, 8).mean(axis=1)
-    here, down = [], []
+    here, down, veiled = [], [], []
     for i, (core, around, before) in enumerate(zip(cores, arounds, befores)):
         y = 85 * i
         level = core[:7].max()
@@ -261,6 +270,10 @@ def _team(view, items):
         if end and edge > 12 and max(edge, core[:min(end, 8)].mean() - before) > 25:
             items[f"hp{i + 1}"] = Seen(min(100., round(end / .87, 1)), .65 + .3 * _sure(edge, 20, 70))
             here.append(i)
+            if _levelled(img, i):           # 这一位的血、能量，这一眼都不作数
+                veiled.append(i)
+                items[f"hp{i + 1}"] = BLIND
+                continue
             power = img[61 + y:64 + y, 48:98]
             blue = np.where(power[..., 0] > 160, cv2.subtract(power[..., 0], power[..., 2]), 0).max(axis=0)      # 空槽后面的蓝天没这么亮
             full = _reach(blue > max(45, .5 * np.sort(blue)[45]))
@@ -280,7 +293,7 @@ def _team(view, items):
     small = view.k < .55
     strong = 2 * digit - disc - ((0, 62, 52) if small else (0, 15, 10))
     first, second = sorted(here, key=lambda i: strong[i])[:2]
-    few = 40 if any(items[f"hp{i}"].value is None for i in (1, 2, 3)) else 0        # 有人的血条没读到，没读到的可能正是主控
+    few = 40 if any(items[f"hp{i}"].value is None for i in (1, 2, 3) if i - 1 not in veiled) else 0        # 有人的血条没读到，没读到的可能正是主控
     sure = .5 + .45 * _sure(strong[second] - strong[first], few + (4 if small else 60), few + (45 if small else 120))
     if sure <= .5:
         return
@@ -353,21 +366,46 @@ def _shade(img, at, inner, outer):
     return shade if _mid((within + 1) / (around + 1)) < .9 else max(shade, 1.)
 
 
+def _long_key(view):
+    """星鸣技底下写的键是不是一长串。步行时是一个 E，字的两边还是深色的底；骑着坐骑，那里是 Space 或者 Shift，两边也是白字。
+    骑着的真图两边都有中间的七成亮（最暗 .78、.69），步行的一百张里有几张让亮的地面、花草映着像长的（2026-12-31）。"""
+    low = view.crop(1729, 1035, 1751, 1051).min(axis=2).max(axis=0).astype(int)
+    left, letter, right = low[:5].max(), low[7:19].max(), low[18:].max()
+    return bool(letter >= 130 and left >= .75 * letter and right >= .66 * letter)
+
+
 def _skills(view, items):
     """返回步行的技能栏在不在画面上（把握）。骑着坐骑时那里是另外三个键。"""
     img = view.crop(*BAR)
-    counter, dodge, kibo, skill, ultimate = (_local(at, BAR) for at in (COUNTER, DODGE, KIBO, SKILL, ULTIMATE))
-    shade = max(_shade(img, counter, (27, 29, 30), (38, 40)), _shade(img, skill, (33, 35, 36), (43, 45)), _shade(img, dodge, (25, 26), (38, 40)))
-    green = lambda r: (lambda p: p[:, 1] - p[:, 2])(_ring(img, dodge, r))
-    ring, inside = np.maximum.reduce([green(r) for r in (29.5, 30.5, 31.5)]), green(25)
-    foot = max(_sure(shade, .74, .62), .95 * ((ring - np.maximum(inside, green(37)) > 25).mean() > .28 and shade < 1.05))      # 场景很黑时圆盘看不出来，靠闪避环
+    counter, dodge, kibo, skill, ultimate, moved = (_local(at, BAR) for at in (COUNTER, DODGE, KIBO, SKILL, ULTIMATE, MOVED))
+    plate = _shade(img, skill, (33, 35, 36), (43, 45))
+    blue = lambda r: (lambda p: np.minimum(p[:, 0] - p[:, 2], p[:, 0] - 90))(_ring(img, skill, r))
+    lit = np.maximum.reduce([blue(r) for r in (35.5, 36.5, 37.5)])
+    if ((lit > 60) & (lit - blue(44) > 30)).mean() > .5:          # 星鸣技能存几次的，键边上多一圈亮蓝的环：璐璐卡一直有，寒悠悠出过手以后有（12-30 实拍 0.67 以上，别人不到 0.05）
+        plate = min(plate, .55)
+    def seen(counter, dodge):
+        shade = max(_shade(img, counter, (27, 29, 30), (38, 40)), plate, _shade(img, dodge, (25, 26), (38, 40)))
+        green = lambda r: (lambda p: p[:, 1] - p[:, 2])(_ring(img, dodge, r))
+        ring, inside = np.maximum.reduce([green(r) for r in (29.5, 30.5, 31.5)]), green(25)
+        rim = bool((ring - np.maximum(inside, green(37)) > 25).mean() > .28)
+        return max(_sure(shade, .74, .62), .95 * (rim and shade < 1.05)), ring, inside, rim      # 场景很黑时圆盘看不出来，靠闪避环
+    foot, ring, inside, _ = seen(counter, dodge)
+    bare = False
+    if foot < TRUST:                                    # 没带奇波的，一打起来 Q 那一格就没了，左边两个往右挪一格（2026-12-31 璐璐卡实机）
+        other, ring, inside, rim = seen(dodge, moved)
+        # 骑着坐骑的键正好也在这几个位置，左边再有一团黑就一模一样（12-09、12-22 真图）：闪避环没看清的，再看底下写的是什么键
+        bare = other >= TRUST and (rim or not _long_key(view))
+        foot = other if bare else max(foot, min(other, TRUST - .01))
     if foot < TRUST:
         return foot
+    items["bare"] = Seen(bare, foot)
     cold, left, sure = _cooling(img, skill)
     if cold is not None:
         items["skill"] = Seen(not cold, min(foot, sure))
         items["skill_left"] = Seen(round(left, 2), min(foot, sure) if view.k >= .5 or not cold else .5)
-    for name, at, radius in (("kibo", kibo, 36.6), ("ultimate", ultimate, 34.5)):
+    if bare:
+        items["kibo"] = Seen(False, foot)
+    for name, at, radius in (("kibo", kibo, 36.6), ("ultimate", ultimate, 34.5))[bare:]:
         # 整圈发白才是能用：能量满了但还在冷却时，圈是蓝的。取十分位，压暗一截也算没好
         white = _share(np.minimum(_ring(img, at, 36).min(axis=1), _ring(img, at, 37).min(axis=1)), .1)
         least = 160 if view.k >= .5 else 125        # 小图上白圈只有一个多像素宽，糊掉一些
@@ -1158,17 +1196,20 @@ def _strokes(gray):
     return gray - cv2.GaussianBlur(gray, (0, 0), 4)
 
 
-@lru_cache(maxsize=16)
-def _word(size):
-    """「SPECIAL」的样板，用现成的衬线字写，头一个字母大一号。和 122 处真的像到 0.48 至 0.7；普通名牌上方、随便哪里的三千处最多 0.4。"""
-    img, x = np.zeros((352, 1200), np.uint8), 8
-    for n, letter in enumerate("SPECIAL"):
-        font = cv2.FONT_HERSHEY_TRIPLEX, 6. if n else 7.7
-        cv2.putText(img, letter, (x, 224 if n else 229), *font, 255, 30, cv2.LINE_AA)
+@lru_cache(maxsize=32)
+def _word(size, text="SPECIAL"):
+    """「SPECIAL」的样板，用现成的粗体字写，头一个字母大一号。真的像到 .42 以上（多半 .55 至 .75），量过的见 docs/spec/battle-hud.md。
+    text 填「ELITE」是精英怪血条右上角那行红字：一样高的斜体。两条血条叠在一起的时候，它会正好落在该写 SPECIAL 的地方。"""
+    img, x, big = np.zeros((352, 1200), np.uint8), 8, text == "SPECIAL"
+    for n, letter in enumerate(text):
+        font = cv2.FONT_HERSHEY_TRIPLEX, 7.7 if big and n == 0 else 6.
+        cv2.putText(img, letter, (x, 229 if big and n == 0 else 224), *font, 255, 30, cv2.LINE_AA)
         x += cv2.getTextSize(letter, *font, 30)[0][0] + 16
+    if not big:
+        img = cv2.warpAffine(img, np.float32([[1, -.25, 80], [0, 1, 0]]), (1200, 352))
     img = cv2.GaussianBlur(img, (0, 0), 7.3)
     x, y, w, h = cv2.boundingRect(img)
-    img = cv2.resize(img[y:y + h, x:x + w], (round(81 * size), round(22 * size)), interpolation=cv2.INTER_AREA)
+    img = cv2.resize(img[y:y + h, x:x + w], (round((81 if big else 51) * size), round((22 if big else 12) * size)), interpolation=cv2.INTER_AREA)
     return _strokes(cv2.copyMakeBorder(img, 2, 2, 2, 2, cv2.BORDER_CONSTANT))
 
 
@@ -1202,13 +1243,28 @@ def spoils(frame):
             rows.append(float(y0 + y + 15))
 
 
+class Sign(NamedTuple):
+    """一眼看到的「SPECIAL」。后面四样只写进记录、只用来定这一眼清不清楚。"""
+    score: float                    # 几分像
+    at: tuple                       # 在画面哪里
+    red: int                        # 右头比左头红多少、蓝多少。真的左青右紫，两样都有 26 以上；红色的 ELITE 只红不蓝
+    blue: int
+    elite: float                    # 像 ELITE 几分
+    clear: bool                     # 看得清楚：假的从来没有这么像过
+
+
+CLEAR = .52                         # 像到这个数才算看清楚。真的二十眼里有十九眼到得了；ELITE 不看颜色，最像的也只有 .48
+_ELITES = .55, .62, .71, .8, .91, 1.03, 1.17, 1.32, 1.5, 1.7         # 叠过来的是另一条血条上的字，大小和这一条没关系，所以多试几档
+
+
 def special(frame, one):
-    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 (几分像, 在哪)，没有是 None，那一行有一截在画面外面、看不到的是 False，哪怕只切掉一点点；名牌的那一行压在右上角图标这些界面底下的，也是 False。一次不到一毫秒。
+    """这条血条、这块名牌（one 是 Enemy 或 Tag）上面有没有彩色的「SPECIAL」，特殊奇波才有。有就返回 Sign，没有是 None，那一行有一截在画面外面、看不到的是 False，哪怕只切掉一点点；名牌的那一行压在右上角图标这些界面底下的，也是 False。一次不到一毫秒。
     名牌多大只认成九档，差得到一成，所以多试几档字的大小；字像、颜色让背景冲淡了的，颜色对得上、字不够像的，都说看不到：
     1257 张真画面上随便摆的三万多处，前一种两处，后一种两处；真名牌的上方都没有。
 
     打起来以后，小地图图标、画面上的标记、名字都没了，只剩这一行。它跟着血条、名牌一起变大变小，位置是定死的；左边泛青、右边泛紫，
-    白字、草叶碰巧像这几个字母的，颜色对不上。
+    白字、草叶碰巧像这几个字母的，颜色对不上。精英怪叠在一起，别人的红字 ELITE 落在这里，字有四成多像，右头又比左头红，
+    以前就当成了 SPECIAL，玩家白等十八分钟（2026-12-30）。它只红不蓝：右头还要比左头蓝，也不能是一片红；再和 ELITE 的样板比一比，更像 ELITE 的不算。
     """
     if isinstance(one, Tag):
         x, y, k = one.x - 6 * one.size, one.y - 21 * one.size, 65 * one.size / 82
@@ -1217,23 +1273,28 @@ def special(frame, one):
         x, y, k = (one.box[0] + one.box[2]) / 2 - 2.55 * size, one.box[1] - 3.52 * size, 5.07 * size / 82
     x0, y0, x1, y1 = max(0, round(x - 14 * k)), max(0, round(y - 14 * k)), min(1920, round(x + 96 * k)), min(1080, round(y + 36 * k))
     wide, tall = round((x1 - x0) / k), round((y1 - y0) / k)
-    if wide < 92 or tall < 28:
+    if wide < (95 if isinstance(one, Tag) else 92) or tall < (29 if isinstance(one, Tag) else 28):          # 装不下最大的那块样板：名牌多试到 1.12 倍，切掉得更少也算看不到。以前差两三格会出错，那一眼就白看了（2026-12-31）
         return False
     part = _View(frame, frame_box(frame)).crop(x0, y0, x1, y1, (wide, tall))
     gray, tries = _strokes(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY)), []
+    like = lambda glyph: cv2.minMaxLoc(cv2.matchTemplate(gray, glyph, cv2.TM_CCOEFF_NORMED))[1::2]
     for glyph in map(_word, (.88, .92, .96, 1., 1.04, 1.08, 1.12) if isinstance(one, Tag) else (.92, 1., 1.08)):
-        _, sure, _, at = cv2.minMaxLoc(cv2.matchTemplate(gray, glyph, cv2.TM_CCOEFF_NORMED))
-        tries.append((sure, at, glyph.shape))
+        tries.append((*like(glyph), glyph.shape))
     sure, (u, v), (h, w) = max(tries)
     b, g, r = (part[v:v + h, u:u + w, i].astype(np.int16) for i in range(3))
-    warm, third = r - g, w // 3
-    tinted = warm[:, -third:].mean() - warm[:, :third].mean() >= 20         # 真的两头差 45 以上，盖住一角的 27
-    if isinstance(one, Tag) and (sure >= .42 and not tinted or .35 <= sure < .42 and tinted):
+    third = w // 3
+    red, blue = ((end[:, -third:].mean() - end[:, :third].mean()) for end in (r - g, b - g))
+    ruddy = (b - r)[:, -third:].mean() < -30
+    tinted = red >= 20 and (sure >= CLEAR or blue >= 15 and not ruddy)         # 真的右头比左头红 26、蓝 27 以上，右头的蓝最多比红少 16；ELITE 最多蓝 4，要是叠在绿草上，右头就红得多。字像到 CLEAR 的 ELITE 从没到过：盖了一层暖光、右头偏红的也认
+    elite = max(like(_word(size, "ELITE"))[0] for size in _ELITES) if sure >= .42 else 0.
+    if elite >= sure + .05 and not tinted:          # 就是 ELITE，不是看不清：老叠在一起的精英怪，不能为它一直不打
+        sure = 0.
+    if sure >= .42 and (elite >= sure + .05 or red >= 20 and blue >= 15 and not tinted) or isinstance(one, Tag) and (sure >= .42 and not tinted or .35 <= sure < .42 and tinted):
         return False
     if sure < .42 or not tinted:
         covered = isinstance(one, Tag) and any(x < c and x + 82 * k > a and y < d and y + 22 * k > b for a, b, c, d in PANELS)
         return None if min(x, y, 1920 - x - 82 * k) >= 2 * k and not covered else False          # 字顶着画面的边，切掉一点点就怎么都比不上样板了：是看不到，不是没有
-    return round(sure, 2), (round(x0 + (u + w / 2) * k), round(y0 + (v + h / 2) * k))
+    return Sign(round(sure, 2), (round(x0 + (u + w / 2) * k), round(y0 + (v + h / 2) * k)), round(red), round(blue), round(elite, 2), sure >= CLEAR)
 
 
 # ---------------------------------------------------------------- 队伍印记
@@ -1310,6 +1371,19 @@ def fighting_ui(frame):
     view, items = _View(frame, box), dict.fromkeys(ITEMS, BLIND)
     _team(view, items)
     return any(items[f"hp{i}"].value for i in (1, 2, 3)) and _skills(view, items) >= TRUST
+
+
+UNREAD = {"队伍栏": TEAM, "技能栏": BAR}       # fighting_ui 看的就是这两块，认不出的时候存下来
+
+
+def unread(frame):
+    """fighting_ui 为什么说没有：队伍栏三个人的血各读到几成（读不到是 None），技能栏有几分把握（TRUST 以上才算）。"""
+    box = frame_box(frame) if getattr(frame, "ndim", 0) == 3 and min(frame.shape[:2]) >= 300 else None
+    if box is None:
+        return {}
+    view, items = _View(frame, box), dict.fromkeys(ITEMS, BLIND)
+    _team(view, items)
+    return {"hp": [items[f"hp{i}"].value for i in (1, 2, 3)], "bar": round(float(_skills(view, items)), 2)}
 
 
 def look(frame, t=0., fast=True, slow=True, names=True):
@@ -1433,6 +1507,8 @@ class BattleHud:
     REMEMBER = 12.          # 属性看清过以后，被特效盖住时还能用多久
     CALM = 4.               # 看见过敌人或预警以后，这么久没再看见才说打完了
     WORDS_EVERY = 1.5
+    FOUR, STALE = 3, 3.     # 接连这么多眼都少了 Q 那一格才算：一片亮光会把一眼认错；技能栏这么久没认出来，以前看到的不作数
+    BITE = 2.5              # 一眼之间少了百分之几以上，才算让谁咬了一口：烧着、中毒是一点一点掉的
     tags, label, special, spoils = staticmethod(plates), staticmethod(label), staticmethod(special), staticmethod(spoils)      # 没招惹过的那些的名牌；头上有没有写着是特殊奇波；左边的掉落
 
     def __init__(self):
@@ -1441,6 +1517,10 @@ class BattleHud:
         self.tracks = []
         self.health = []            # 最近三秒的 (时刻, 三个人的血)
         self.hurt = False           # 有人正在掉血：看不到敌人也知道还在挨打
+        self.bitten_at = -math.inf  # 最近一口是什么时候咬的。hurt 要过三秒才消，说不出是哪一刻
+        self.engaged, self.barred_at = None, -math.inf          # 照技能栏的排法，游戏算不算在打：没带奇波的一打起来 Q 那一格就没了，都倒了一秒上下就回来。一直五格的（带着奇波）、没见过它变的说不准，是 None
+        self.fours, self.wide, self.narrow = 0, set(), set()          # 接连几眼少一格；看到过五格的、看到过少一格的是几号位
+        self.tallest = 0.           # 要打的里面名牌最高的比身子高几米（Play 填）：个子高的血条比星高出一大截
         self._forget_boss()
 
     def _forget_boss(self):
@@ -1452,6 +1532,8 @@ class BattleHud:
         hud = look(frame, t, fast, slow, names=not 0 <= t - self.elements_at <= 3)
         if slow:
             self.hud = hud
+            self._engage(hud.value("bare"), hud.value("active"), t)
+            hud = self.hud = self._claim(hud)
         value, battle, alerts = hud.value, hud.value("in_battle"), self._alerts(hud)
         if alerts:
             self.flash_at = t
@@ -1467,9 +1549,40 @@ class BattleHud:
         return Reading(t, battle if battle or calm else None, value("active"), tuple(value(f"hp{i}") for i in (1, 2, 3)), value("skill"),
                        value("ultimate"), value("kibo"), value("coop"), None, alerts, self._foes(hud) or (() if calm and hud.foes == () else None))
 
+    def _engage(self, bare, who, t):
+        """技能栏有没有少一格，一位一位地记：同一位两种排法都见过，才说得准现在是不是在打。"""
+        if bare is None or not who:
+            self.engaged = self.engaged if 0 <= t - self.barred_at <= self.STALE else None
+            return
+        self.barred_at = t
+        self.fours = self.fours + 1 if bare else 0
+        if not bare:
+            self.wide.add(who)
+        elif self.fours >= self.FOUR:
+            self.narrow.add(who)
+        self.engaged = None if who not in self.wide or who not in self.narrow or bare and self.fours < self.FOUR else bare
+
+    def _claim(self, hud):
+        """个子高的走近了，血条比身上的星高出三百八十个像素以上，look 不认它们是一只：照它有多高、圆标多大放宽。
+        叶冠驼 2026-12-31：离人两三米，血条好端端在画面最上边，却当成锁着的是另一只没见过名牌的，站在跟前五秒一下没挥。"""
+        if hud.star is None or not hud.foes or self.tallest <= 0. or any(foe.locked for foe in hud.foes):
+            return hud
+        x, y = hud.star
+        off = lambda foe: abs(x - (foe.box[0] + foe.box[2]) / 2)
+        size = lambda foe: (foe.box[2] - foe.box[0]) / (9.8 if foe.kind == "精英" else 7.4)
+        under = [foe for foe in hud.foes if foe.kind != "首领" and off(foe) <= .5 * (foe.box[2] - foe.box[0]) and 12 <= y - foe.box[3] <= 960. * self.tallest * size(foe) / 120.]          # 圆标的直径乘上离镜头几米约是 120
+        if not under:
+            return hud
+        one = min(under, key=off)
+        return replace(hud, star=None, foes=tuple(replace(foe, locked=True, star=hud.star) if foe is one else foe for foe in hud.foes))
+
     def _hurt(self, hud):
         """有人正在掉血：最近两次都比三秒内的高点低 4 个百分点以上。敌人在镜头外面打人时，画面上只看得出这个。"""
         self.health = [row for row in self.health if 0 <= hud.t - row[0] <= 3] + [(hud.t, *(hud.value(f"hp{i}") for i in (1, 2, 3)))]
+        for i in (1, 2, 3):
+            some = [(row[0], row[i]) for row in self.health if row[i] is not None][-3:]          # 连着两眼都低才作数
+            if len(some) == 3 and some[0][1] - max(some[1][1], some[2][1]) >= self.BITE:
+                self.bitten_at = max(self.bitten_at, some[1][0])
         seen = [[row[i] for row in self.health if row[i] is not None] for i in (1, 2, 3)]
         return any(len(hp) > 2 and max(hp[:-2]) - max(hp[-2:]) >= 4 for hp in seen)
 

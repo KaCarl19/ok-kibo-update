@@ -63,9 +63,10 @@ class Pages(QObject):
         advanced = self.shell.mode.advanced
         sorted_once = advanced and bool(self.board.order)
         self.nav.arrange(self.order() if sorted_once else self.usual(), sorted_once)
+        outside = self.host.pages_out()
         for key in self.nav.keys():
             if key in self.bench.pages:
-                self.nav.rename(key, self.shell.page_name(key), key in self.host.pages_out())
+                self.nav.rename(key, self.shell.page_name(key), key in outside)
         self.host.rename()
         self.nav.new.setVisible(advanced)
         self.shell.show_nav(again=True)

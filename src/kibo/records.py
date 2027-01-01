@@ -79,14 +79,25 @@ def same_kibo(a: "KiboRecord", b: "KiboRecord", meters=SAME_KIBO_M) -> bool:
     return gap * scale <= meters if scale else gap <= DEDUP_PX
 
 
+MIMIC = "mimic"          # 来源的一种：每日宝箱里开出来的特殊宝箱怪。也不是刷新点上刷出来的，算每天的机会时要排除
 HUNT = "hunt"            # 来源的一种：「反复打一种奇波」一遍遍打出来的。不是每天刷出来的那批，算每天的机会时要排除（docs/spec/stats-cloud.md）
+
+
+LOOSE = {"why": "没看准过", "loose": True}           # 记录里的 snap 写这个：永远不去对刷新点
+
+
+def source_of(mark, usual="map_minimap") -> str:
+    """地图上的一条标记写进长期记录，来源写哪一种。"""
+    return MIMIC if mark.get("mimic") else usual
 
 
 def merge_into(old: "KiboRecord", new: "KiboRecord") -> "KiboRecord":
     """保留首次发现及旧版截图引用，补全路线名。"""
     fill = {}
-    if new.source == HUNT:                      # 大地图页往往先记下来，写的是它自己的来源
-        fill["source"] = HUNT
+    if new.source in (HUNT, MIMIC):             # 大地图页往往先记下来，写的是它自己的来源
+        fill["source"] = new.source
+        if new.source == MIMIC:                 # 先前不知道是宝箱怪，可能对到旁边的刷新点上去了
+            old = replace(old, x=new.x, y=new.y, snap=new.snap)
     if new.mark_id and not old.mark_id:
         fill["mark_id"] = new.mark_id
     if new.accuracy_m is not None and (old.accuracy_m is None or new.accuracy_m < old.accuracy_m):
@@ -97,7 +108,7 @@ def merge_into(old: "KiboRecord", new: "KiboRecord") -> "KiboRecord":
         fill["route"] = new.route
     if not old.kind and new.kind:
         fill["kind"] = new.kind
-    if new.snap and (not old.snap or _sure(new.snap) > _sure(old.snap)):
+    if new.snap and (not old.snap or _sure(new.snap) > _sure(old.snap) or old.snap.get("loose") and not new.snap.get("loose")):          # 先照标记推的、后来看准了：不能一直写着没看准过
         fill["snap"] = new.snap
     return replace(old, **fill)
 
@@ -172,6 +183,11 @@ class RecordBook:
                 self._recent[i] = (now, rx if x is None else x, ry if y is None else y)
                 return True
         return False
+
+    def mimic(self, mark) -> None:
+        """认准了是开出来的宝箱怪：没写过的补上，写过的改成它。"""
+        self.add(mark["region"], mark["x"], mark["y"], None, MIMIC, note=str(mark.get("source") or ""), accuracy_m=mark.get("radius"),
+                 now=mark.get("first"), mark_id=mark["id"], snap=mark.get("snap") or {})
 
     def add(self, region, x, y, route, source, note="", screenshot="", now: float | None = None,
             accuracy_m=None, *, mark_id: str | None = None, screenshot_factory=None, kind: str | None = None, snap=None):
@@ -268,8 +284,8 @@ class RecordBook:
         return [self._placed(record) for record in self._read_all() if record.source != "map_catch"]
 
     def _placed(self, record):
-        """对到刷新点。已经用这一版资料对过的不动；没有资料也不动。"""
-        if self.snapper is None or record.x is None:
+        """对到刷新点。已经用这一版资料对过的不动；没有资料也不动。宝箱里开出来的、只凭他一句「抓到了」的（LOOSE）不对：位置靠不住，会算到旁边的刷新点头上。"""
+        if self.snapper is None or record.x is None or record.source == MIMIC or (record.snap or {}).get("loose"):
             return record
         got = self.snapper(record.region, [(record.x, record.y)])
         if "version" not in got or (record.snap or {}).get("version") == got["version"]:
@@ -320,7 +336,7 @@ class RecordBook:
         """他亲手找回来的那几只，还没写过的补上一条，返回补了几条。软件认定看错的那种从来没写进过这里，
         不补的话，凌晨 4 点标记一清空就再也没有了。"""
         known = {one.mark_id for one in self.all()}
-        return sum(self.add(m["region"], m["x"], m["y"], None, "map_minimap", note=str(m.get("source") or ""), accuracy_m=m.get("radius"),
+        return sum(self.add(m["region"], m["x"], m["y"], None, source_of(m), note=str(m.get("source") or ""), accuracy_m=m.get("radius"),
                             now=m.get("first"), mark_id=m["id"], snap=m.get("snap")) is not None for m in marks if m["id"] not in known)
 
     def _read_all(self) -> list[KiboRecord]:

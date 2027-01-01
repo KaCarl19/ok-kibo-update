@@ -387,6 +387,34 @@ class DeskLeft(QWidget):
         self.go.setText(t("child.home_see" if still else "child.home_go"))
 
 
+class Stages(QWidget):
+    """跑图的两步，一步一行：做完的打勾，正在做的写得重，还没到的也看得见。"""
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(3)
+        for _ in range(2):
+            mark, words = QLabel(), Text(face="step")
+            mark.setFixedSize(16, 20)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(mark, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(words, 1)
+            box.addLayout(row)
+            self.rows.append((mark, words))
+
+    def show_stages(self, stages: tuple) -> None:
+        self.setVisible(bool(stages))
+        for (mark, words), stage in zip(self.rows, stages):
+            ratio = self.devicePixelRatioF()
+            mark.setPixmap(glyph_of("check", "good", 15, ratio) if stage.state == "done" else spot(ratio, "accent") if stage.state == "now" else _ring(ratio))
+            words.setText(stage.text)
+            words.dress(face="step" if stage.state == "now" else "body", ink="accent_text" if stage.state == "now" else "text2")
+
+
 class Bar(QWidget):
     """进度条。不做流光，后台跑图时省着用。"""
 
@@ -440,9 +468,12 @@ def _card(name: str = "card") -> tuple:
 class StartPanel(Body):
     """开始跑图：现在该做什么，一个大按钮。样子没变就只换字，控件一直是那几个；正按着的按钮要是被换掉，那一下就白点了。"""
 
-    def __init__(self):
+    def __init__(self, parent=None):
         super().__init__()
+        if parent is not None:
+            self.setParent(parent)     # 在反复打奇波里直接装好，免得一整块做好再换父窗口、重套样式
         self.view, self.facts, self.settled, self.stay = None, None, Settled(), False
+        self.brief = False
         self.opened = ""                                        # 点开了哪一张：要帮忙时的 others、pack，和测过的不一样的 tested，用卡的清单 cards，开始前先问的 ask
         self.wanted, self.listed, self.refused = None, None, ""         # 清单问的是哪一个开始；照哪一份列的；列不出来是为什么
         self.told, self.asking = None, None                     # 和测过的比出来什么 p_tested.Told；正问着的 (哪一个开始, 哪几样, 哪个服的单子)
@@ -468,7 +499,7 @@ class StartPanel(Body):
         self.pick_window = Link(t("start.pick_window"))
         self.pick_window.clicked.connect(lambda: self.ask(Press("", "pick_where")))
         self.options = QWidget()
-        self.options_box = QVBoxLayout(self.options)
+        self.options_box = QGridLayout(self.options)
         self.options_box.setContentsMargins(0, 0, 0, 0)
         self.options_box.setSpacing(look.ROW_GAP)
         self.option_buttons, self.offered, self.offer = [], (), Settled()
@@ -481,13 +512,14 @@ class StartPanel(Body):
         self._make_basics()
         self._make_tested()
         self._make_cards()
+        self._make_stay()
         middle = QWidget()
         middle.setObjectName("scrollContents")
         self.middle = column = QVBoxLayout(middle)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(look.START_ROW_GAP)
         for widget in (self.line, self.lead, self.ticks_row, self.options, self.todo, self.game_one, self.game_two, self.risk, self.then_card, self.steps, self.extra, self.month, self.kept,
-                       self.others, self.pack, self.progress, self.cells, self.high, self.note, self.recent, self.rows_tested, self.asked, self.asked_alt, self.cards, self.basics):
+                       self.others, self.pack, self.stages, self.progress, self.unclear, self.cells, self.high, self.latest, self.note, self.recent, self.rows_tested, self.asked, self.asked_alt, self.cards, self.basics):
             column.addWidget(widget)
         column.addStretch(1)
         self.area = QScrollArea()                               # 字放大了、窗口很矮时，中间自己滚，大按钮一直在
@@ -503,7 +535,17 @@ class StartPanel(Body):
         self.go_row.setSpacing(10)
         self.go_row.addWidget(self.go, 3)
         self.go_row.addWidget(self.second, 1)
-        self.small = Text(face="small", ink="text2")
+        self.small, self.timed = Text(face="small", ink="text2"), Link(t("chain.entry"))
+        self.timed.setAccessibleName(t("chain.entry_name"))
+        self.timed.setToolTip(t("chain.entry_name"))
+        self.timed.setMinimumHeight(24)
+        self.timed.clicked.connect(lambda: self.ask(Press("", "see_chain")))
+        self.small_row = QWidget()                              # 底下那行小字，右边是「定时挂机」。平常就在这里，不抢大按钮
+        beside = QHBoxLayout(self.small_row)
+        beside.setContentsMargins(0, 0, 0, 0)
+        beside.setSpacing(12)
+        beside.addWidget(self.small, 1)
+        beside.addWidget(self.timed, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
         self.foot = QWidget()
         foot = QHBoxLayout(self.foot)
         foot.setContentsMargins(0, 0, 0, 0)
@@ -522,8 +564,9 @@ class StartPanel(Body):
         self.where_out = QVBoxLayout()                          # 没有「跑哪张图」的时候在这里，不跟着中间滚：什么时候都看得到选的是哪一种
         self.where_out.addWidget(self.where_box)
         box.addLayout(self.where_out)
+        box.addWidget(self.stay_card)
         box.addLayout(self.go_row)
-        box.addWidget(self.small)
+        box.addWidget(self.small_row)
         box.addWidget(self.line_tested)
         box.addWidget(self.asks_foot)
         box.addWidget(self.cards_foot)
@@ -642,7 +685,7 @@ class StartPanel(Body):
         gap, tight = look.START_ROW_GAP, self._tight(self.view)
         step = self.view.step if self.view is not None and self.view.id == "first" else 0
         self.full.layout().setSpacing(6 if tight or step == 3 else gap)
-        self.middle.setSpacing(6 if tight else {2: 4, 3: 6}.get(step, gap))
+        self.middle.setSpacing(6 if tight else {2: 4, 3: 6}.get(step, look.ROW_GAP if self.brief else gap))
         self.basics.layout().setSpacing(6 if tight else gap)
         for button in (self.go, self.second):
             button.setFixedHeight(look.BIG_BUTTON_SHORT if tight or self.height() < SHORT_H else look.BIG_BUTTON)
@@ -749,9 +792,38 @@ class StartPanel(Body):
             value, note = Text(face="number", wrap=True), Text(face="note", ink="text2")
             grid.addWidget(value, 0, column, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(note, 1, column, Qt.AlignmentFlag.AlignTop)
-            grid.setColumnStretch(column, 1)
+            # 时间和离地高度常带单位，给它们多留一点，窄栏里「还不知道」也能写在一行。
+            grid.setColumnStretch(column, 5 if column < 2 else 4)
             self.numbers.append((value, note))
+        self.stages, self.unclear = Stages(), Text(face="body")
         self.high, self.note, self.recent = Text(face="small", ink="warn"), Text(), Text(face="small", ink="text2")
+        self.latest, box = _card()
+        self.last_seen, self.last_place = Text(face="panel", ink="accent_text"), Text()
+        box.addWidget(self.last_seen)
+        box.addWidget(self.last_place)
+        self.ahead = Text(face="small", ink="text2")
+        box.addWidget(self.ahead)
+
+    def _show_numbers(self, view) -> None:
+        """简易跑图只留耗时和本趟发现。去某处、捡东西、打奇波各有自己的数字，不挪。"""
+        numbers = view.numbers
+        brief = self.brief
+        if brief:
+            numbers = numbers[0], numbers[2], numbers[1], numbers[3]
+        self.cells.setVisible(bool(numbers))
+        for k, (value, note) in enumerate(self.numbers):
+            number = numbers[k] if k < len(numbers) else None
+            self.cells.layout().setColumnStretch(k, 0 if brief and k > 1 else 5 if k < 2 else 4)
+            for label in (value, note):
+                label.setVisible(number is not None and (not brief or k < 2))
+            value.setText(number.value if number else "")
+            note.setText("，".join(filter(None, (number.name, number.note))) if number else "")
+        self.latest.setVisible(brief)
+        if brief:
+            one = self.last_find
+            self.last_seen.setText(t("start.last_seen", time=f"{one.at:%H:%M}") if one else t("start.wait_find" if self.pending_find else "start.no_find"))
+            self.last_place.say("　".join(filter(None, (one.guess, MAPS.get(one.region), one.place))) if one else "")
+            self.ahead.say(self.up_next)
 
     def _make_basics(self) -> None:
         self.basics = QWidget()
@@ -857,8 +929,9 @@ class StartPanel(Body):
     def show_cards(self, press: Press, offer=None, refused: str = "") -> None:
         """摊开清单。press 是他点的那个开始，点完照着它再来一次。offer 是 capture_plan.Offer；列不出来的写 refused，只能选只记不抓。"""
         changed = self.opened == "cards" and self.wanted == press and (self.listed, self.refused) != (offer, refused)
+        switched = offer is not None and self.listed is not None and offer.account != self.listed.account
         self.opened, self.wanted, self.listed, self.refused = "cards", press, offer, refused
-        self.cards_why.say(refused or (t("cards.changed") if changed else ""))
+        self.cards_why.say(refused or (t("cards.account" if switched else "cards.changed") if changed else ""))
         self.cards_told.say(offer.text() if offer is not None else "")
         keys = *(("some",) if (missing := _no_terrain()) else ()), *(("pair",) if offer is not None and _half_named(offer.skips) else ()), "hard", "time"
         self.cards_more.say("\n".join(t(f"cards.{key}", maps=missing) for key in keys) if offer is not None else "")
@@ -877,6 +950,14 @@ class StartPanel(Body):
         self._fill_full(self.view)
         if held:
             self.go.setFocus()                                  # 不管的话键盘会跳到「拿出去」上
+
+    def _make_stay(self) -> None:
+        """点了停止、暂停，问的那一句。紧挨着大按钮，不跟着中间滚：他的眼睛就在这里。"""
+        self.stay_card, box = _card("stayCard")
+        box.setSpacing(2)
+        self.stay_title, self.stay_line = Text(face="panel"), Text(face="body")
+        box.addWidget(self.stay_title)
+        box.addWidget(self.stay_line)
 
     def _pair(self, title: str, options, do: str) -> tuple:
         """一行：左边是问题，右边几选一。"""
@@ -930,6 +1011,7 @@ class StartPanel(Body):
     def css(self) -> str:
         return TodoList.css() + f"""
             QFrame#card, QFrame#riskCard {{background:{look.color('soft')}; border:1px solid {look.color('line')}; border-radius:{look.RADIUS['card']}px;}}
+            QFrame#stayCard {{background:{look.color('soft')}; border:2px solid {look.color('accent')}; border-radius:{look.RADIUS['card']}px;}}
             QFrame#riskCard[hot="true"] {{border:2px solid {look.color('accent')};}}
             QPushButton#choice {{background:{look.color('soft')}; border:2px solid {look.color('line')}; border-radius:{look.RADIUS['card']}px;}}
             QPushButton#choice:hover, QPushButton#choice[lit="true"], QPushButton#choice:focus {{border-color:{look.color('accent')};}}
@@ -976,11 +1058,17 @@ class StartPanel(Body):
     def cares(self, feed: Feed):
         facts = feed.facts
         note = catch_note(find()) if facts.on_found == "catch" and feed.view.id in BASICS else ""
-        return feed.view, facts.where, facts.on_found, note, facts.can_back, facts.link, facts.risk, facts.month, feed.tested, facts.desk_new and facts.desk, facts.desk.live, facts.desk.refused, look.color("text")
+        running = (feed.today, facts.next, facts.likely, facts.daily, facts.back) if not feed.advanced and feed.view.id in ("run", "self") else None
+        return feed.view, facts.where, facts.on_found, note, facts.can_back, facts.link, facts.risk, facts.month, feed.tested, facts.desk_new and facts.desk, facts.desk.live, facts.desk.refused, look.color("text"), running
 
     def fill(self, feed: Feed) -> None:
         before, self.view, self.facts, self.told = self.view, feed.view, feed.facts, feed.tested
         view = self.view
+        self.brief = (not feed.advanced and view.id in ("run", "self") and len(view.numbers) == 4
+                      and not (self.facts.hunt or self.facts.chest or self.facts.egg) and self.facts.flown not in ("eggs", "chest", "goto"))
+        # 列表先排还在的。最近发现要按第一次看到的时间取，不能拿第一行，也不能把猜的算进去。
+        self.last_find = max((one for one in feed.today if not one.wrong and not one.maybe), key=lambda one: one.at, default=None) if self.brief else None
+        self.pending_find = bool(self.facts.found or self.facts.fresh or self.facts.likely)
         if self.opened in ("cards", "ask"):
             if self.facts.phase != "idle" or view.main is not None and view.main.do == "stop_all":        # 别处已经开始了、在做别的了：「停止」要露出来
                 (self.drop_cards if self.opened == "cards" else self.drop_ask)()
@@ -1002,7 +1090,9 @@ class StartPanel(Body):
             words = "tested.sheet_done" if press is None else "tested.sheet_go" if press.do in p_tested.OWN else "tested.sheet_go_other"
             return Press(t(words), "sheet_done", press), None
         if self.opened != "cards":
-            return self.view.main, self.view.second
+            if self.view.stay is not None and self.facts.leave == "stop":
+                return self.view.stay.buttons[::-1]          # 停止还在原位，连点不会点成「接着跑」
+            return self.view.stay.buttons if self.view.stay is not None else (self.view.main, self.view.second)
         if self.listed is None:
             return Press(t("cards.only_go"), "cards_only", self.wanted), None
         return Press(t("cards.agree"), "cards_yes", (self.wanted, self.listed)), Press(t("cards.only"), "cards_only", self.wanted, "plain")
@@ -1029,7 +1119,14 @@ class StartPanel(Body):
         self.title.dress(ink=view.tone)
         self.pill.setVisible(view.id not in CALM and not (first and view.step < 3))
         soft = first or view.id in ("resume", "run", "self", "need", "away")                       # 这几种下面还有东西，说明用小一号的字
-        self.line.say(view.line if soft and not side else "")
+        line, self.up_next = view.line, ""
+        if self.brief and view.id == "run" and not (self.facts.catching or self.facts.daily or self.facts.back == 2):
+            following = MAPS.get(self.facts.next)
+            if following and line.endswith(next_map := t("state.run.next", next=following)):
+                line, self.up_next = line.removesuffix(next_map), next_map
+            elif self.facts.on_found in ("go", "stop"):
+                self.up_next = t("start.next_stop" if self.facts.on_found == "stop" else "start.next_go")
+        self.line.say(line if soft and not side else "")
         self.lead.say(view.line if not soft and not side else "")
         self._fill_ticks(view.ticks if not first and not listing else (), view)
         self._fill_options(view.options)
@@ -1039,7 +1136,7 @@ class StartPanel(Body):
         if first and view.step == 2 and not view.todo:
             for tick, (ok, words) in zip(self.game_ticks, view.ticks):
                 tick.show_tick(ok, words)
-            pages, ride, more = set_words(self.facts.server)
+            pages, ride, more = set_words(self.facts.server, self.facts.wrote)
             self.game_pages.setText(pages)
             self.game_ride.setText(ride)
             self.game_more.show_tick(None, more)
@@ -1070,17 +1167,24 @@ class StartPanel(Body):
         if listing:
             self.rows_tested.list(self.told)
         self.rows_tested.setVisible(listing)
+        self.stages.show_stages(view.stages)
+        self.unclear.say(view.unclear)
+        self.stay_card.setVisible(view.stay is not None)
+        if view.stay is not None and self.facts.leave == "stop":
+            # 标题已写着暂停，紧挨着按钮只写还剩多少、会错过什么、多久自动结束。
+            first_line, _, rest = view.stay.line.partition("。")
+            self.stay_title.setText(first_line)
+            self.stay_line.setText(rest)
+        elif view.stay is not None:
+            self.stay_title.setText(view.stay.title)
+            self.stay_line.setText("。\n".join(view.stay.line.split("。", 1)).rstrip())          # 会少看什么一行，怎么停一行：折行的地方不由它乱断
         flying = view.id in FLYING and view.pct is not None
         self.progress.setVisible(flying)
         if flying:
             self.percent.setText(f"{view.pct}%")
             self.bar.show_value(view.pct)
             self.bar.setAccessibleName(self.percent.text())
-        self.cells.setVisible(bool(view.numbers))
-        for k, (value, note) in enumerate(self.numbers):         # 只有三样数字的（去一个地方），第四格清空：以前留着上一趟的
-            number = view.numbers[k] if k < len(view.numbers) else None
-            value.setText(number.value if number else "")
-            note.setText("，".join(filter(None, (number.name, number.note))) if number else "")
+        self._show_numbers(view)
         self.high.say(view.high)
         self.note.say(view.note)
         self.recent.say(view.recent)
@@ -1092,11 +1196,13 @@ class StartPanel(Body):
         for layout in 2 * (self.desk_row.layout(), self.where_row.layout(), self.where_box.layout(), self.basics.layout(), self.middle):         # 从里往外一次排好，不一层一层地往外挪
             layout.invalidate()
             layout.activate()
-        for button, press in ((self.go, view.main), (self.second, view.second)):
+        for button, press in zip((self.go, self.second), self._buttons()):
             button.setVisible(press is not None and (not other or press.do == "stop_all"))
             if press is not None:
                 button.show_press(press)
         self.small.say(view.small if view.id != "help" else "")
+        self.timed.setVisible(self.asks_where and view.id in BASICS and not (view.id == "done" and view.then))     # 教新手那一屏本来就满，不为它多占一行
+        self.small_row.setVisible(not (self.small.isHidden() and self.timed.isHidden()))
         if self.tells(view):
             self.line_tested.show_told(self.told)
         self.line_tested.setVisible(self.tells(view) and not listing)            # 点开的清单上自己写着有几样
@@ -1120,7 +1226,7 @@ class StartPanel(Body):
         self.title.dress(ink="text")
         self.pill.show()
         for widget in (self.line, self.lead, self.ticks_row, self.options, self.game_one, self.game_two, self.risk, self.then_card, self.steps, self.extra, self.month, self.kept, self.others,
-                       self.pack, self.progress, self.cells, self.high, self.note, self.recent, self.rows_tested, self.basics, self.small, self.line_tested, self.foot, self.todo, self.where_row, self.desk_row):
+                       self.pack, self.stages, self.progress, self.unclear, self.stay_card, self.cells, self.latest, self.high, self.note, self.recent, self.rows_tested, self.basics, self.small_row, self.line_tested, self.foot, self.todo, self.where_row, self.desk_row):
             widget.hide()
         for button, press in zip((self.go, self.second), self._buttons()):
             button.setVisible(press is not None)
@@ -1151,17 +1257,20 @@ class StartPanel(Body):
             button.hide()
             button.deleteLater()
         self.option_buttons = []
-        for one in options:
+        across = 2 if len(options) > 3 and not any(one.note for one in options) else 1          # 四项一行一个，窄的小窗里最后一项就要滚下去才看得见
+        self.options_box.setColumnStretch(0, 1)
+        self.options_box.setColumnStretch(1, across - 1)
+        for n, one in enumerate(options):
             button = Choice(one.name, one.note, one.tag, left=True, best=one.best)
             button.clicked.connect(lambda _=False, one=one: self.offer and self.ask(Press(one.name, one.do, one.arg)))
-            self.options_box.addWidget(button)
+            self.options_box.addWidget(button, n // across, n % across)
             self.option_buttons.append(button)
 
     def _fill_basics(self, view) -> None:
         for button, choice in zip(self.maps, view.choices):
             button.value = choice.value
             button.show_choice(choice.name, choice.note, choice.picked)
-        self._point(self.found, self.facts.on_found)
+        self._point(self.found, self.facts.on_found if self.facts.on_found != "catch" or catch_skips.READY else "go")      # 还没放出来的那一格不在上面，点过去会报错
         self.catch_note.say(t(catch_note(find()), maps=_no_terrain()) if self.facts.on_found == "catch" else "")
 
     @staticmethod
@@ -1177,8 +1286,14 @@ class StartPanel(Body):
         maps = view.id in BASICS
         if (seat := self.where_in if maps else self.where_out).indexOf(self.where_box) < 0:
             seat.addWidget(self.where_box)
+            if maps:
+                # 换了父控件，Qt 会把这几项排到最后。按看到的先后走完地图、桌面，再选发现以后怎么办。
+                before = self.maps[-1]
+                for button in (*self.where.card.values(), self.desk_row.go):
+                    QWidget.setTabOrder(before, button)
+                    before = button
         self.where.show_where(facts, slim=not maps)
-        self.where_row.setVisible(self.asks_where and facts.where is not None and not (view.id == "first" and view.step == 1) and not view.todo)
+        self.where_row.setVisible(self.asks_where and view.stay is None and facts.where is not None and not (view.id == "first" and view.step == 1) and not view.todo)
         self.desk_row.show_left(facts, self.asks_where and (view.id in BASICS or view.id == "first" and facts.where == "desk"))          # 第一次弄到一半、退回自己桌面的，后台多半还开着
 
     def _fill_mini(self, view) -> None:
@@ -1195,7 +1310,8 @@ class StartPanel(Body):
             if plain:
                 known = self.facts.left is not None
                 height = f" {height}" if height[:1].isdigit() else height               # 离地 28 米、离地约 28 米
-                words = t("start.mini" if known else "start.mini_first", eta=eta, height=height, found=found)
+                words = (t("start.mini_unclear", eta=eta, n=len(self.facts.unclear)) if known and view.unclear else
+                         t("start.mini" if known else "start.mini_first", eta=eta, height=height, found=found))
         self.mini_line.setVisible(bool(words))
         self.mini_line.say(words)
         press = view.main
@@ -1210,7 +1326,9 @@ class StartPanel(Body):
     # ---- 按 ----
     def _press(self, button: BigButton) -> None:
         """字刚换过的那一会儿点了不算：界面卡一下的时候，手冲着「开始」去，按下去已经是「停止」了。"""
-        if (self.settled or self.stay and button is not self.second) and button.press is not None and button.press.do:
+        again = (self.facts is not None and self.facts.leave == "stop" and button.press is not None
+                 and button.press.do in ("stop_all", "leave_now"))
+        if (self.settled or self.stay and button is not self.second or again) and button.press is not None and button.press.do:
             self.ask(button.press)
 
     def _open(self, what: str) -> None:
@@ -1258,6 +1376,9 @@ class TodayPanel(Body):
         top.addWidget(self.count)
         top.addWidget(self.since, 0, Qt.AlignmentFlag.AlignBottom)
         top.addStretch(1)
+        self.history = Link(t("today.history"))
+        self.history.clicked.connect(lambda: self.ask(Press("", "see_block", "history")))   # 只翻页，不把刚结束的任务翻篇
+        top.addWidget(self.history, 0, Qt.AlignmentFlag.AlignVCenter)
         flow = FlowLayout(self.unsure, spacing=16)
         for link in (self.likely, self.doubted):
             flow.addWidget(link)
@@ -1289,7 +1410,7 @@ class TodayPanel(Body):
         return ROWS
 
     def cares(self, feed: Feed):
-        return feed.today, feed.doubted, self.unsure_ones(feed), feed.places, feed.eggs, feed.daily_here, renew_left(feed.facts.now), frozenset(one.id for one in feed.facts.fresh)
+        return feed.today, feed.doubted, self.unsure_ones(feed), feed.places, feed.eggs, feed.daily_here, feed.facts.phase, renew_left(feed.facts.now), frozenset(one.id for one in feed.facts.fresh)
 
     @staticmethod
     def unsure_ones(feed: Feed) -> int:
@@ -1300,6 +1421,7 @@ class TodayPanel(Body):
         finds = [one for one in feed.today if not one.wrong]
         self.list.itemDelegate().fresh = frozenset(one.id for one in feed.facts.fresh)
         self.count.setText(t("today.count", n=len(finds)))
+        self.empty.setText(t("today.recording" if feed.facts.phase == "run" else "today.empty"))
         self.count.dress(ink="found" if finds else "text")
         here, soon = sum(not one.over for one in finds), renew_left(feed.facts.now, short=True)
         self.since.setText(t("today.here", k=here, left=soon) if here < len(finds) else t("today.renew", left=soon))
@@ -1320,6 +1442,9 @@ class TodayPanel(Body):
 
     def _hint(self) -> None:
         listed = not self.list.isHidden()
+        # 时间写到分钟时会更长，窄窗优先保住只数和换新时间。
+        left, _, right, _ = look.PANEL_PAD
+        self.history.setVisible(self.width() >= left + right + 24 + sum(w.sizeHint().width() for w in (self.count, self.since, self.history)))
         self.tip.setVisible(listed and self.height() >= self.TIGHT)
         self.places.setVisible(bool(self.places.text()) and not (listed and not self.eggs.isHidden() and self.height() < self.SHORT))
 
@@ -1363,7 +1488,7 @@ class LastPanel(Body):
         minutes = run_minutes(run)
         if not run.whole:                                       # 画的线停在第几段，和整张图的对不上，不写
             words = (t("last.hunt", min=minutes, n=run.kills) if run.route == "hunt" and run.kills is not None else
-                     t(f"last.{run.route if run.route in ('eggs', 'goto', 'chest') else 'own'}", min=minutes))
+                     t(f"last.{run.route if run.route in ('eggs', 'goto', 'chest', 'auto', 'look') else 'own'}", min=minutes))
         elif run.ended == "done":
             words = t("last.done", min=minutes)
         else:

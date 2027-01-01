@@ -20,7 +20,7 @@ from threading import Thread
 import time
 import weakref
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import QBoxLayout, QCheckBox, QFrame, QHBoxLayout, QLineEdit, QListView, QPushButton, QSizePolicy, QStyle, QVBoxLayout, QWidget
 from ok.ui.qt.kit.inputs import ComboBox
@@ -34,6 +34,7 @@ from src.kibo.run_index import day_of
 from src.ui import actions, look
 from src.ui.layout_store import JsonFile
 from src.ui.panels import Button, Link, Text
+from src.ui.panels.bench import Panel
 from src.ui.panels.p_auto import flying, number, show_number
 from src.ui.panels.p_found import List, ROWS, _font, _Paint, day_words
 from src.ui.panels.p_home import Choice
@@ -818,6 +819,69 @@ class Tile(QPushButton):
         self.word.dress(ink="accent_text" if picked else "text2")
 
 
+class PackNotice(QObject):
+    """同一页上，缺资料的几块共用一次说明和「再找一次」。拿出去的块、整页的小窗各算各的。"""
+
+    def __init__(self, body, keys):
+        super().__init__(body)
+        self.keys, self.on, self.role = keys, False, ""
+        self.later = QTimer(self, singleShot=True)
+        self.later.timeout.connect(self._choose)
+
+    def peers(self):
+        """只看这个台面正在摆的几块。拿出去以后，原来那块的 content 是空的。"""
+        panel = self.parent().parentWidget()
+        if not isinstance(panel, Panel):
+            return []
+        here = getattr(panel.parentWidget(), "shells", {})  # 单独摆的一块没有台面
+        return [body for key in self.keys if key in here and (body := here[key].content) is not None
+                and body.isVisible() and getattr(body, "notice", None) and body.notice.on]
+
+    def _changed(self):
+        # 滚动时先挪动再裁掉栏外的部分，等这一轮都摆好再算一次。
+        self.later.start()
+        for body in self.peers():
+            body.notice.later.start()
+
+    def _watch(self, on):
+        panel = self.parent().parentWidget()
+        if isinstance(panel, Panel):
+            (panel.installEventFilter if on else panel.removeEventFilter)(self)
+        self._changed()
+
+    def need(self, on: bool):
+        if on != self.on:
+            self.on, self.role = on, ""
+            body = self.parent()
+            (body.installEventFilter if on else body.removeEventFilter)(self)
+            self._watch(on)
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if obj is self.parent() and kind in (QEvent.Type.ParentAboutToChange, QEvent.Type.ParentChange):
+            self._watch(kind == QEvent.Type.ParentChange)
+        elif obj is not self.parent() and kind in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
+            self._changed()
+        return False
+
+    @staticmethod
+    def _room(body):
+        """只看标题往下还能露出多少。读背包收起按钮后自己会变矮，用它现在的高度来挑会来回跳。"""
+        panel = body.parentWidget()
+        room = panel.parentWidget().rect().adjusted(0, look.BENCH_EDGE, 0, -look.BENCH_EDGE)
+        return (room & QRect(panel.pos(), QSize(panel.width(), 160))).height()
+
+    def _choose(self):
+        body = self.parent()
+        if not self.on or not body.isVisible():
+            return
+        peers = self.peers()
+        role = "" if len(peers) < 2 else "main" if max(peers, key=self._room) is body else "other"
+        if role != self.role:
+            self.role = role
+            body.sync()
+
+
 # ---- 去游戏里看一遍，两块都一样 ----
 class Reading(Setting):
     """去游戏里看一遍：点之前说清楚会怎样，看的时候写做到哪、能停，没看完写为什么。看完了，新的自己出来。
@@ -836,6 +900,7 @@ class Reading(Setting):
         self.reading, self.stamp, self._drawn, self.refused = False, None, None, ""
         self.near = None                                       # 手上这份是 NEAR 那几份哪个时候的
         self.hunting = False                                   # 用户点了「再找一次」，正在重新找资料
+        self.notice = PackNotice(self, ("boxes", "homework"))
         self.settled = actions.Settled()                       # 「停止」刚冒出来、「开始看」刚摊开的那一会儿，点了不算
         self.line, self.again = Text(face="small", ink="text2"), small(t("box.again"), lambda: self.turn("ask"))
         self.big, self.sub, self.warn = Text(face="line"), Text(face="small", ink="text2"), Text(face="small", ink="warn")
@@ -873,7 +938,7 @@ class Reading(Setting):
         self.card = QFrame()
         self.card.setObjectName("card")
         inside = QVBoxLayout(self.card)
-        inside.setContentsMargins(12, 10, 12, 12)
+        inside.setContentsMargins(*look.CARD_PAD)
         inside.setSpacing(6)
         for widget in (self.need, self.what, self.time, *self.choices(), self.place, self.danger, self.agree, self.same):
             inside.addWidget(widget)
@@ -1030,17 +1095,32 @@ class Reading(Setting):
             self.load()
             return
         self.hunting, self.stamp, self.near = True, changed_at(self.PATH), self._near()
+        # 重新找资料要好几秒，记住点下去时一起缺资料的块。中途切页、拿出去也要刷新。
+        self._waiting = [weakref.ref(body) for body in self.notice.peers() if body is not self]
         self.behind.run(lambda: hunted(self.job()), self._hunted)
         self.sync()
 
     def _hunted(self, got) -> None:
         self.hunting = False
+        for ref in self._waiting:
+            body = ref()
+            if body is not None and isValid(body) and body.state == "nodata" and not body.hunting:
+                body.load()
+        self._waiting = []
         self.loaded(got)
 
     def lacking(self, note: str) -> str:
         """没有资料的时候，下面那行小字。没装成的说真正的缘故：叫他「放好以后再找」，怎么点都没用。"""
         self.retry.setEnabled(not self.hunting)
-        return t("box.hunting") if self.hunting else data_pack.why() or t(note)
+        return t("box.hunting") if self.hunting else data_pack.why() or t("box.missing_note" if self.notice.role == "main" else note)
+
+    def _no_data(self, name: str, other: str) -> None:
+        if self.notice.role == "other":
+            self.big.say(t(other))
+            self.sub.say("")
+        else:
+            self.big.say(t("box.missing_title" if self.notice.role else name))
+            self.sub.say(self.lacking(name + "_note"))
 
     def job(self):
         """放到后台做的那件事，里面只带数据。"""
@@ -1059,7 +1139,8 @@ class Reading(Setting):
         changed = not going_on and not self.behind.busy and (changed_at(self.PATH) != self.stamp or self._near() != self.near)       # 正在看的时候不读，会一直重读；正在存的时候，那是自己改的
         if was and not going_on or changed:
             self.load()
-        shown = self.seen(errand)
+        self.notice.need(self.state == "nodata" and not self.reading)
+        shown = self.seen(errand), self.notice.role
         if shown != self._drawn:
             at, self._drawn = self.window().focusWidget(), shown
             self.draw(errand)
@@ -1658,8 +1739,11 @@ class BoxesPanel(Reading):
         self.line.setVisible(not over)
         self.again.setText(t("box.go" if over else "box.again"))
         self.rules.setVisible(view != "rules" and not over)
-        self.big.say("" if asking or ready and not hand or self.reading and state == "never" else t(f"box.h_{view}_title" if hand else f"box.{state}"))
-        self.sub.say("" if asking else self._sub(state, hand))
+        if state == "nodata":
+            self._no_data("box.nodata", "box.missing_boxes")
+        else:
+            self.big.say("" if asking or ready and not hand or self.reading and state == "never" else t(f"box.h_{view}_title" if hand else f"box.{state}"))
+            self.sub.say("" if asking else self._sub(state, hand))
         self.warn.say(lines(self._missed(errand), *self._warnings(box)) if main or state == "never" and not asking else "")
         self.give_up.setVisible(main and bool(box.lost))
         if ready:
@@ -1695,7 +1779,7 @@ class BoxesPanel(Reading):
             button.setVisible(view == "rules")
         self.set_aside.setVisible(state == "broken" and not doing)
         self.first.setVisible(state == "never" and not view and not self.reading)
-        self.retry.setVisible(state in ("nodata", "failed") and not doing)
+        self.retry.setVisible(state in ("nodata", "failed") and not doing and self.notice.role != "other")
         self.retry.setText(t("box.try_again" if state == "failed" else "box.look_again"))
         offer = LOCK_ON and hand and self._allowed(view) and any(pet not in self.ticks[view] for pet in box.sheets[view])
         self.let.setText(t(f"box.s_open_{view}") if offer else "")
@@ -1731,8 +1815,6 @@ class BoxesPanel(Reading):
         if self.reading and state == "never":
             return t("box.wait")
         self.retry.setEnabled(True)
-        if state == "nodata":
-            return self.lacking("box.nodata_note")
         if state in ("never", "broken", "failed"):
             return t(f"box.{state}_note")
         if not hand:
@@ -2014,8 +2096,11 @@ class HomeworkPanel(Reading):
         hand, send, main = view == "hand" and ready, view == "send" and ready, ready and not view
         self.top.setVisible(main)
         left = sum(step.id not in self.done for step in way.todo) if hand else 0
-        self.big.say("" if asking or ready and not hand or self.reading and state == "never" else t("homework.h_title" if hand else f"homework.{state}"))
-        self.sub.say("" if asking else self._sub(work, way, main, hand, left))
+        if state == "nodata":
+            self._no_data("homework.nodata", "homework.missing")
+        else:
+            self.big.say("" if asking or ready and not hand or self.reading and state == "never" else t("homework.h_title" if hand else f"homework.{state}"))
+            self.sub.say("" if asking else self._sub(work, way, main, hand, left))
         self.where.setVisible(hand and left > 0)
         at = datetime.strptime(work.at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING).timestamp() if ready else 0
         old = int((time.time() - at) // 86400)
@@ -2041,7 +2126,7 @@ class HomeworkPanel(Reading):
         self.tick_all.setVisible(main and bool(self.skip))
         self.doubts.setVisible(main)
         self.first.setVisible(state in ("never", "broken") and not view and not self.reading)
-        self.retry.setVisible(state == "nodata")
+        self.retry.setVisible(state == "nodata" and self.notice.role != "other")
         plan, over = send and self.sent is None, send and self.sent is not None and self.sent.report is not None
         self.trial.setVisible(SEND_ON and main and (way.count > 0 or work.back is not None))
         self.send.setVisible(plan and bool(self._card().moves))
@@ -2078,8 +2163,6 @@ class HomeworkPanel(Reading):
         """大一点的那句下面的说明。平时没有要换的，在这里写为什么。"""
         if self.reading and self.state == "never":
             return t("box.wait")
-        if self.state == "nodata":
-            return self.lacking("homework.nodata_note")
         if self.state == "never":
             return t(self.NEVER)
         if hand:

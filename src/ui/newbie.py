@@ -56,7 +56,7 @@ def begins(f) -> bool:
     return "risk" in f.setup or f.ran_before or f.watch.on
 
 
-ELSE = "", "stop_all", "cancel_count", "hunt_again", "go_again", "fetch_eggs"          # 大按钮是这些的，点了跑不完头一趟
+ELSE = "", "stop_all", "cancel_count", "hunt_again", "go_again", "fetch_eggs", "look_rest"          # 大按钮是这些的，点了跑不完头一趟
 
 
 def _first_run(f) -> tuple:
@@ -108,8 +108,8 @@ class Tip:
     first: bool = False                # 头一次翻到这一页时自己出来。只有会抢鼠标的那两页
 
 
-TIPS = {"map": ("tap", True), "found": ("look", False), "daily": ("move", False), "tools": ("look", False), "raise": ("tap", False), "auto": ("move", False), "hunt": ("move", True), "box": ("tap", False), "ai": ("send", False),
-        "stats": ("look", False)}
+TIPS = {"map": ("tap", True), "found": ("look", False), "daily": ("move", False), "tools": ("tap", False), "chain": ("move", False), "raise": ("tap", False), "auto": ("move", False), "hunt": ("move", True), "box": ("tap", False), "ai": ("send", False),
+        "stats": ("look", False), "mods": ("look", False)}
 
 
 def tip(page: str, f) -> Tip | None:

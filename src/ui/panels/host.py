@@ -215,6 +215,9 @@ class PanelHost(Host):
 
     def pages_out(self) -> set:
         """哪几页整个在外面，一页就是一块的也算。一页一页看它自己那一份：同一块在好几页上的，别标到别的页上。"""
+        if not self._outs:
+            return set()
+
         def gone(page) -> bool:
             only = self.shell.alone(page)
             block = self.shell.widgets.get(self.bench.slot(only, page)) if only else None
@@ -245,8 +248,11 @@ class PanelHost(Host):
         if isinstance(page, PageBench):
             return PAGE.expandedTo(page.minimumSizeHint() + QSize(0, TITLE_BAR_HEIGHT + StopStrip.HEIGHT))
         panel = self.bench.panels.get(self.slot(page).rpartition("/")[2])
-        if panel is None or panel.old:
+        if panel is None:
             return super().least(page)
+        if panel.old:
+            # 框架按里面的滚动区量，往往比实际内容窄。旧页面拿出去也要遵守登记的最小宽度。
+            return super().least(page).expandedTo(QSize(panel.min_w, 0))
         if panel.float_min:
             return QSize(*panel.float_min)
         wide, box = max(LEAST.width(), panel.min_w), page.layout()

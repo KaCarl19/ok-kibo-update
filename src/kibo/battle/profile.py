@@ -13,6 +13,8 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
+from src.kibo.json_file import replace_json
+
 HARVEST = Path(os.environ.get("KIBO_HARVEST") or "harvest")
 TABLE, TRACK, TEXT, GUESS, OWNER = "表", "时间轴", "说明文字", "推断", "用户改的"
 SAME = "同上次"      # 有人的技能是「再得一枚队里上次得到的印记」，得哪种要看当时
@@ -349,7 +351,7 @@ def _from_dict(row):
 def save(profiles, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps([asdict(p) for p in profiles.values()], ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
+    replace_json(path, [asdict(p) for p in profiles.values()], indent=1, newline="\n")
 
 
 def load(path):

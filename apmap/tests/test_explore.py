@@ -80,5 +80,5 @@ class ScanMetersTests(unittest.TestCase):
         for region, mpp in METERS_PER_PIXEL.items():
             self.assertAlmostEqual(scan_radius(region) * mpp, 100)
             self.assertAlmostEqual(scan_radius(region, 50) * mpp, 50)
-            self.assertAlmostEqual(scan_radius(region, 999) * mpp, 200)
+            self.assertAlmostEqual(scan_radius(region, 9999) * mpp, 1000)
             self.assertAlmostEqual(scan_radius(region, 1) * mpp, 5)

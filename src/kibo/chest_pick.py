@@ -16,6 +16,9 @@ RUN_M, WAYS = 30, 16             # 跑开这么远；试这么多个方向
 STEP_M, FALL_M = 1.2, 3.         # 一步最多迈上这么高、掉下这么深
 CLEAR_M = 5.                     # 跑的时候离首领圈和禁飞区至少这么远
 KNEE_M, TALL_M = 1., 1.7         # 比脚高出这一截里有东西，就是撞着墙
+SAME_M = 1.                      # 随包写的落脚点，和这台电脑的地形差不到这么多才用
+LOOK_M, OVER_M = (30., 27., 33., 25., 35.), (8., 5., 3.)          # 停在半空看宝箱怪：离它平着几米，至少比它高几米，好的排前面。小地图上 40 米里图标认得准
+OPEN_M, UNDER_M, MOST_UP_M = 6., 3., 30.     # 四周这么大一圈里的东西，都要在脚底下这么多米以下；为了躲开它们，最多比它高这么多
 NO_FOOT, WRAPPED = "旁边没有落脚的地方", "像是裹在石头里，要先看过画面"
 SHUT = egg_pick.ROOFED, egg_pick.CAVED, NO_FOOT, WRAPPED         # 地形挡着的几种：从旁边进得去的话不算
 
@@ -52,8 +55,22 @@ def _step(ground, spot, way, metres):
 
 def beside(ground, spot, shut, bosses, near=()):
     """箱子旁边能落脚的 ((x, y, 高), …)，好的在前。near 是附近的刷新点，挑背着它们的那一侧。
+    随包写着落脚点的先用它：这里的表 1 米一格、连旁边一圈取最高，窄房脊、木栈道旁边的半空也当成平地。
     一处都没有的，只看脚下那一格再找一遍：旁边一米的石头也算到脚下，好好的平地会说没处落脚（100703、100903）。"""
-    return _beside(ground, spot, shut, bosses, near, False) or _beside(ground, spot, shut, bosses, near, True)
+    return _shipped(ground, spot, shut, bosses) or _beside(ground, spot, shut, bosses, near, False) or _beside(ground, spot, shut, bosses, near, True)
+
+
+def _shipped(ground, spot, shut, bosses):
+    """随包写着的落脚点里，这会儿还用得了的。水一定要查：真碰撞面里没有水。只看脚下那一格，和写的高度差得多就当没有：游戏更新以后不会照旧数往下跳。"""
+    out, (x, z) = [], ground.data.world(spot.x, spot.y)
+    for east, north, more in getattr(spot, "feet", ()):
+        wx, wz, height = x + east, z + north, spot.height + more
+        xy, here = ground.data.pixel(wx, wz), tread(ground, wx, wz, spot.height + FROM_M, True)
+        if (here is None or abs(here - height) > SAME_M or _wet(ground, xy, height) or _shut(xy, shut, bosses)
+                or any(low > height + HEAD_M for low, _ in ground.overhead(*xy))):
+            continue
+        out.append((*xy, height))
+    return tuple(out)
 
 
 def _beside(ground, spot, shut, bosses, near, close):
@@ -90,6 +107,37 @@ def ways(ground, spot, shut, bosses):
             found[k] = way, wet
     room = lambda k: sum((k + side) % WAYS in found for side in (-2, -1, 1, 2))
     return tuple(found[k][0] for k in sorted(found, key=lambda k: (found[k][1], -room(k), k)))
+
+
+def sees(ground, spot, xy, high):
+    """停在这一点、人在这么高，直着看不看得见箱子。"""
+    from src.kibo import hunt_plan
+    world = ground.data.world
+    return hunt_plan._sees(ground.data, (*world(*xy), high), (*world(spot.x, spot.y), spot.height + hunt_plan.CHEST_M))
+
+
+def lookouts(ground, spot, shut, bosses, allowed=lambda a, b: True):
+    """旁边没有路跑的，传送走再飞回来，停在哪几处半空看宝箱怪：[(x, y, 人在多高)]，好的在前，一个方向最多一处。离它 25 到 35 米、比它高；四周一圈空得开，头上一直到天都没有盖的，停偏几米也碰不着东西。
+    中间没有东西挡着的排前面。从旁边进去的（spot.side）只要这样的：一处都没有，就是它在洞里头，外面看不到。allowed：那一点让不让飞过去（flight_edge_check）。"""
+    data, found = ground.data, []
+    for k in range(WAYS):
+        best = None
+        for n, metres in enumerate(LOOK_M):
+            wx, wz, xy = _step(ground, spot, k * 360 / WAYS, metres)
+            around = [(wx + r * math.sin(a), wz + r * math.cos(a)) for r in (0., OPEN_M / 2, OPEN_M) for a in (i * math.pi / 4 for i in range(8 if r else 1))]
+            if not allowed(xy, xy) or _shut(xy, shut, bosses, CLEAR_M / ground.scale) or None in (floors := [data.surface.at(*at) for at in around]):
+                continue
+            top = max(*floors, *(hi for at in around for _, hi in data.solids.intervals(*at)))          # 盖在头上的也算：要从它上面降下来
+            for more in OVER_M:
+                high = max(spot.height + more, top + UNDER_M)
+                seen = sees(ground, spot, xy, high)
+                if high - spot.height <= MOST_UP_M and (seen or not getattr(spot, "side", None)):
+                    best = min(filter(None, (best, ((not seen, n, high - spot.height), (*xy, high)))))
+                if seen:
+                    break
+        if best:
+            found.append((best[0], k, best[1]))
+    return [post for *_, post in sorted(found)]
 
 
 def wrapped(ground, spot):

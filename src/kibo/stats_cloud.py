@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import partial
 from itertools import pairwise
 import json
 import logging
@@ -19,13 +20,15 @@ import secrets
 from threading import RLock
 import time
 
-from src.kibo import consent, game_version, servers, snap, stats_local as stats, swept
+from src.kibo import consent, farm_tally, game_version, scan_range, servers, snap, stats_local as stats, swept
 from src.kibo.ai_control import write_json
 from src.kibo.game_launcher import heard, playing
 from src.kibo.records import BEIJING
 
 ADDRESS = "https://stats.kacarl.com"                     # 收的那边的网址。1.1.2 起发布时也留着；清空就全停，一个请求都不发
 KIND, SCHEMA = "upload_found", 1                    # 在 consent 里的编号；包的格式是第几版
+FARM_KIND, FARM_SCHEMA, FARM = "upload_farm", 1, "/v1/farm"
+FARM_BYTES = 8192
 PATH = swept.USER / "stats_queue.json"
 UNSET = "0" * 32                # 没点头以前给人看样子时，编号先写它
 POINTS, FOUND, BODY = 1000, 200, 40_000             # 一张图最多几个刷新点、几只，一包最多多少字节。和 cloud/stats/worker.js 一样，测试会对
@@ -36,7 +39,7 @@ PACKET, FORGET, SUMMARY = "/v1/packet", "/v1/forget", "/v1/summary"
 MOST_BYTES = 1 << 20            # 回话最多收这么多
 DROPPED = ("bad", "old", "big")                     # 那边说这几样的，再发多少遍也不收
 TOMORROW = ("enough", "full", "closed")             # 今天收够了、停收了：明天再说
-EMPTY = {"install": "", "since": "", "queue": [], "sent": [], "erase": [], "wrong": {}, "abroad": "", "tries": 0, "next": 0., "why": ""}
+EMPTY = {"farm_since": "", "farm_start": "", "install": "", "since": "", "queue": [], "sent": [], "erase": [], "wrong": {}, "abroad": "", "tries": 0, "next": 0., "why": ""}
 TRUST = stats.ENOUGH            # 刷新表当成先见过这么多只。和「不到 5 只不下结论」是同一个数：看到的还没这么多时，更信表
 FAR = 3.                        # 和表里差出这么多倍，先不信
 STEPS = .0025, .005, .01, .02   # 网页的颜色在哪几个机会上换一档
@@ -145,6 +148,76 @@ def gather(first, last, wrong=frozenset()):
     return stats.history([one for one in RecordBook().all() if one.mark_id not in wrong], since=first, until=last)
 
 
+def farm_chart():
+    return f"{ADDRESS}/farm.html" if ADDRESS else ""
+
+
+def farm_version():
+    return next((table.version for region in snap.REGIONS.values() if (table := snap.table_for(region))), "")
+
+
+def check_farm(packet):
+    """两头分别查一遍。整包查完才准发，报错不带上里面的值。"""
+    def need(ok):
+        if not ok:
+            raise Leak("群落这份有一格不对")
+
+    def number(value, end):
+        return type(value) is int and 0 <= value <= end
+
+    need(type(packet) is dict and packet.keys() == {"schema", "install", "version", "day", "farm"})
+    need(type(packet["schema"]) is int and packet["schema"] == FARM_SCHEMA)
+    for key, pattern in (("install", "[0-9a-f]{32}"), ("version", "[0-9]{1,8}"), ("day", "[0-9]{4}-[0-9]{2}-[0-9]{2}")):
+        need(type(packet[key]) is str and re.fullmatch(pattern, packet[key]))
+    need(packet["install"] != UNSET)
+    try:
+        date.fromisoformat(packet["day"])
+    except ValueError:
+        raise Leak("没有这一天") from None
+    need(type(packet["farm"]) is list and 1 <= len(packet["farm"]) <= 60)
+    codes, kills, hits = set(), 0, 0
+    for row in packet["farm"]:
+        need(type(row) is list and len(row) == 4)
+        code, again, first, found = row
+        need(type(code) is str and code in farm_tally.PUBLIC and code not in codes)
+        codes.add(code)
+        need(number(again, 6000) and number(first, 6000) and type(found) is list and (again or first or found))
+        kills += again + first
+        hits += len(found)
+        need(kills <= 6000 and hits <= 40)
+        for one in found:
+            need(type(one) is list and len(one) == 4)
+            gap, kind, opened_, batch = one
+            need(number(gap, 200000) and kind in farm_tally.TYPES and number(opened_, 1) and batch in farm_tally.BATCHES)
+            need(batch == "again" or gap == opened_ == 0)
+    need(len(wire(packet).encode()) <= FARM_BYTES)
+
+
+def pack_farm(day, rows, install, version):
+    if not rows:
+        return None
+    packet = dict(schema=FARM_SCHEMA, day=day, farm=rows, version=version, install=install)
+    check_farm(packet)
+    return packet
+
+
+def farm_packets(path, install, version, *, start, first, today, wrong=(), abroad=""):
+    """从 first 到 today 前一天，一天一包，要读盘。间隔从 start 那天数起。真传的和给人看的都从这里来，才会一个字不差。"""
+    report, packets = farm_tally.history(path, wrong, upload=True, since=start, until=_back(today, 1), exclude=abroad), []
+    for day, rows in report.days.items():
+        if day >= first:
+            try:
+                packets.append(pack_farm(day, [row for row in rows if row[0] in farm_tally.PUBLIC], install, version))
+            except Leak as error:
+                logger.warning("大家的统计：%s 的群落记录不能传，%s", day, error)
+    return [one for one in packets if one is not None]
+
+
+def farm_rows(packet):
+    check_farm(packet)
+    return packet["farm"]
+
+
 # ---- 往外发 ----
 def web(address, seconds=30.):
     """造一个真往外发的函数：send(路径, 正文, 问一声还发不发) → (状态码, 回话)。连不上、太慢、话没说完都抛 OSError。
@@ -195,6 +268,7 @@ class State:
     refused: str = ""                   # 最近一天的那边不收，为什么
     next: float = 0.                    # 什么时候再试
     erasing: bool = False               # 请那边删，还没删成
+    farm: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +278,7 @@ class Sent:
     found: int
     text: str                           # 发出去的原文，太早的只剩上面几样
     why: str = ""                       # 那边没收的话，为什么
+    farm: bool = False
 
 
 def last_abroad() -> str:
@@ -219,7 +294,8 @@ class Share:
     abroad 是现在玩的是不是外服：包里没有「哪个服」这一格，混在一起就分不开了，所以在外服的时候一包都不发。
     met 是最近一次真的在玩外服的那天，那天连同以前还没装的都不装。"""
 
-    def __init__(self, send, path=PATH, agreed=lambda: consent.given(KIND), clock=time.time, abroad=lambda: playing() in servers.NAMES, met=last_abroad):
+    def __init__(self, send, path=PATH, agreed=lambda: consent.given(KIND), clock=time.time, abroad=lambda: playing() in servers.NAMES, met=last_abroad, farm_agreed=lambda: consent.given(FARM_KIND)):
+        self.farm_agreed = farm_agreed
         self.send, self.path, self.agreed, self.clock, self.abroad, self.met = send, Path(path), agreed, clock, abroad, met
         self.lock, self._rest, self._shut = RLock(), 0., False
         self.book = self._load()
@@ -227,44 +303,54 @@ class Share:
     # ---- 界面每一拍都叫的，要快 ----
     def tidy(self) -> None:
         """和同意对一遍：点过头的开始攒；收回了的，不管在哪里收回的，排着队的马上清空。"""
-        on = self.agreed()
-        away = min(self.met(), self._day()) if on else ""
+        on, farming = self.agreed(), self.farm_agreed()
+        today = self._day()
+        away = min(self.met(), today) if on or farming else ""
         with self.lock:
-            if self.book["abroad"] < away:
-                self.book["abroad"] = away              # 这一天连同以前还没装的都不要了
-                self._save()
-            if on == bool(self.book["since"]) and self.book["since"] <= self._day():        # 比今天还晚的，是电脑的钟往回拨过
-                return
-            if on:
-                self.book.update(since=self._day(), install=self.book["install"] or secrets.token_hex(16))
-            else:
-                self.book.update(since="", queue=[], wrong={})
-            self._calm()
+            book = self.book
+            changed = book["abroad"] < away
+            book["abroad"] = max(book["abroad"], away)
+            for key, enabled in (("since", on), ("farm_since", farming)):
+                if enabled == bool(book[key]) and book[key] <= today:
+                    continue
+                changed = True
+                book[key] = today if enabled else ""
+                if key == "farm_since":
+                    book["farm_start"] = book[key]
+                if enabled:
+                    book["install"] = book["install"] or secrets.token_hex(16)
+                else:
+                    book["queue"] = [p for p in book["queue"] if ("farm" in p) != (key == "farm_since")]
+            if changed:
+                if not (on or farming):
+                    book["wrong"] = {}
+                self._calm()
 
     def due(self) -> bool:
         """现在有没有要放到后台去做的。"""
         with self.lock:
             book = self.book
-            return self.clock() >= self._rest and (bool(book["erase"] or book["queue"]) and not self._waiting() or "" < book["since"] < self._today())
+            return self.clock() >= self._rest and (bool(book["erase"] or book["queue"]) and not self._waiting() or any("" < book[key] < self._today() for key in ("since", "farm_since")))
 
     def wrong(self, day, ids) -> None:
         """今天哪几只是看错了的（标记编号）。过了凌晨 4 点标记就清空了，所以当天先记下来，装包时不带它们。"""
         with self.lock:
-            if self.book["since"] and self.book["wrong"].get(day, []) != sorted(ids):
+            if (self.book["since"] or self.book["farm_since"]) and self.book["wrong"].get(day, []) != sorted(ids):
                 self.book["wrong"][day] = sorted(ids)
                 self._save()
 
     def state(self) -> State:
         with self.lock:
-            book, taken = self.book, [one["day"] for one in self.book["sent"] if not one["why"]]
+            book, taken = self.book, {one["day"] for one in self.book["sent"] if not one["why"]}
+            queued = tuple(dict.fromkeys(one["day"] for one in book["queue"]))
             latest = max(self.book["sent"], key=lambda one: one["day"], default={"why": ""})
-            return State(bool(book["since"]), book["install"], tuple(one["day"] for one in book["queue"]), len(taken), max(taken, default=""),
-                         book["why"], latest["why"], book["next"], bool(book["erase"]))
+            return State(bool(book["since"]), book["install"], queued, len(taken), max(taken, default=""),
+                         book["why"], latest["why"], book["next"], bool(book["erase"]), bool(book["farm_since"]))
 
     def sent(self) -> list:
         """传过的，新的在前。那边没收的也在里面，写着为什么。"""
         with self.lock:
-            return [Sent(one["day"], one["points"], one["found"], one["text"], one["why"]) for one in sorted(self.book["sent"], key=lambda one: one["day"], reverse=True)]
+            return [Sent(one["day"], one["points"], one["found"], one["text"], one["why"], one.get("farm", False)) for one in sorted(self.book["sent"], key=lambda one: one["day"], reverse=True)]
 
     # ---- 用户点的 ----
     def forget(self) -> None:
@@ -272,8 +358,11 @@ class Share:
         with self.lock:
             book = self.book
             ids = {one["install"] for one in (*book["sent"], *book["queue"])}         # 排着队的里，可能有到了却没等到回话的
-            on = bool(book["since"])
-            book.update(erase=sorted({*book["erase"], *ids}), queue=[], since=self._day() if on else "", install=secrets.token_hex(16) if on else "")
+            on = bool(book["since"] or book["farm_since"])
+            for key in ("since", "farm_since", "farm_start"):
+                if book[key]:
+                    book[key] = self._day()
+            book.update(erase=sorted({*book["erase"], *ids}), queue=[], install=secrets.token_hex(16) if on else "")
             self._calm()
 
     def renew(self) -> None:
@@ -285,17 +374,59 @@ class Share:
     # ---- 放后台的 ----
     def work(self, gather=gather) -> None:
         """装包、删、发，一次做完。中途出了错，过一刻钟再来，不会每一拍都撞一次。"""
-        if not (self.book["since"] or self.book["erase"]):
+        if not (self.book["since"] or self.book["farm_since"] or self.book["erase"]):
             return
         self._rest = self.clock() + FIRST_S
         with self.lock:
             kept = self._save()                         # 编号没存下来就别发：发出去了却不记得是哪个编号，用户就删不掉了
         if kept:
             try:
-                if self._collect(gather):
+                try:
+                    farm_ok = self._collect_farm()
+                except Exception:                       # 群落那份读不出来，扫图的照常装、照常传
+                    logger.warning("大家的统计：群落那份这回没装成，过会儿再来", exc_info=True)
+                    farm_ok = False
+                if self._collect(gather) and farm_ok:
                     self._rest = 0.
             finally:                                    # 数不出来也不能连累「删掉」
                 self._flush()
+
+    def _collect_farm(self):
+        with self.lock:
+            book = self.book
+            first, today, start = book["farm_since"], self._today(), book["farm_start"]
+            install, abroad = book["install"], book["abroad"]
+            wrong = {mark for ids in book["wrong"].values() for mark in ids}
+        if not "" < first < today or not self.farm_agreed():
+            return True
+        version = farm_version()
+        if not version or self.abroad():
+            return False
+        packets = farm_packets(self.path.with_name("farm_tally.json"), install, version, start=start or first, first=max(first, _back(today, KEEP_DAYS)),
+                               today=today, wrong=wrong, abroad=abroad)
+        with self.lock:
+            if (book["farm_since"], book["install"], book["abroad"]) == (first, install, abroad) and self.farm_agreed():
+                book["queue"].extend(packets)
+                book["farm_since"] = today
+                if not book["since"]:
+                    book["wrong"] = {d: ids for d, ids in book["wrong"].items() if d >= today}
+                return self._save()
+        return False
+
+    def farm_sample(self):
+        """给人看的：最近过完的那天真会传的那一包，编号先用 1 顶着。正在参加的，间隔和真传的一样从点头那天数起；
+        没点头的，照点头在那天算，更早的从来不传。没有是 None。要读盘，放后台。"""
+        with self.lock:
+            start, abroad, today = self.book["farm_start"], self.book["abroad"], self._today()
+            wrong = {mark for ids in self.book["wrong"].values() for mark in ids}
+        path, version = self.path.with_name("farm_tally.json"), farm_version()
+        if not version:
+            return None
+        ask = partial(farm_packets, path, "1" * 32, version, today=today, wrong=wrong, abroad=abroad)
+        if start:
+            return next(reversed(ask(start=start, first=start)), None)
+        days = [one["day"] for one in ask(start="", first=_back(today, KEEP_DAYS))]
+        return next(iter(ask(start=days[-1], first=days[-1])), None) if days else None
 
     def _collect(self, gather) -> bool:
         """过完了的日子装成包排上。返回 False 是现在装不了，过会儿再来。"""
@@ -303,6 +434,8 @@ class Share:
             first, today, wrong = self.book["since"], self._today(), {id for ids in self.book["wrong"].values() for id in ids}
         if not "" < first < today:
             return True
+        if scan_range.metres() > scan_range.sure():
+            return False                                # 他把扫描范围填得比游戏的大，或者是自己跑图看出来的、还没有准数：没看到的也算成看过了，不能拿去弄脏大家的数。改回来、准数到了再装
         if not any(snap.table_for(region) for region in snap.REGIONS.values()):
             return False                                # 资料包正在重建。当成没跑过图的话，那几天就丢了
         days, packets = gather(max(first, _back(today, KEEP_DAYS)), _back(today, 1), wrong), []
@@ -311,6 +444,8 @@ class Share:
                 packets.append(pack(stats.observations([one for one in days if one.day == day]), UNSET))
             except Leak as error:
                 logger.error("大家的统计：%s 的包不对，没有要：%s", day, error)
+        if scan_range.metres() > scan_range.sure():
+            return False                                # 数到一半他改大了：后面几天照大的数的，这一回不要
         with self.lock:
             if self.book["since"] == first:             # 数的时候用户可能已经关掉了
                 self.book["queue"] += [{**one, "install": self.book["install"]} for one in packets if one is not None]
@@ -323,7 +458,7 @@ class Share:
         while (job := self._next()) is not None:
             path, body = job
             try:
-                status, text = self.send(path, wire(body), (lambda: True) if path == FORGET else self._may_send)
+                status, text = self.send(path, wire(body), (lambda: True) if path == FORGET else lambda: self._may_send(path))
             except Stopped:
                 return
             except OSError as error:
@@ -340,12 +475,15 @@ class Share:
                 return None
             if book["erase"]:
                 return FORGET, {"schema": SCHEMA, "install": book["erase"][0]}
-            while book["queue"] and self._may_send():
+            while book["queue"]:
                 packet = book["queue"][0]
+                path = FARM if isinstance(packet, dict) and "farm" in packet else PACKET
+                if not self._may_send(path):
+                    return None
                 try:
-                    check(packet)
-                    if packet["day"] >= _back(self._today(), KEEP_DAYS):
-                        return PACKET, packet
+                    (check_farm if path == FARM else check)(packet)
+                    if _back(self._today(), KEEP_DAYS) <= packet["day"] < self._today():
+                        return path, packet
                 except Leak as error:                   # 文件被人改过，或者是更早的软件排的
                     logger.error("大家的统计：排着队的有一包不对，扔掉了：%s", error)
                 del book["queue"][0]
@@ -360,11 +498,11 @@ class Share:
                     book.update(erase=[one for one in book["erase"] if one != install], sent=[one for one in book["sent"] if one["install"] != install])
                 else:                                   # 发到一半用户关掉的也记：那一份已经在那边了
                     self._note(body)
-            elif path == PACKET and why == "gone":       # 这个编号在那边已经删掉了
+            elif path in (PACKET, FARM) and why == "gone":       # 这个编号在那边已经删掉了
                 book["queue"] = [one for one in book["queue"] if one["install"] != install]
                 if book["install"] == install:
                     book["install"] = secrets.token_hex(16)
-            elif path == PACKET and why in DROPPED:
+            elif path in (PACKET, FARM) and why in DROPPED:
                 self._note(body, why)
             else:
                 wait = MOST_S if why in TOMORROW else min(FIRST_S * 2 ** book["tries"], MOST_S)
@@ -376,11 +514,17 @@ class Share:
 
     def _note(self, packet, why="") -> None:
         """记进传过的。why 是那边为什么没收。"""
-        maps = packet["maps"].values()
-        self.book["sent"].append({"day": packet["day"], "install": packet["install"], "points": sum(len(one["looked"]) for one in maps),
-                                  "found": sum(len(one["found"]) for one in maps), "text": wire(packet), "why": why})
-        for one in self.book["sent"][:-KEEP_DAYS]:
-            one["text"] = ""
+        if "farm" in packet:
+            points = sum(a + b for _, a, b, _ in packet["farm"])
+            found = sum(len(row[3]) for row in packet["farm"])
+        else:
+            maps = packet["maps"].values()
+            points, found = sum(len(one["looked"]) for one in maps), sum(len(one["found"]) for one in maps)
+        self.book["sent"].append({"day": packet["day"], "install": packet["install"], "points": points, "farm": "farm" in packet,
+                                  "found": found, "text": wire(packet), "why": why})
+        for farm in (True, False):                      # 两份各留这么多天
+            for one in [one for one in self.book["sent"] if one.get("farm", False) is farm][:-KEEP_DAYS]:
+                one["text"] = ""
 
     def everyone(self, version):
         """向那边要大家的汇总，要等网络。没点头不要。没有、看不懂是 None，连不上抛 OSError。"""
@@ -393,8 +537,8 @@ class Share:
         return read_summary(text, version) if status == 200 else None
 
     # ---- 里面用的 ----
-    def _may_send(self) -> bool:
-        return self.agreed() and not self.abroad()
+    def _may_send(self, path=PACKET) -> bool:
+        return (self.farm_agreed() if path == FARM else self.agreed()) and not self.abroad()
 
     def _day(self) -> str:
         """现在的游戏日。"""

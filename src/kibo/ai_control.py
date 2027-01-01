@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
+from src.kibo import hotkeys
 from src.kibo.channel.scenes import BANNED_KEYS, MENU_PAID, PAID, PAID_TITLES, TITLE_ZONE
 from src.kibo.game_locale import JAPANESE_PAID, PAID_WORDS as WORDS, PRICE, canonical
 from src.kibo.servers import JA, KO, MADE, NOT_MADE, TW
@@ -311,6 +312,8 @@ def guard(op, args, boxes, width, point=None, height=None, known=False):
     整屏的字就不再一票否决，只看点的地方：背包有「礼包」这一类，大世界左侧的任务会写「购买」，主菜单一直有「商城」。"""
     if op == "key" and args["key"] == "esc":
         return
+    if args.get("key") in hotkeys.mine:
+        raise ValueError("这是软件自己的停止键、暂停键，按了会把正在做的停下，不按")
     hit = None if known else paid_screen(boxes, near_entry=True, size=height and (width, height))
     if hit:
         raise ValueError(f"氪金界面，命中「{hit}」")

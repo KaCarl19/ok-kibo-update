@@ -17,7 +17,7 @@ from src.kibo.capture_cards import KINDS as CARDS, TINTS
 from src.kibo.catch_cards import MARKS, Pick, Picks
 from src.kibo.catch_skips import KINDS, Row, Skips
 from src.kibo.species_index import SPECIES
-from src.ui import look
+from src.ui import actions, look
 from src.ui.panels import Button, Text
 from src.ui.panels.p_auto import number, plan, show_number
 from src.ui.panels.p_box import changed_at, row_of
@@ -309,6 +309,8 @@ class CatchPanel(Setting):
         self.skips, self.picks, self._stamps = Skips(), Picks(), {}
         column = self.roll()
         column.addWidget(Text(t("catch.where"), "small", "text2"))
+        self.rare = Text(t("catch.rare"), "small", "text2")     # 「特殊的就抓」开通了才有
+        column.addWidget(self.rare)
         self.cap = choose(TINTS, lambda i: self._put(capture_plan.CAP, TINTS[i]))
         self.day = number(0, 0, capture_plan.MOST_DAY, 1, lambda n: self._put(capture_plan.PER_DAY, int(n)))
         self.each = number(0, 0, capture_plan.MOST_EACH, 1, lambda n: self._put(capture_plan.EACH, int(n)))
@@ -496,6 +498,7 @@ class CatchPanel(Setting):
     def _draw(self) -> None:
         self.skips, self.picks = self._read(catch_skips, self.skips), self._read(catch_cards, self.picks)
         rules, busy = capture_plan.rules({key: plan().get(key) for key in SETTINGS}), going(find())
+        self.rare.setVisible(actions.rare_on())
         put(self.cap, rules.cap)
         show_number(self.day, rules.per_day)
         show_number(self.each, rules.each)

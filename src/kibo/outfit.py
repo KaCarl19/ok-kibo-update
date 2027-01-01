@@ -18,6 +18,7 @@ from contextlib import suppress
 from itertools import count
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from src.kibo.account import _write
@@ -44,6 +45,12 @@ CAPTION, INDEX = (850, 394, 1070, 422), (915, 366, 1000, 399)               # �
 PLACE = (1740, 10, 1800, 85)                                                # 选奇波那一页右上角「No.3」的 3：是几号位的
 QUICK, SIFTING, ADVICE, SQUAD = (1640, 960, 1830, 1024), (290, 255, 370, 292), (1530, 800, 1650, 850), (1630, 24, 1750, 68)
 STRIP = (340, 985, 1580, 1025)                                              # 选角色那一页没摊开时，底下那一排卡片上的字
+LIST, LISTED = (1771, 46), (15, 105, 230, 200)                               # 右上角那个钮，点开是一共几队；摊开以后左上角写着「预设编队」
+ROWS, ROW_X, BLANK = (285, 513, 741, 897), 420, (1350, 540)                 # 四队各点哪里：最底下那一行的卡片贴着边，点不动，点它的名字。BLANK：点这里收起来
+ENABLE, QUICK2 = (1569, 930, 1802, 1030), (1221, 930, 1455, 1030)           # 「启用编队」：正看着的不是在用的那一队才有，「快速编队」这时候挪到左边
+EMPTY = (500, 425, 640, 485), (925, 425, 1065, 485), (1350, 425, 1490, 485)  # 空位子上写着「No.2」和一个加号；有人的位子这里什么字都没有
+UNUSED, YES = (740, 495, 1250, 580), (1240, 661)                            # 摆着的不是在用的那一队，退出去要问「当前队伍预设尚未启用，您要直接退出吗」；它的「确认」
+CLEARLY, NEARLY = 1.1, .9                                                   # 换一队要强出这么多；差不过这么多的几队，挑动得最少的
 WAIT_S, HOUSES, PAGES, TRIES, FAILS = 4., 24, 8, 3, 4                       # FAILS：换了这么多回都没换回去的，不再动手，账留着等他自己弄好
 STAND = {KIBO: ((365, 610), (850, 640), (1620, 440)), HERO: ((565, 620), (1100, 700), (1410, 640))}         # 总览上三位各站在哪。两块名牌叠在一起认不出的时候照这个点
 AGAIN = "弄好以后把「开跑前替我换编队」关掉再打开"
@@ -94,14 +101,15 @@ def _read(text):
     """一份账，每一样都对得上写法。写坏了的抛 ValueError。"""
     kept = json.loads(text)
     try:
-        kept.setdefault("who", ""), kept.setdefault("fails", 0), kept.setdefault("after", [])
+        kept.setdefault("who", ""), kept.setdefault("fails", 0), kept.setdefault("after", []), kept.setdefault("home", None)
         whole = lambda n: type(n) is int
         fits = (type(kept["squad"]) is str and type(kept["who"]) is str and whole(kept["fails"]) and type(kept["after"]) is type(kept["team"]) is type(kept["pets"]) is list and len(kept["team"]) == 3
                 and all(one is None or type(one["name"]) is str and (one["kibo"] is None or type(one["kibo"]["name"]) is str) for one in kept["team"])
                 and all(type(pet[name]) is str for pet in kept["pets"] for name in ("hero", "house", "name"))
                 and all(pet["number"] is None or whole(pet["number"]) for pet in kept["pets"])
                 and all(not pet["name"] or whole(pet["level"]) and len(pet["spot"]) == 2 and all(map(whole, pet["spot"])) for pet in kept["pets"])
-                and (kept["hero"] is None or whole(kept["hero"]["slot"]) and kept["hero"]["slot"] in (0, 1, 2) and type(kept["hero"]["out"]) is type(kept["hero"]["in"]) is str))
+                and (kept["hero"] is None or whole(kept["hero"]["slot"]) and kept["hero"]["slot"] in (0, 1, 2) and type(kept["hero"]["out"]) is type(kept["hero"]["in"]) is str)
+                and (kept["home"] is None or kept["home"]["row"] in range(len(ROWS)) and kept["home"]["to"] in range(len(ROWS)) and type(kept["home"]["squad"]) is str))
     except (LookupError, TypeError, AttributeError):
         fits = False
     if not fits:
@@ -114,6 +122,22 @@ def bare(name):
     while (short := next((name[len(look):] for look in LOOKS if name.startswith(look)), None)):
         name = short
     return name
+
+
+def same_face(a, b):
+    """两个小气泡里画的是不是同一个人。真图：同一个人在不同的格子里 0.92 以上，两个人最高 0.72（2026-12-31）。"""
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    a, b = (cv2.GaussianBlur(one.astype(np.float32), (0, 0), 1) for one in (a, b))          # 每一格落在半个像素上的位置不一样，先抹匀；上下能差两个像素
+    core = a[6:24, 7:25].astype(float)
+    core -= core.mean((0, 1))
+    best = -1.
+    for down in range(-2, 3):
+        for right in range(-2, 3):
+            other = b[6 + down:24 + down, 7 + right:25 + right].astype(float)
+            other -= other.mean((0, 1))
+            best = max(best, float((core * other).sum() / ((core * core).sum() * (other * other).sum() + 1e-9) ** .5))
+    return best > .85
 
 
 def is_nebula(name):
@@ -151,12 +175,18 @@ def cells(frame, ocr, kind=KIBO, rows=(0, 1, 2)):
                 continue
             x = round(xs[column])
             if kind == KIBO:
-                sides = np.concatenate([img[y - 70:y - 20, x - 66:x - 56].reshape(-1, 3), img[y - 70:y - 20, x + 56:x + 66].reshape(-1, 3)]).astype(int)
-                cell["lit"] = bool((sides[:, 0] - sides[:, 2]).mean() > 25)
+                blue = lambda left, right: float((img[y - 70:y - 20, x + left:x + right, 0].astype(int) - img[y - 70:y - 20, x + left:x + right, 2]).mean())
+                # 亮着的那一格是一块蓝光，两边都比挨着的格子缝蓝得多。底下透着天，光看蓝不蓝的话，最左边那一格也会当成亮着（12-29 实机）
+                cell["lit"] = min(blue(-66, -56) - blue(-79, -71), blue(56, 66) - blue(71, 79)) > 15
                 cell["used"] = bool((img[y - 98:y - 66, x + 34:x + 66].min(axis=2) > 235).mean() > .05)
+                if cell["used"]:                    # 气泡里画着是谁在用它。别的小队在用的也会有，那可能就是她自己
+                    cell["face"] = img[y - 96:y - 68, x + 34:x + 64].copy()
             else:
                 edge = img[y - 118:y - 6, x - 58:x - 53].reshape(-1, 3).astype(int)
-                cell["lit"] = bool((edge[:, 2] - edge[:, 0]).mean() > 25)
+                # 亮着的那一张两边都有一条亮金边。光看边上红不红，背后站着火红的奇波时，没亮的也会当成亮着，换成了还说没换成（2026-12-31 实机）
+                gold = lambda left, right: (lambda p: ((p[:, :, 2] > 225) & (p[:, :, 1] > 165) & (p[:, :, 2] - p[:, :, 0] > 25)).any(1).mean())(
+                    img[y - 118:y - 6, x + left:x + right].astype(int))
+                cell["lit"] = bool((edge[:, 2] - edge[:, 0]).mean() > 25 and min(gold(-62, -50), gold(50, 62)) > .3)          # 真图：亮着的 0.45 以上，别的不到 0.16
             out[row, column] = cell
     return out
 
@@ -180,7 +210,7 @@ def page(frame, ocr):
         return "角色摊开"
     if "小屋" in caption or "显示名字" in read._text(img, ocr, (560, 955, 720, 995)):          # 小屋能改名，改过的看底下那个开关
         return "奇波摊开"
-    if "快速编队" in read._text(img, ocr, QUICK):
+    if "快速编队" in read._text(img, ocr, QUICK) or "启用" in read._text(img, ocr, ENABLE):
         return "总览"
     if "推荐" in read._text(img, ocr, ADVICE) or "No" in read._text(img, ocr, (1660, 30, 1830, 80)):
         return "奇波"
@@ -217,6 +247,26 @@ def choose(team, others, far, mark):
     return best, best not in mine
 
 
+def best_squad(squads, others, far, mark):
+    """用哪一队打：squads 是 [三位]，第 0 个是现在用着的，看不清的是 None。返回第几个，不用换是 0。
+    上场的那一位最要紧，另外两位倒下了才轮得到，算她们四分之一。差不多强的几队里，挑动得最少的：不用换人的先，已经带着星云伊欧的先，现在这一队先。"""
+    rows = []
+    for index, team in enumerate(squads):
+        ids = {one["id"] for one in team or () if one}
+        best, outside = choose(team or (), [one for one in others if one["id"] not in ids], far, mark)
+        if best is None or not all(team):                                   # 没编满的、有一位认不出来的不用
+            if index == 0:
+                return 0
+            continue
+        rest = sorted(mark(one) for one in team if one["id"] != best["id"])[-2:]          # 从外面换进来的，替下最弱的那位
+        worth = mark(best) * (1. if best["id"] in far else CLOSE) + .25 * sum(rest)
+        rows.append((index, worth, outside, is_nebula((best.get("kibo") or {}).get("name"))))
+    top = max(row[1] for row in rows)
+    if rows[0][1] * CLEARLY >= top and not rows[0][2]:                      # 现在这一队就差不多，人也不用换
+        return 0
+    return min((row for row in rows if row[1] >= NEARLY * top), key=lambda row: (row[2], not row[3], row[0]))[0]
+
+
 class Wardrobe:
     """在编队页里动手。hands 是作业的手（channel/work.py 的 Hands），who 是现在哪个号。用户停了、切走了抛出来的照样往外抛，这里不接。
     认不准的一律不点，抛 Astray；账要亲眼看到换回去了才销。"""
@@ -227,6 +277,7 @@ class Wardrobe:
         self.now, self.sure, self.pets = [None] * 3, {}, [None] * 3         # 三位各是谁；总览上名字被挡住、在角色页里认清的；三位各带着谁（不管她是谁认没认出来）
         self.plates = None                                                  # 选奇波那一页（没摊开时）看得到几块「Lv.」：只有她自己一块的，是没带奇波
         self.notes = []                                                     # 换回去的时候要告诉用户的
+        self.inside, self.hits = None, {}                                   # 现在开着的是第几位的哪一页；每一位上回点哪里点开的
 
     # ---- 眼睛 ----
     def _frame(self):
@@ -246,10 +297,10 @@ class Wardrobe:
             if self.hands.now() > until:
                 raise Astray(f"{what}以后没到「{'、'.join(want)}」，停在「{seen or '别的画面'}」")
 
-    def team(self):
+    def team(self, tries=8):
         """编队里三位各是谁、带着谁。连着两眼一样才算。她和奇波的名牌会叠在一起（12-29 实机的 3 号位），盖住了的那一位是 None，在角色页里认清过的照那时候的。"""
         last = None
-        for _ in range(8):
+        for _ in range(tries):
             rows = read.read_team(self._frame(), self.hands.boxes, self.know)["members"]
             pets = [one["kibo"] and {"name": one["kibo"].get("prefix", "") + one["kibo"]["name"], "level": one["kibo"]["level"]} for one in rows]
             now = [one["hero"] and {"id": int(one["hero"]["id"]), "name": one["hero"]["name"], "level": one["hero"]["level"], "kibo": pet} for one, pet in zip(rows, pets)]
@@ -273,6 +324,120 @@ class Wardrobe:
             self.hands.sleep(.25)
         raise Astray("现在用的是哪一小队没看清")
 
+    # ---- 几队里挑一队 ----
+    def _listed(self, frame=None):
+        img = read._open(self._frame() if frame is None else frame)
+        return img is not None and "预设" in read._text(img, self.hands.boxes, LISTED)
+
+    def _show_squad(self, row):
+        """把第 row 队（从 0 数）摆出来看。只是看，没点「启用编队」就还是原来那一队在用。"""
+        for _ in range(TRIES):
+            if self._listed():
+                break
+            self._tap(LIST, "预设编队", lambda frame: page(frame, self.hands.boxes) == "总览")
+            self.hands.sleep(1.)
+        else:
+            raise Astray("编好的几队没摊开")
+        self._tap((ROW_X, ROWS[row]), f"第 {row + 1} 队", self._listed)
+        self.hands.sleep(1.)
+        for _ in range(TRIES):                      # 点了别的一队自己收起来；点的就是正摆着的这一队，要点旁边才收
+            if not self._listed():
+                return
+            self._tap(BLANK, "收起来", self._listed)
+            self.hands.sleep(.8)
+        raise Astray("编好的几队没收起来")
+
+    def _using(self):
+        """摆着的这一队是不是正在用的：右下角只有「快速编队」的是，旁边还有「启用编队」的不是。看不清是 None。"""
+        for _ in range(6):
+            img = read._open(self._frame())
+            if img is not None:
+                if "启用" in read._text(img, self.hands.boxes, ENABLE):
+                    return False
+                if "快速编队" in read._text(img, self.hands.boxes, QUICK):
+                    return True
+            self.hands.sleep(.35)
+        return None
+
+    def _use(self, row, name):
+        """启用第 row 队，亲眼看到用上了才算。那一行现在叫的不是 name 的，不点。"""
+        self._show_squad(row)
+        if (now := self.squad()) != name:
+            raise Astray(f"第 {row + 1} 队现在叫「{now}」，不是「{name}」")
+        for _ in range(TRIES):
+            if self._using() is True:
+                self.sure = {}                      # 名牌挡住的那位是谁，是在上一队里看清的：不能带到这一队来
+                return
+            self._tap(((ENABLE[0] + ENABLE[2]) / 2, 981), "启用编队", lambda frame: "启用" in read._text(read._open(frame), self.hands.boxes, ENABLE))
+            self.hands.sleep(1.2)
+        raise Astray(f"「{name}」没启用成")
+
+    def _everyone(self):
+        """摆着的这一队三位是谁。名牌叠在一起认不出来的，点进她那一页看清；有空位子的不看了，返回 None：没编满的不用。"""
+        try:
+            self.now = self.team(4)
+        except Astray:                              # 空着的一队，谁都没有
+            return None
+        img = read._open(self._frame())
+        if img is None or any("No" in read._text(img, self.hands.boxes, EMPTY[k]) for k in range(3) if self.now[k] is None):
+            return None
+        if not all(self.now):
+            try:
+                self.heroes()
+            except Astray as error:                 # 她那一页点不开：这一队不算，别耽误别的
+                logger.info("%s", error)
+                self._back("总览")
+                return None
+        return [one or dict(id=0, name="", level=None, kibo=None) for one in self.now]          # 主角、新出的角色名单里没有：看不出练度，当她不能打
+
+    def _squads(self, now):
+        """编好的几队：[(第几行, 小队名, 三位)]，正在用的那一队在最前面，没编满、看不清的那几队三位是 None。只是看，看完停在正在用的那一队上。
+        正在用的是哪一行没认准，或者有两队同名，说不清以后换回哪一队：返回空的，不换小队。"""
+        found, mine, sure = [], None, self.sure
+        try:
+            for row in range(len(ROWS)):
+                self.sure, name, team = {}, "", None
+                self.say(f"看看编好的第 {row + 1} 队")
+                try:
+                    self._show_squad(row)
+                    using, name = self._using(), self.squad()
+                    if using and name == now:
+                        mine = row
+                    team = self._everyone()
+                except Astray as error:             # 有一队看不清的（名字起得怪、摆不出来），这一队不算，别的照看
+                    logger.info("第 %d 队：%s", row + 1, error)
+                    self._back("总览")
+                found.append((row, name, team))
+        finally:
+            self.sure = sure
+        if mine is None:
+            self._quit()
+            self._open()
+        else:
+            self._show_squad(mine)
+        self.now = self.team()
+        if self.squad() != now or self._using() is not True:
+            raise Astray("看完几队以后没回到原来那一队")
+        names = [name for _, name, _ in found if name]
+        if mine is None or len(set(names)) != len(names):
+            logger.info("用着的是哪一行没认准，或者有两队同名，不换小队：%s", names)
+            return []
+        return sorted(found, key=lambda one: one[0] != mine)
+
+    def _quit(self):
+        """从总览退出去。摆着的不是在用的那一队，游戏要问一句「尚未启用，直接退出吗」：点「确认」，还是原来那一队在用。"""
+        asked = lambda frame: "尚未启用" in read._text(read._open(frame), self.hands.boxes, UNUSED)
+        self.hands.key("esc")
+        for _ in range(TRIES):
+            self.hands.sleep(1.2)
+            if self._page() == "总览":
+                self.hands.key("esc")
+            elif asked(self._frame()):
+                self._tap(YES, "确认", asked)
+            else:
+                return
+        raise Astray("没退出编队")
+
     # ---- 手 ----
     def _open(self):
         """打开编队，停在总览。本来就停在里头哪一页的，退出来。"""
@@ -286,7 +451,7 @@ class Wardrobe:
 
     def _back(self, to):
         """按 Esc 退到 to 这一页。只在编队里面退，退到总览为止；认不出是哪一页的先等，不按：多半是正在换画面，按多了会退出编队。"""
-        until = self.hands.now() + 12.
+        self.inside, until = None, self.hands.now() + 12.
         while (seen := self._page()) != to:
             if self.hands.now() > until:
                 raise Astray(f"没退回「{to}」，停在「{seen or '别的画面'}」")
@@ -316,6 +481,8 @@ class Wardrobe:
 
     def _enter(self, slot, kind, start=0):
         """从总览点第 slot 位的角色或者奇波，进到选她、选它的那一页，摊开。点偏了退回来换个地方再点。start 是从第几个地方试起。返回是在第几个地方点开的。"""
+        if not start and self.inside == (slot, kind) and self._page() == f"{kind}摊开":
+            return start                            # 刚看完她带的是哪一只，接着就要换：不用退出去再点进来
         ways = ((190, 0), (130, 0), (260, 0), (190, -40), (190, 40))        # 大的一只占半个屏幕，小的站在地上才到膝盖：名牌底下换着高低点
         self.plates = None
         for turn in range(start, start + len(ways)):
@@ -323,6 +490,8 @@ class Wardrobe:
             down, aside = ways[turn % len(ways)]
             at = self._label(slot, kind) if turn - start < 4 else None
             x, y = (at[0] + aside, at[1] + down + 60 * (kind == HERO)) if at else (STAND[kind][slot][0] + aside, STAND[kind][slot][1] + down - 190)
+            if at is None and turn == start and (slot, kind) in self.hits:          # 名牌叫翅膀挡住了的（12-29 实机的森彩灵蝶）：先点上回点开的那里
+                x, y = self.hits[slot, kind]
             self._tap((x, min(900, y)), f"第 {slot + 1} 位的{kind}")
             try:
                 seen = self._until(("角色", "奇波", "角色摊开", "奇波摊开"), f"点第 {slot + 1} 位的{kind}", 2.5)
@@ -332,6 +501,7 @@ class Wardrobe:
                 continue
             if seen == kind:
                 self._spread(kind)
+            self.inside, self.hits[slot, kind] = (slot, kind), (x, y)
             return turn
         raise Astray(f"点不开第 {slot + 1} 位的{kind}")
 
@@ -373,7 +543,9 @@ class Wardrobe:
         x, y = (XS[spot[1]], YS[spot[0]]) if kind == KIBO else (HXS[spot[1]], HYS[spot[0]])
 
         def still(frame):
-            if cells(frame, self.hands.boxes, kind, (spot[0],)).get(tuple(spot)) != cell:
+            seen = cells(frame, self.hands.boxes, kind, (spot[0],)).get(tuple(spot))
+            plain = lambda one: one and {key: value for key, value in one.items() if key != "face"}          # 气泡是一小块图，不能直接比
+            if plain(seen) != plain(cell) or cell.get("face") is not None and not same_face(seen.get("face"), cell["face"]):
                 return False
             try:                                    # 认字要一两秒：这中间叫停的、收回同意的，这一下也不点。照实的缘故下一步会抛出来
                 self.go_on()
@@ -470,6 +642,8 @@ class Wardrobe:
         if (id := self._id(name)) is not None:
             self.sure[slot] = {"id": id, "name": name, "level": level}
         self.now = self.team()
+        if self.now[slot] is None and slot not in self.sure:        # 主角的名字是玩家自己起的，名单里没有，总览上认不出是谁：选角色那页亮着的就是她，这样就算（2026-12-31 实机）
+            return
         if not self.now[slot] or not alike(self.now[slot]["name"], name):
             raise Astray(f"换上去的不是「{name}」")
 
@@ -566,7 +740,9 @@ class Wardrobe:
             if len(moved) != 1:
                 raise Astray(f"「{was['house']}」里没找到原来的「{was['name']}」")
             spot = moved[0]
-        if named[spot]["used"] or named[spot]["busy"] and not was.get("busy"):
+        # 小气泡画的是她自己：她在别的小队里也带着它，不算别人带着（12-30 玩家的璐璐卡和黑白无安，一直说没换回去）
+        others = named[spot]["used"] and not same_face(named[spot].get("face"), now[lit[0]].get("face"))
+        if others or named[spot]["busy"] and not was.get("busy"):
             raise Astray(f"原来的「{was['name']}」现在别人带着，或者在家园干活")
         self._pick(KIBO, spot, levels[spot], was["name"])
         if not self._show(KIBO, False).get(spot, {}).get("lit"):
@@ -595,28 +771,39 @@ class Wardrobe:
         kept = self._load()
         if kept is None or self.who and kept["who"] and kept["who"] != self.who:
             return "", None
-        return "、".join(f"{one['name']}带着{(one['kibo'] or {}).get('name') or '一只没认出来的奇波'}" if one["kibo"] or one["name"] != "没认出来" else "一位没认出来的角色" for one in kept["team"] if one), kept
+        home, moved = kept["home"], kept["pets"] or kept["hero"]
+        return (f"用的是「{home['squad']}」" + (f"，「{kept['squad']}」里" if moved else "") if home else "") + ("" if home and not moved else "、".join(f"{one['name']}带着{(one['kibo'] or {}).get('name') or '一只没认出来的奇波'}" if one["kibo"] or one["name"] != "没认出来" else "一位没认出来的角色" for one in kept["team"] if one)), kept
 
     # ---- 整套 ----
-    def dress(self, owned, facts, far, bench=True, fixed=None):
+    def dress(self, owned, facts, far, bench=True, fixed=None, squads=False):
         """开跑前换好。返回 {"slot": 几号位上（1 到 3）, "changed": 换了什么一条一句, "team": 换好以后三位是谁, "nebula": 她带着的是不是星云伊欧}。人已经站在大世界的地上。
-        fixed：他点名要几号位上（从 0 数），人就不换了，只给她带奇波。上回的账还没还清的，先还清再换；还不清就不换。"""
+        fixed：他点名要几号位上（从 0 数），人就不换了，只给她带奇波。上回的账还没还清的，先还清再换；还不清就不换。
+        squads：编好的几队里有明显更合适的，先换用那一队。"""
         self._open()
         self.now = self.team()
-        squad, changed, others, mark = self.squad(), [], [], lambda one: score(one, owned, facts)
+        squad, changed, others, mark, home = self.squad(), [], [], lambda one: score(one, owned, facts), None
         if (kept := self._load()) is not None:
             self._settle(kept, squad)
-            self.now = self.team()
+            self.now, squad = self.team(), self.squad()
         if fixed is None and bench or not (all(self.now) if fixed is None else self.now[fixed]):
             seen = self.heroes()
             if bench:
-                others = [{"id": id, "name": name, "level": level, "kibo": None} for name, level in seen.items()
-                          if (id := self._id(name)) is not None and id not in {one["id"] for one in self.now if one}]
+                others = [{"id": id, "name": name, "level": level, "kibo": None} for name, level in seen.items() if (id := self._id(name)) is not None]
+        if squads and fixed is None and (rows := self._squads(squad)) and (better := best_squad([team for *_, team in rows], others, far, mark)):
+            row, name, team = rows[better]
+            home = {"row": rows[0][0], "squad": squad, "to": row}
+            self._note({"at": time.time(), "who": self.who, "squad": name, "team": team, "pets": [], "hero": None, "after": [], "fails": 0, "home": home})
+            self.say(f"换用「{name}」")
+            self._use(row, name)
+            changed.append(f"换用「{name}」这一队")
+            self.sure = {k: {part: one[part] for part in ("id", "name", "level")} for k, one in enumerate(team) if one["id"]}          # 刚才在这一队里看清的
+            self.now, squad = self.team(), name
+        others = [one for one in others if one["id"] not in {mine["id"] for mine in self.now if mine}]
         best, outside = choose(self.now, others, far, mark) if fixed is None else (self.now[fixed], False)
         if best is None:
             raise Astray("队里几位是谁、几级没看清")
         before = {"at": time.time(), "who": self.who, "squad": squad, "team": [one or {"name": "没认出来", "kibo": pet} for one, pet in zip(self.now, self.pets)],
-                  "pets": [], "hero": None, "after": [], "fails": 0}
+                  "pets": [], "hero": None, "after": [], "fails": 0, "home": home}
         if outside:
             slot = min((k for k in range(3) if self.now[k]), key=lambda k: (mark(self.now[k]), is_nebula((self.now[k]["kibo"] or {}).get("name")), -k))
             out = self.now[slot]["name"]
@@ -648,7 +835,7 @@ class Wardrobe:
     def _note(self, kept, **more):
         """记一笔。什么都没换的不留账。after 是换到这一步，三位各是谁：小队改过名的照它认。"""
         kept.update(more, after=[one and one["name"] for one in self.now])
-        if kept["hero"] or kept["pets"]:
+        if kept["hero"] or kept["pets"] or kept["home"]:
             self._keep(kept)
         else:
             self._drop()
@@ -669,7 +856,18 @@ class Wardrobe:
         names = [one and one["name"] for one in self.now]
         if kept["who"] and kept["who"] != self.who:
             raise Astray("上回换过编队的是另一个号" if self.who else "现在是哪个号还没认出来")
-        same = squad == kept["squad"]
+        same, home, went = squad == kept["squad"], kept.get("home"), False
+        if home and not same and not (all(names) and names == kept.get("after")):
+            if not (kept["pets"] or kept["hero"]):  # 他自己换了一队用，换过的那一队里也没有要还的：听他的
+                return self._drop()
+            if squad == home["squad"] and kept["fails"] < FAILS:          # 他自己换回来了，那一队里还欠着：过去还清，再回来
+                try:
+                    self._use(home["to"], kept["squad"])
+                except Astray:
+                    self._keep({**kept, "fails": kept["fails"] + 1})
+                    raise
+                self.now, same, went = self.team(), True, True
+                names = [one and one["name"] for one in self.now]
         if not same and not (all(names) and names == kept.get("after")):          # 小队改了名的，三位还是换完那时候的三位
             raise Astray(f"现在用的不是「{kept['squad']}」，那一队还没换回去")
         if not all(self.now):
@@ -698,6 +896,13 @@ class Wardrobe:
                         raise Astray(f"「{hero['out']}」没换回来")
                     self.seat(hero["slot"], hero["out"])
                 kept["hero"] = None
+                self._keep(kept)                    # 后面还要换回原来那一队，要点好几下：断在那里的，下回不能再当她还没换回来
+            except Astray as error:
+                why.append(str(error))
+                self._back("总览")
+        if home and (went or not why):              # 是我们过去还的，还没还清也得回来
+            try:
+                self._use(home["row"], home["squad"])
             except Astray as error:
                 why.append(str(error))
                 self._back("总览")
@@ -727,6 +932,8 @@ class Wardrobe:
         """不管停在编队里头哪一页，退回总览。后面 work.go 关掉它：它以为编队只有一层，里头的要按三回 Esc，它会当成没反应。不在编队里的什么都不做。"""
         if self._page():
             self._back("总览")
+            if self._using() is False:              # 看别的队看到一半停的：不退干净，关编队的时候游戏要问一句，谁都不会答
+                self._quit()
 
     def _id(self, name):
         if self.know.data is None:

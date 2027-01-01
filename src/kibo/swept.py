@@ -10,10 +10,11 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import lru_cache, wraps
 from hashlib import sha1
@@ -24,7 +25,7 @@ from threading import Lock
 import numpy as np
 
 from apmap.bsm.render import METERS_PER_PIXEL
-from src.kibo import account, caves, game_data, no_go, place_text, snap, susu
+from src.kibo import account, caves, game_data, no_go, place_text, scan_range, snap, susu
 from src.kibo.game_data import MAP_PX, NODATA, UNIT_M, WATER
 from src.kibo.records import BEIJING
 
@@ -72,7 +73,9 @@ class Rule:
         return "、".join(parts)
 
 
-RULE = Rule()            # 100 米的球：实机画面上浮标写的米数最远读到 98（2026-12-22 四趟）。换判据只改这里
+def rule_now():
+    """现在按什么算扫到。多少米听 scan_range 的：100 米的球，实机画面上浮标写的米数最远读到 98（2026-12-22 四趟）。换判据只改这里。"""
+    return Rule(ball=scan_range.metres())
 
 
 def _inside(outline, scale, n):
@@ -204,13 +207,13 @@ class Book:
     """一张图、一个游戏日的结果：state 每格一个状态，seen 每个登记点一个状态，runs 记着用到了哪几趟、各到第几秒。
     changes 每变一次加一，界面靠它决定要不要重画。"""
 
-    carried = False           # 是从旧点位表、旧地形数据的存档换算来的，还没按新的存过
+    carried = False           # 是从旧点位表、旧地形数据、更小的扫描范围的存档换算来的，还没按新的存过
 
     def __init__(self, region, day, cells=None, spots=None, rule=None):
         self.region, self.day = region, day
         self.cells = cells_for(region) if cells is None else cells
         self.spots = spots_for(region) if spots is None else spots
-        self.rule = RULE if rule is None else rule
+        self.rule = rule_now() if rule is None else rule
         self.state = np.where(np.isfinite(self.cells.lo), MISSED, NONE).astype(np.uint8)
         self.seen = np.where(np.isfinite(self.spots.base), MISSED, NONE).astype(np.uint8)
         self.runs, self.changes = {}, 0
@@ -336,8 +339,11 @@ def reading(row):
 
 def rows(path, more=b""):
     """跑图记录里跟定位有关的行，写着 more 的也要。正在写的那趟也能读：一次读完就放手，没写完的半行不算。"""
-    for line in Path(path).read_bytes().split(b"\n")[:-1]:
-        if b'"located_fix"' in line or b'"ground_bound"' in line or more and more in line:
+    # 仍然一次取完、马上关文件。逐行看这份快照，不同时留着整份和拆好的所有行。
+    for line in io.BytesIO(Path(path).read_bytes()):
+        if not line.endswith(b"\n"):
+            break
+        if b'"located_fix"' in line or b'"ground_bound"' in line or more and line.find(more, 0, -1) >= 0:
             try:
                 row = json.loads(line)
             except ValueError:
@@ -413,7 +419,7 @@ class Tracker:
             for key, book in list(self.books.items()):
                 if self._kept.get(key) == book.changes:
                     continue
-                have = load(*key, self.root)
+                have = load(*key, self.root, book.rule)          # 记到一半改了范围的，也照这一本开头的算
                 with self._lock:
                     if have is not None:
                         book.merge(have)
@@ -449,8 +455,8 @@ def _forget():
 
 
 def alike(a, b):
-    """两本是不是照同一套地形、登记点记的。不是就合不起来。"""
-    return a.cells.version == b.cells.version and a.spots.digest == b.spots.digest
+    """两本是不是照同一套地形、登记点、同一个扫描范围记的。不是就合不起来。"""
+    return a.cells.version == b.cells.version and a.spots.digest == b.spots.digest and a.rule == b.rule
 
 
 def set_live(tracker):
@@ -489,10 +495,22 @@ def live():
         return _live
 
 
+def _rule_of(log, now=None):
+    """这一趟按什么算扫到：那时候的扫描范围和现在的，听小的。游戏刚改大的那天，改以前飞的照旧；自己填大了又改回来的，不留多算的。
+    now：照这个算，不给就是现在的。补算到一半范围又改了的，也要照那一本开头的。"""
+    try:
+        with open(log, "rb") as stream:
+            own = _number(json.loads(stream.readline()).get("scan_m"))
+    except (OSError, ValueError, AttributeError):
+        own = None
+    now = now or rule_now()
+    return now if math.isinf(now.ball) else replace(now, ball=min(now.ball, own or float(scan_range.LOW_M)))
+
+
 def rebuild_run(folder, rule=None, until=None, since=-1.):
     """从一趟的 log.jsonl 重建，返回 {(游戏日, 图): Book}。since、until：只算第几秒以后、到第几秒。"""
     folder = Path(folder)
-    tracker = Tracker(folder.name, rule=rule, resume=False)
+    tracker = Tracker(folder.name, rule=rule or _rule_of(folder / "log.jsonl"), resume=False)
     for row in rows(folder / "log.jsonl"):
         t = _number(row.get("t")) or 0.
         if until is not None and t > until:
@@ -545,14 +563,26 @@ def runs_of(day, runs=None):
 
 # ---- 存取：每天每张图一个文件，几 KB ----
 
-def _file(day, region, root):
-    return Path(ROOT if root is None else root) / f"{day}-{region}.npz"
+def _file(day, region, root, rule=None):
+    """存在哪。扫描范围改过的，每种范围各存一份（后面多一截 .r300），改来改去谁也不盖掉谁；100 米的名字和以前一样。"""
+    ball = (rule or rule_now()).ball
+    return Path(ROOT if root is None else root) / (f"{day}-{region}.npz" + ("" if math.isinf(ball) or ball == scan_range.LOW_M else f".r{ball:.0f}"))
+
+
+def _others(day, region, root, rule):
+    """这一天这张图，照别的范围存着的几份：[(多少米, 文件)]，小的在前。"""
+    mine, name, found = _file(day, region, root, rule), f"{day}-{region}.npz", []
+    for path in mine.parent.glob(f"{name}*"):
+        reach = re.fullmatch(r"(?:\.r(\d+))?", path.name[len(name):])
+        if reach and path != mine:
+            found.append((float(reach[1] or scan_range.LOW_M), path))
+    return sorted(found)
 
 
 def kept(root=None):
     """存着档的每一天每张图：{(游戏日, 图)}。只看文件名。"""
     try:
-        return {(path.stem[:10], path.stem[11:]) for path in Path(ROOT if root is None else root).glob("[0-9]*-*.npz") if path.stem[10:11] == "-"}
+        return {(path.name[:10], path.name[11:].partition(".")[0]) for path in Path(ROOT if root is None else root).glob("[0-9]*-*.npz*") if path.name[10:11] == "-"}
     except OSError:
         return set()
 
@@ -566,7 +596,7 @@ def _tag(book):
 
 def save(book, root=None):
     """存一天一张图的结果，返回文件路径。先写临时文件再换名，断电也不会留下半个。"""
-    path = _file(book.day, book.region, root)
+    path = _file(book.day, book.region, root, book.rule)
     path.parent.mkdir(parents=True, exist_ok=True)
     meta = json.dumps(dict(_tag(book), runs=book.runs, wiped=book.wiped), ensure_ascii=False).encode()
     pack = io.BytesIO()
@@ -586,16 +616,44 @@ def save(book, root=None):
         Path(stream.name).unlink(missing_ok=True)
 
 
-def load(day, region, root=None):
-    """读一天的存档。没有、坏了、换过判据的返回 None，由 open_day 从记录重建；点位表、地形数据换过的换算过来。zip 自带校验和，坏一个字节也认得出。"""
+def load(day, region, root=None, rule=None):
+    """读一天的存档，照 rule（不给就是现在的）记的那份。没有、坏了的返回 None，由 open_day 从记录重建。
+    照更小的范围看过的，照现在的也算看过，并进来；照更大的不算，只认他在那时清空过。只有改过扫描范围的人才会有别的几份。"""
+    rule = rule or rule_now()
+    own, others = _file(day, region, root, rule), _others(day, region, root, rule)
+    book = _read(own, day, region, rule)
+    parts = [(reach, part) for reach, path in others if (part := _read(path, day, region, replace(rule, ball=reach))) is not None]
+    less, wiped = [part for reach, part in parts if reach < rule.ball], {}
+    for _, part in parts:
+        for name, t in part.wiped.items():
+            wiped[name] = max(wiped.get(name, -1.), t)
+    if book is None:
+        if not less and not wiped:
+            return None
+        book = Book(region, day, rule=rule)
+        book.carried = True
+        if less and not own.exists():            # 自己那份坏了的，几趟都从记录重算。照更大的范围飞过的那几趟，小的那份里截短了，也要重算
+            longer = {name for reach, part in parts if reach > rule.ball for name in part.runs}
+            book.runs = {name: t for name, t in less[-1].runs.items() if name not in longer}
+    runs = dict(book.runs)
+    for part in less:
+        book.merge(part)
+    book.runs = runs                             # 照更小的范围算过的那几趟，照现在的还没算：有自己那份的，留给 open_day 去补
+    for name, t in wiped.items():
+        book.wiped[name], book.runs[name] = max(book.wiped.get(name, -1.), t), max(book.runs.get(name, -1.), t)
+    return book
+
+
+def _read(path, day, region, rule):
+    """一个存档文件。没有、坏了、不是照 rule 记的返回 None；点位表、地形数据换过的换算过来。zip 自带校验和，坏一个字节也认得出。"""
     try:
-        with np.load(io.BytesIO(_file(day, region, root).read_bytes()), allow_pickle=False) as pack:
+        with np.load(io.BytesIO(path.read_bytes()), allow_pickle=False) as pack:
             meta, state, seen = json.loads(pack["meta"].tobytes()), pack["state"], pack["seen"]
             runs, wiped = ({str(name): float(t) for name, t in part.items()} for part in (meta.pop("runs"), meta.pop("wiped", {})))
             ids = pack["ids"].tolist() if "ids" in pack.files else None
     except (OSError, ValueError, KeyError, EOFError, TypeError, AttributeError, RuntimeError, zipfile.BadZipFile, zlib.error):
         return None                              # RuntimeError：坏在文件头的标志位上，会被当成加了密、压法不认识
-    book = Book(region, day)
+    book = Book(region, day, rule=rule)
     book.wiped, tag = wiped, _tag(book)
     if ({**meta, "ground": "", "spots": ""} != {**tag, "ground": "", "spots": ""} or state.dtype != np.uint8 or seen.dtype != np.uint8
             or state.shape != book.state.shape or max(state.max(), seen.max(initial=0)) > SURE):
@@ -651,7 +709,7 @@ def open_day(day, region, root=None, runs=None):
         stale = book.carried
     for folder, last in runs_of(day, runs):
         if last > book.runs.get(folder.name, -1.) + 1.:
-            part = rebuild_run(folder, since=book.wiped.get(folder.name, -1.)).get((day, region))
+            part = rebuild_run(folder, _rule_of(folder / "log.jsonl", book.rule), since=book.wiped.get(folder.name, -1.)).get((day, region))
             if part is not None:
                 book.merge(part)
             book.runs[folder.name], stale = last, True
@@ -673,6 +731,8 @@ def wipe(day, region, root=None, runs=None):
     if tracker is not None:
         tracker.wipe((day, region), book.runs)
     save(book, root)
+    for _, path in _others(day, region, root, book.rule):       # 照别的范围记的几份也一起清掉，不然改一下范围又冒出来
+        path.unlink(missing_ok=True)
     return book
 
 

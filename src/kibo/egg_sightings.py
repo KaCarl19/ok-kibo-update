@@ -5,27 +5,32 @@
 import json
 import logging
 import math
-import os
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 from types import SimpleNamespace
 
+from apmap.bsm.fsutil import replace
 from src.kibo import boss_territory, game_data, no_go, side_way
+from src.kibo.json_file import replace_json
 from src.kibo.records import BEIJING
 from src.kibo.swept import started
 
 ROOT = Path(__file__).resolve().parents[2]
 FILE, TERRITORY = ROOT / "user_data" / "eggs.json", ROOT / "user_data" / "boss_territory.json"
 SHIPPED = ROOT / "assets" / "nests.json"          # 随包的：软件去不了哪几个巢、为什么（tools/build_nest_shut.py）
-HAS, NONE, TAKEN, UNKNOWN = "有", "没有", "捡了", "不知道"
+HAS, NONE, TAKEN, UNKNOWN, DUE = "有", "没有", "捡了", "不知道", "该有了"          # DUE 只有固定蛋点有：上回空了到现在已经够 70 小时
 FIT_M = 6.                   # 图标上的米数和算出来的差不到这么多，才算对得上
 SURE = 3                     # 只对得上这一个巢的读数，至少几个才说有蛋。真有蛋的 12-22 最少 10 个，没蛋的都是 0 个
 NEAR_M, LOOKS = 60., 8       # 离得这么近看过至少这么多拍，还没对上，才说没有
-AGAIN = timedelta(hours=70)  # 固定蛋点捡过以后多久再有（资料里推出来的，没有实机核对）
+AGAIN = timedelta(hours=70)  # 固定蛋点捡过以后多久再有。跑图记录对得上：捡走 36 小时后还没有，73 小时后又有了
+ROUND, SINCE = timedelta(days=3), datetime(2026, 12, 22, 4, tzinfo=BEIJING)          # 随机蛋巢每 3 天凌晨 4 点换一批，其中一回是这一天
 logger = logging.getLogger(__name__)
+_book = RLock()
 
 
 @dataclass(frozen=True)
@@ -49,10 +54,41 @@ def now():
     return datetime.now(BEIJING)
 
 
-def week_of(when):
-    """随机蛋巢每周三凌晨 4 点换一批（资料里推出来的）。返回这一轮从什么时候开始。"""
-    day = (when - timedelta(hours=4)).date()
-    return datetime(day.year, day.month, day.day, 4, tzinfo=BEIJING) - timedelta(days=(day.weekday() - 2) % 7)
+def round_of(when):
+    """随机蛋巢每 3 天凌晨 4 点换一批，两张图同一天。返回这一批从什么时候开始。
+    旧约定是每周三：当成了星期三 4 点。12-30 照 37 趟记录对过：12-23 星期三过了 4 点没换，换在 12-25，再换在 12-28 前后。"""
+    return SINCE + (when - SINCE) // ROUND * ROUND
+
+
+def next_at(nest, when=None):
+    """这个巢下一回几时有蛋、换蛋。固定蛋点还有蛋、没看过的说不出来，是 None。"""
+    if nest.fixed:
+        return nest.at + AGAIN if nest.at is not None and nest.state in (TAKEN, NONE) else None
+    return round_of(when or now()) + ROUND
+
+
+def next_day(when=None):
+    """下一批几时来，写给人看的。最多隔三天，写哪一天比写「3 天后」清楚。"""
+    at = round_of(when or now()) + ROUND
+    return f"{at.month} 月 {at.day} 日凌晨 4 点"
+
+
+def turns(when=None):
+    """过一会儿就会变的那一部分：现在是哪一批，有几处过了 70 小时。界面攒着的，这个变了就要重新问。只看记着的，不读地形。"""
+    when = when or now()
+    return round_of(when), bisect_right(_ends(_stamp()), when)
+
+
+def _stamp():
+    try:
+        return FILE, FILE.stat().st_mtime_ns
+    except OSError:
+        return FILE, None
+
+
+@lru_cache(maxsize=1)
+def _ends(_which):
+    return sorted(datetime.fromisoformat(at) + AGAIN for rows in _load().values() for state, at in rows.values() if state in (TAKEN, NONE))
 
 
 def _map(region):
@@ -93,7 +129,7 @@ def _shut(region, data, nests):
     learned = boss_territory.load(TERRITORY)
     near = {int(nest): "在首领的领地里" for nest, bosses in table[region]["bosses"].items()
             if any(metres <= boss_territory.radius(learned, region, (x, y)) for x, y, metres in bosses)}
-    zones, sides, banned = no_go.zones(region, data.scale, True), side_way.sides(region, data.version), {}
+    zones, sides, banned = no_go.zones(region, data.scale, True, True), side_way.sides(region, data.version), {}
     for row in nests:
         nest, at = row["id"], data.pixel(row["x"], row["z"])
         way = sides[nest].path(SimpleNamespace(x=at[0], y=at[1]), data.scale) if nest in sides else ()          # 从旁边进的，飞进去的那条线也不许碰着
@@ -104,47 +140,78 @@ def _shut(region, data, nests):
     return {int(nest): why for nest, why in table[region]["shut"].items() if int(nest) not in sides} | near | banned          # 几样都占的，说哪一样和 closed 一样
 
 
-def _load():
+def _load(*, writing=False):
+    """writing：读出来要接着记的。一时读不到的照样抛 OSError，不能拿一份空账盖掉旧的；坏了的改名留着，从头记。"""
     try:
-        kept = json.loads(FILE.read_text(encoding="utf-8"))
-        return kept if isinstance(kept, dict) else {}
-    except (OSError, ValueError):
+        with _book:
+            kept = json.loads(FILE.read_text(encoding="utf-8"))
+        for _state, when in (row for rows in kept.values() for row in rows.values()):
+            datetime.fromisoformat(when)
+        return kept
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        if writing:
+            raise
+        return {}
+    except (ValueError, TypeError, AttributeError):        # 蓝屏、断电以后常是一份全是零的
+        if writing:
+            aside = FILE.with_name(f"{FILE.stem}.bad_{now():%Y%m%d_%H%M%S}.json")
+            logger.warning("哪些蛋巢有蛋的记录坏了，改名留着，从头记：%s", aside.name)
+            replace(FILE, aside)
         return {}
 
 
 def _keep(region, news):
-    """记下 {巢: (有没有, 什么时候看的)}。比手上旧的不收。"""
-    kept = _load()
-    mine = kept.setdefault(region, {})
-    for nest, (state, when) in news.items():
-        if str(nest) not in mine or mine[str(nest)][1] < when.isoformat():
-            mine[str(nest)] = [state, when.isoformat()]
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    fresh = FILE.with_suffix(".tmp")
-    fresh.write_text(json.dumps(kept, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(fresh, FILE)
+    """记下 {巢: (有没有, 什么时候看的)}。比手上旧的不收。固定蛋点空着、又看了一眼还是空的，照第一回算：70 小时从那时候数起。"""
+    found = _map(region) if any(state == NONE for state, _ in news.values()) else None
+    fixed = {n["id"] for n in found[1] if "固定" in n["name"]} if found else ()
+    with _book:                              # 补算和正在捡的要从同一份最新的账上接着记
+        kept = _load(writing=True)
+        mine = kept.setdefault(region, {})
+        for nest, (state, when) in news.items():
+            old = mine.get(str(nest))
+            if old and state == NONE and old[0] in (TAKEN, NONE) and nest in fixed and when - datetime.fromisoformat(old[1]) < AGAIN:
+                continue
+            if old is None or old[1] < when.isoformat():
+                mine[str(nest)] = [state, when.isoformat()]
+        FILE.parent.mkdir(parents=True, exist_ok=True)
+        replace_json(FILE, kept, indent=1)
 
 
 def update(run):
     """看完一趟跑图的记录，把认出来的记下来。返回 {图: (几个有蛋, 几个没有)}；没有记录、没有本机资料就是空的。"""
     run, begun = Path(run), started(Path(run).name)
+    looks, region, done = defaultdict(list), None, set()
     try:
-        rows = [json.loads(line) for line in (run / "log.jsonl").read_bytes().split(b"\n")[:-1]
-                if b'"nest_at"' in line or b'"exact_z"' in line or b'"egg_done"' in line]
+        # 挂一夜的记录很长，只留后面要用的几项。读完以前不记账，末尾还没写完的半行不算。
+        with (run / "log.jsonl").open("rb") as lines:
+            for line in lines:
+                if not line.endswith(b"\n"):
+                    break
+                if b'"nest_at"' not in line and b'"exact_z"' not in line and b'"egg_done"' not in line:
+                    continue
+                row = json.loads(line)
+                if "egg_done" in row:
+                    done.add(row["egg_done"])             # 这趟自己去捡过的，捡的时候就记下了
+                if "nest_at" in row:
+                    looks[region].append((row["t"], *row["nest_at"], row["nest_guess"][0], row["nest"].get("eggs", ())))
+                elif row.get("located_fix") and None not in (row.get("x"), row.get("y"), row.get("exact_z")):
+                    region = row["region"]
+                    looks[region].append((row["t"], row["x"], row["y"], row["exact_z"], None))
     except (OSError, ValueError):
         return {}
-    looks, region = defaultdict(list), None
-    for row in rows:
-        if "nest_at" in row:
-            looks[region].append((row["t"], *row["nest_at"], row["nest_guess"][0], row["nest"].get("eggs", ())))
-        elif row.get("located_fix") and None not in (row.get("x"), row.get("y"), row.get("exact_z")):
-            region = row["region"]
-            looks[region].append((row["t"], row["x"], row["y"], row["exact_z"], None))
-    told, done = {}, {row.get("egg_done") for row in rows}              # 这趟自己去捡过的，捡的时候就记下了
+    told = {}
     for region, seen in looks.items():
         if region is None or begun is None or (known := _map(region)) is None:
             continue
-        news = {nest: said for nest, said in _judge(*known, seen, begun).items() if nest not in done}
+        data, nests = known
+        cut = (round_of(begun + timedelta(seconds=max(look[0] for look in seen))) - begun).total_seconds()        # 跑着的时候换了一批：会换的那些只看换了以后的
+        news, fixed = _judge(data, nests, seen, begun), {one["id"] for one in nests if "固定" in one["name"]}
+        if cut > 0:
+            late = _judge(data, nests, [look for look in seen if look[0] >= cut], begun)
+            news = {nest: said for nest, said in news.items() if nest in fixed} | {nest: said for nest, said in late.items() if nest not in fixed}
+        news = {nest: said for nest, said in news.items() if nest not in done}
         _keep(region, news)
         told[region] = tuple(sum(state == want for state, _ in news.values()) for want in (HAS, NONE))
     return told
@@ -191,7 +258,7 @@ def gone(region, nest, when=None):
 
 
 def known(region, when=None):
-    """这张图每个蛋巢现在有没有蛋。上一轮看到的不算数。"""
+    """这张图每个蛋巢现在有没有蛋。上一批看到的不算数。"""
     found, when = _map(region), when or now()
     if found is None:
         return []
@@ -201,17 +268,23 @@ def known(region, when=None):
         nest = Nest(n["id"], n["name"], *data.pixel(n["x"], n["z"]), n["y"])
         state, at = kept.get(str(nest.id), (UNKNOWN, None))
         at = at and datetime.fromisoformat(at)
-        if at and (at < week_of(when) if not nest.fixed else state != HAS and when - at >= AGAIN):
+        if at and nest.fixed and state != HAS and when - at >= AGAIN:
+            state, at = DUE, at + AGAIN
+        elif at and not nest.fixed and at < round_of(when):
             state, at = UNKNOWN, None
         out.append(Nest(nest.id, nest.name, nest.x, nest.y, nest.height, state, at, shut.get(nest.id, ""), sides.get(nest.id)))
     return out
 
 
 def there(region, when=None):
-    """知道有蛋、还没捡的，软件去不了的也在里面（shut 写着为什么）：大地图上都画，去不了的他可以自己去捡。"""
-    if not _load().get(region):
-        return []                       # 这张图一趟都没记过，不用为它去读地形：新电脑第一次打开，画地图时就会来问，窗口要陪着等数据包展开
-    return [nest for nest in known(region, when) if nest.state == HAS]
+    """知道有蛋、还没捡的，软件去不了的也在里面（shut 写着为什么）：大地图上都画，去不了的他可以自己去捡。
+    固定蛋点空了满 70 小时的也算：不用先飞过去看见，直接去捡。"""
+    return [nest for nest in seen(region, when) if nest.state in (HAS, DUE)]
+
+
+def seen(region, when=None):
+    """同 known。这张图一趟都没记过的是空的，不用为它去读地形：新电脑第一次打开，画地图时就会来问，窗口要陪着等数据包展开。"""
+    return known(region, when) if _load().get(region) else []
 
 
 def todo(region, when=None):

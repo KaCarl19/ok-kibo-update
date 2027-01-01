@@ -12,10 +12,11 @@ asked、ask：to_ask 那几样，开始跑图、接着跑平时都问，asked �
 """
 from __future__ import annotations
 
-from contextlib import suppress
-from dataclasses import dataclass, replace
+from contextlib import contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field, replace
 import json
 import logging
+import os
 from pathlib import Path
 import time
 
@@ -25,21 +26,23 @@ from src.ui.texts import t
 RISK, SOURCE, MAP, FIRST = "我已了解键鼠模拟的封号风险", "路线来源", "整图地图", "从第几段开始"
 FILE, FOLLOW, CLIMB, REFILL = "录制文件", "贴地 30 米（试验）", "地形提前爬升", "跑完后补飞(分钟)"
 REPLAY = "回放我的录制"                 # 「路线来源」里的一个值
+AUTO, LEFT = "自动规划未扫奇波", "只飞今天没看过的"          # 「让软件规划」存的值；真跑的时候借的是整图加这一项，见 planned
+LOOKS = "只去看没看清的"                # 照整图那样飞，可是一段路线都不飞，只飞去看没看清的特殊奇波。只借，见 look_rest
 WHOLE, ON_FOUND, CATCH = "整图全覆盖", "发现后", "记录并去抓"       # 跑整张图；「发现后」这一项，和它里头去抓的那个值
 EGGS, PICKING = "去捡蛋", ("first_r2", "捡蛋")          # 也是「路线来源」里的一个值；第一次用要点头，记在 consent 里
-HUNT, HUNTING, DRESSING = "反复打一种奇波", ("first_r2", "打群落"), ("first_r2", "换编队")    # 同上。单子怎么写见 docs/spec/hunt.md
+HUNT, HUNTING, DRESSING, PICKING_SQUAD = "反复打一种奇波", ("first_r2", "打群落"), ("first_r2", "换编队"), ("first_r2", "换小队")    # 同上。单子怎么写见 docs/spec/hunt.md
 SENDING = "first_r2", "家园派驻"       # 照单子派驻家园，第一次用要点头。和 home/dispatch.FIRST 是同一个，测试会对
 GOTO, EGGS_AFTER = "去一个地方", "跑完顺便捡蛋"
 CHESTS, ON_MIMIC = "去捡宝箱", "碰到宝箱怪"              # 前一个也是「路线来源」的一个值。这几个和跑图任务里同名的一样，测试会对
-MIMIC_CODE = "500602"                  # 宝箱怪是哪种奇波
-MIMICS = {"leave": "不管它", "hit": "打掉", "catch": "抓"}
-CHESTING, HITTING, CATCHING = ("first_r2", "捡宝箱"), ("first_r2", "打宝箱怪"), ("first_r2", "抓宝箱怪")
+MIMICS = {"leave": "不管它", "catch": "特殊的就抓"}
+CHESTING, CATCHING = ("first_r2", "捡宝箱"), ("first_r2", "抓宝箱怪")
 CLEAR, CLEARING = "被奇波缠上先打掉", ("first_r2", "打掉缠上来的奇波")          # 捡蛋、捡宝箱共用。没点过这一条的照旧捡，只是不还手
 BACK = "ChildSession"                  # 截图方式里的一个值：游戏在后台桌面里跑
 PAID = "允许操作氪金内容"              # AI 操控通道的一项设置，这里只会关掉它，绝不打开
 COUNT_S = 5                            # 用我现在的桌面跑，先数这么久，让人把手拿开
 SOON_S = 1.
 FLIP_S = .8                            # 按钮上的字刚换过的这一会儿，点了不算
+FLICK_S = .6                           # 暂停键离上一下不到这么久的，算同一下
 RESTORE = Path("user_data") / "runs" / "restore_map.json"      # 借用着跑图的设置没还。软件中途没了，下次打开照它还回去
 before_start = []                      # 窗口登记进来，开始之前逐个叫一声：锁上「调整界面」这类事
 logger = logging.getLogger(__name__)
@@ -55,9 +58,15 @@ class _Run:
     ticket: tuple = ()                 # 数完要带上的凭证
     daily: tuple = ()                  # 最近开始的那一趟是从「每天刷新」开始的：(做哪张图, 勾着的几样…)
     again: tuple = ()                  # 那一趟是「再跑一遍」「再去看看」：要跑的 (图, 从第几段)…，捡宝箱的是要去的图
+    tapped: float = float("-inf")      # 暂停键上一下是什么时候按的
+    later: bool = False                # 按过暂停键，可任务还排着队等游戏打开：轮到它就停
     opening: bool = False              # 正在叫框架开始：第一次运行的说明框可能还开着，等他点
     lent: dict | None = None           # 借用着的设置：{键: (原来的, 借成的)}
     timer: object = None               # 数数、等着还的时候才走。一直是同一个，不在它自己的回调里销毁
+    nobody: bool = False               # 最近那次停止不是人点的：暂停着半小时没人理，软件自己停的
+    backed_out: float | None = None    # 最近一次数着秒的时候点了「算了」，或者点停止的时候打奇波那一趟本来就在收尾。只有挂机单子看它
+    also: dict = field(default_factory=dict)        # 挂机单子开始的那一趟另外借的设置
+    auto: bool = False                 # 正在开始的这一趟是单子自己开的，不是他点的
 
 
 _run = _Run()
@@ -87,8 +96,9 @@ def stop_all(at_once: bool = False, why: str = "") -> list:
 
     反复打奇波的那一趟，头一下先让它收尾：停手，把世界等级调回去，再自己结束，十几秒到一两分钟。正在收尾时再叫一次，才马上放手。at_once：不等它收尾。
     why：不是人点的，是为什么停，写进它的总结里；空着就是人点的。"""
-    before, _run.stopped_at = _run.stopped_at, _now()
+    before, _run.stopped_at, _run.nobody = _run.stopped_at, _now(), False
     twice = before is not None and _run.stopped_at - before < SOON_S             # 连点了两下、停止键按着没松，算同一下
+    _run.later = False
     cancel_count()
     from ok import og
     from ok.ui.qt.tasks.tasks_page import stop_task
@@ -116,9 +126,12 @@ def stop_all(at_once: bool = False, why: str = "") -> list:
 
 
 def press_stop(let_go: bool = False) -> None:
-    """按钮上的停止。let_go：上面写的是「马上放手」。写着「停止」、点下去那一刻它正好自己开始收尾的，本来就在停了，不能当成马上放手。"""
+    """按钮上的停止。let_go：上面写的是「马上放手」。写着「停止」、点下去那一刻它正好自己开始收尾的，本来就在停了，不能当成马上放手。
+    只是要记一笔：正做着挂机单子的，是单子叫它收尾好去做下一样，不记的话他点了停止，单子照样往下做。"""
     if let_go or not closing_hunt():
         stop_all(at_once=let_go)
+    else:
+        _run.backed_out = _now()
 
 
 def _close_hunt(task, twice: bool, why: str = "") -> bool:
@@ -161,10 +174,25 @@ def stopped_at():
     return _run.stopped_at
 
 
+def nobody_came() -> None:
+    """刚才那次停止不是人点的：暂停太久没人理，软件自己停的。停完马上叫。"""
+    _run.nobody = True
+
+
+def backed_out():
+    """最近一次数着秒的时候反悔、正收着尾又点了停止的时刻。挂机单子当他叫停了，不能当成没开始成、接着做下一样。"""
+    return _run.backed_out
+
+
+def nobody() -> bool:
+    """最近那次停止是不是软件自己停的，挂机单子要分清。"""
+    return _run.nobody
+
+
 def heard(stop):
     """包住框架自己的停止。旧任务页上的按钮不经过 stop_all，不记下时刻，状态机只看到任务没了，会说成出了事。"""
     def stop_task(task) -> None:
-        _run.stopped_at = _now()
+        _run.stopped_at, _run.nobody = _now(), False
         stop(task)
     stop_task._kibo_heard = True
     return stop_task
@@ -227,8 +255,7 @@ def _refusal(task) -> str:
         return "owner"
     if _going(task):
         return "busy"
-    card = getattr(getattr(getattr(og, "main_window", None), "about_tab", None), "update_card", None)
-    if getattr(card, "_busy", False) is True and card.check_progress.isHidden():        # 正在下载新版本，好了软件自己就重开：跑到一半会被掐断
+    if updating():
         return "update"
     if task.config.get(RISK) is not True:
         return "risk"
@@ -237,6 +264,22 @@ def _refusal(task) -> str:
     if og.device_manager.uses_child_session():
         return ""
     return "hotkey" if not (key and getattr(bar, "_kibo_hotkey_ok", True)) else "admin" if _outranked(og.device_manager) else ""
+
+
+def updating() -> bool:
+    """正在下载新版本，好了软件自己就重开：跑到一半会被掐断。"""
+    from ok import og
+    card = getattr(getattr(getattr(og, "main_window", None), "about_tab", None), "update_card", None)
+    return getattr(card, "_busy", False) is True and bool(card.check_progress.isHidden())
+
+
+def release_keys() -> None:
+    """软件要退了，把手上可能还按着的键都松开。任务线程卡住的，轮不到它自己松。只松不按。"""
+    task = _task()
+    if task is None or getattr(task, "_child", None) is not None or not callable(getattr(task, "_force_release", None)):
+        return                                                 # 在后台跑的由助手松，没有消息它两秒就自己松了
+    for key in {*getattr(task, "__dict__", {}).get("_pressed", ()), task.config.get("前进键", "w")}:
+        task._force_release(key)
 
 
 def _outranked(manager) -> bool:
@@ -297,7 +340,7 @@ def _take_back(*tickets) -> None:
 
 
 def _tickets(task) -> dict:
-    """写在任务上、还没取走的凭证：路上抓特殊奇波的，抓宝箱怪的。"""
+    """写在任务上、还没取走的凭证：路上抓特殊奇波的，只抓特殊宝箱怪的。"""
     return {name: left for name in ("cards", "chest_cards") if isinstance(left := getattr(task, name, None), str) and left}
 
 
@@ -323,12 +366,56 @@ def start_run(window=None, ticket=None, asked: bool = False) -> str:
     if not asked and _unsettled():
         _take_back(ticket)
         return "tested"
-    return "cards" if _unasked(ticket) else _start(window, 1, ticket=ticket or "")
+    return "cards" if _unasked(ticket) else _start(window, 1, planned(), ticket=ticket or "")
+
+
+def planned() -> dict | None:
+    """选的是「让软件规划」：照整图那样飞，飞的是今天还没看过的、现排的那几段。只借这一趟，他选的不动。别的路线是 None。"""
+    return {SOURCE: WHOLE, LEFT: True} if (getattr(_task(), "config", None) or {}).get(SOURCE) == AUTO else None      # 软件还没准备好时没有任务
 
 
 def fly_map(name: str, seg: int = 1, window=None) -> str:
     """跑指定的一张图（或「两图都跑」），从第 seg 段起。给 AI 通道用：只借这一趟，用户平时选的路线不动。"""
     return _start(window, seg, {SOURCE: "整图全覆盖", MAP: name})
+
+
+def fly_maps(name: str, regions=(), seg: int = 1, window=None, ticket: str = "") -> str:
+    """跑「整图地图」里的这一项，从头跑。给挂机单子用。regions 是停在半路、还剩的那几张（代号，按先后），头一张从第 seg 段接着。只借这一趟。
+    ticket：整张单子点过用卡的头，这一趟拿到的凭证。空的只记不抓。"""
+    from src.kibo.run_index import BOTH, MAPS
+    name = name if not regions else BOTH if len(regions) > 1 else MAPS[regions[0]]
+    return _start(window, seg, {SOURCE: WHOLE, MAP: name}, ticket=ticket, order=tuple(regions) if len(regions) > 1 else ())
+
+
+def look_rest(regions, window=None, ticket=None, asked: bool = False) -> str:
+    """只飞去看 regions 这几张图上没看清的特殊奇波，看完就停。给停在「回头看」那一步的接着做：那一步没有第几段，resume_run 接不上，只会从最后一段重飞。"""
+    from src.kibo.run_index import BOTH, MAPS
+    if not asked and _unsettled(own=False):                    # 路线是借好的，和捡蛋、去一处一样
+        _take_back(ticket)
+        return "tested"
+    if _unasked(ticket):
+        return "cards"
+    return _start(window, 1, {SOURCE: WHOLE, MAP: BOTH if len(regions) > 1 else MAPS[regions[0]], LOOKS: True, REFILL: 0}, ticket=ticket or "")
+
+
+def refusal() -> str:
+    """现在为什么开始不了，编号见文件开头。能开始是空串。"""
+    return _refusal(_task())
+
+
+def hunting():
+    """正在打的那一趟的流程（hunt_loop.HuntLoop），没在打是 None。"""
+    return getattr(_task(), "hunt", None)
+
+
+@contextmanager
+def lending(also: dict, auto: bool):
+    """挂机单子开始一样时包在这里面：另外多借 also 这几项设置；auto 是到点、接着做自己开的，不算他亲手点的，号被退出来以后不替他登回去（kicked.not_him）。"""
+    _run.also, _run.auto = also, auto
+    try:
+        yield
+    finally:
+        _run.also, _run.auto = {}, False
 
 
 def fly_line(path, window=None, ask: bool = False) -> str:
@@ -348,7 +435,7 @@ def offers_clear() -> bool:
 
 
 def fights() -> bool:
-    """玩的这个服，软件会不会动手打。打群落没放开的外服一律不会：捡东西被缠上不还手，碰到宝箱怪只跑开。国服照他自己选的。"""
+    """玩的这个服，软件会不会动手打。打群落没放开的外服一律不会：捡东西被缠上不还手。国服照他自己选的。宝箱怪在哪个服都不打。"""
     from src.kibo import servers
     from src.kibo.game_launcher import playing
     return servers.gate(playing() or servers.CN, servers.HUNT) == servers.OPEN
@@ -384,7 +471,25 @@ def doubt(job: str) -> tuple:
     from src.kibo import server_trial, servers
     from src.kibo.game_launcher import playing
     lang = playing()
-    return (t(f"new.done_{job}", who=servers.NAMES[lang]), lang) if lang in servers.NAMES and server_trial.pending(lang, job) else ()
+    if lang not in servers.NAMES or not server_trial.pending(lang, job):
+        return ()
+    return t("new.half_hunt" if server_trial.halfway(lang, job) else f"new.done_{job}", who=servers.NAMES[lang], owed=owed_level() if job == servers.HUNT else ""), lang
+
+
+def owed_level() -> str:
+    """反复打奇波换过世界等级、账上还没换回去的：原来是哪一档、自己在哪里换回来，一句话。没有的是空串。
+    外服先试的那一圈要是半路停了，等级还低着；他说没做对，这一样就关着，软件不会再替他换回去，只有这里说得出原来是哪一档。"""
+    from src.kibo import hunt_loop
+    from src.kibo.place_text import MAPS
+    from src.tasks import hunt_hands
+    rows = "，".join(t("new.owed_one", map=MAPS[region], tier=hunt_loop.TIERS[level - 1]) for region, level in hunt_loop.owed(hunt_hands.STATE).items() if region in MAPS)
+    return t("new.owed", rows=rows) if rows else ""
+
+
+def no_hunt(lang: str, server: str) -> str:
+    """这个外服现在为什么不能反复打奇波：还没做好；他说过没做对、先关着的，连同世界等级还没换回去的那一句。server 是给他看的叫法。"""
+    from src.kibo import server_trial, servers
+    return t("daily.wrong", server=server) + owed_level() if server_trial.wrong(lang, servers.HUNT) else t("hunt.abroad", server=server)
 
 
 def judged(job: str, ok: bool, lang: str) -> bool:
@@ -395,6 +500,13 @@ def judged(job: str, ok: bool, lang: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def untried(job: str) -> bool:
+    """现在玩的服，这一样还得先试一个。"""
+    from src.kibo import server_trial
+    from src.kibo.game_launcher import playing
+    return server_trial.left(playing(), job) == 1
 
 
 def newcomer(job: str) -> tuple:
@@ -421,7 +533,7 @@ def new_words(job: str) -> str:
     lang = playing()
     name = {servers.EGG: game_settings.EGGS, servers.CHEST: game_settings.CHEST, servers.HUNT: game_settings.HUNT}[job]
     return t("new.ask", who=servers.NAMES[lang] + servers.JOBS[job] + t("new.again") * consent.given("new_server", f"{lang}:{job}"), keys=game_settings.keys_of(name), once=t(f"new.once_{job}"),
-             calm="" if job == servers.HUNT or fights() else t("new.calm"))
+             calm=t("new.tier") + t("new.simple") * ((lang, job) in servers.READS) if job == servers.HUNT else "" if fights() else t("new.calm"))
 
 
 def fetch_eggs(name: str, window=None, ask: bool = False) -> str:
@@ -464,20 +576,25 @@ def order_of(press) -> tuple:
     return name, tuple(one for one in more if isinstance(one, str)), tuple(one for one in more if not isinstance(one, str)) or press.do == "look_again"
 
 
+def rare_on() -> bool:
+    """「特殊的就抓」给不给选：捡宝箱开通了，两道门都开了，玩的又是国服。不给的时候哪里都不提。"""
+    from src.kibo import chest_book, servers
+    from src.kibo.game_launcher import playing
+    return chest_book.READY and chest_book.can_catch() and (playing() or servers.CN) == servers.CN
+
+
 def mimic() -> str:
-    """碰到宝箱怪真按哪样办，MIMICS 里的。没点过头、点过又收回的，当「不管它」。"""
-    from src.kibo import chest_book, consent
-    if not chest_book.HIT_OR_CATCH or not fights():
-        return "leave"
+    """碰到宝箱怪真按哪样办，MIMICS 里的。没点过头、点过又收回的，以前存着的「打掉」「抓」，都当「不管它」。"""
+    from src.kibo import consent
     picked = (getattr(_task(), "config", None) or {}).get(ON_MIMIC)
-    key = next((key for key, value in MIMICS.items() if value == picked), "leave")
-    return key if key == "leave" or consent.given(*(HITTING if key == "hit" else CATCHING)) else "leave"
+    return "catch" if picked == MIMICS["catch"] and rare_on() and consent.given(*CATCHING) else "leave"
 
 
 def day_ahead(name: str, want, again=False) -> tuple:
     """照这一刻的账：(这一趟做什么, 开始以前还要问本人哪几样)。一样都不剩、现在做不了，是 (None, ())。again：跑完了的从头再跑，没看清的宝箱也再去；
     再跑到一半停过的，写明从哪几段接：((图, 第几段), …)。
-    要问的：first_new_chest、first_new_egg 这个外服还没人试过；first_ok_chest、first_ok_egg 先试的那一个做对了没有；first_chest、first_egg 第一次用先点头；cards_run、cards_chest 每一次都要先看用卡的清单，前一个是路上抓特殊奇波，后一个是抓宝箱怪。
+    要问的：first_new_chest、first_new_egg 这个外服还没人试过；first_ok_chest、first_ok_egg 先试的那一个做对了没有；first_chest、first_egg 第一次用先点头；cards_run、cards_chest 每一次都要先看用卡的清单，前一个是路上抓特殊奇波，后一个是只抓开出来的特殊宝箱怪。
+    两样都要的只问前一个：同一张清单、同样的张数。
     会去读地形：资料正在展开的时候别叫。"""
     from datetime import datetime
     from ok import og
@@ -506,12 +623,12 @@ def day_ahead(name: str, want, again=False) -> tuple:
     low = bool(day.chest or day.egg) or config.get(FOLLOW) is True and config.get(CLIMB) is True         # 捡蛋、捡宝箱的，这一趟会替他把贴地开起来
     catches = catch_skips.READY and config.get(ON_FOUND) == CATCH and low and any(region in safe for region in day.runs)
     fresh = [f"first_{'new' if newcomer(kind) else 'ok'}_{kind}" for kind in day_plan.asks(day, ()) if newcomer(kind) or doubt(kind)]
-    return day, (*fresh, *(f"first_{kind}" for kind in day_plan.asks(day, given)), *(("cards_run",) if catches else ()), *(("cards_chest",) if day.chest and mimic() == "catch" else ()))
+    return day, (*fresh, *(f"first_{kind}" for kind in day_plan.asks(day, given)), *(("cards_run",) if catches else ("cards_chest",) if day.chest and mimic() == "catch" else ()))
 
 
 def do_daily(name: str, want, window=None, ticket=None, again=False, ask: bool = False) -> str:
     """「每天刷新」：照这一刻的账，把勾着的这几样从还剩的地方接着做。name 是做哪张图，want 是 day_plan.ALL 里的几样。只借这一趟的设置。
-    ticket 是看过清单以后拿到的凭证：{"run": 路上抓特殊奇波的, "chest": 抓宝箱怪的}，空串是「这次不抓」，没有那一项就是还没问过。"""
+    ticket 是看过清单以后拿到的凭证：{"run": 路上抓特殊奇波的，捡宝箱的时候也用它, "chest": 路上不抓、只抓开出来的特殊宝箱怪的}，空串是「这次只记不抓」，没有那一项就是还没问过。"""
     from src.kibo import data_pack
     from src.kibo.run_index import BOTH, MAPS
     tickets = ticket or {}
@@ -541,7 +658,7 @@ def hunt(window=None, ask: bool = False, **order) -> str:
     from src.kibo.game_launcher import playing
     from src.tasks import hunt_hands
     if shut("hunt"):
-        raise ValueError(t("hunt.abroad", server=servers.NAMES.get(playing(), "")))
+        raise ValueError(no_hunt(playing(), servers.NAMES.get(playing(), "")))
     if not consent.given(*HUNTING) or newcomer("hunt") or doubt("hunt"):
         return "first"
     if ask and _unsettled(own=False):
@@ -556,7 +673,7 @@ def hunt(window=None, ask: bool = False, **order) -> str:
 
     def write():
         try:
-            return hunt_hands.write_order(**order) if order else hunt_hands.read_order()
+            return hunt_hands.write_order(**order) if order else hunt_hands.read_again()
         except OSError as error:                               # 硬盘满了，或者正被别的程序占着
             raise ValueError(t("hunt.not_kept")) from error
     return _start(window, 1, {SOURCE: HUNT, FOLLOW: True, CLIMB: True, REFILL: 0}, write)
@@ -577,6 +694,74 @@ def pause_run() -> None:
         task.pause()
 
 
+def _opening(task) -> bool:
+    """在后台跑，正在打开游戏、重开游戏：这一段任务不看暂停（KiboRouteTask._prepare_game），进到大世界头一次看才停。自己的桌面上等加载是看的。"""
+    from ok import og
+    return og.device_manager.uses_child_session() and (getattr(task, "_entered", True) is False or "正在重开游戏" in str((task.info or {}).get("跑图状态") or ""))
+
+
+def _in_line(task) -> bool:
+    """点了开始，还没轮到它：在等游戏打开，或者前面还有别的。这时候框架不让暂停。"""
+    from ok import og
+    return waiting(task) or bool(task.enabled) and getattr(og.executor, "current_task", task) is not task
+
+
+def holding() -> bool:
+    """按过暂停键，任务还排着队：轮到它就停。"""
+    return _run.later
+
+
+def _cannot(key: str, **fill) -> str:
+    """停不下来的一句，后面跟着想现在停怎么办。"""
+    from ok import og
+    from src.ui import hotkeys
+    stop = hotkeys.usable(getattr(getattr(og, "main_window", None), "run_bar", None), hotkeys.STOP)
+    return t(key, **fill) + (t("pause.now", key=stop) if stop else t("pause.now_button"))
+
+
+def press_pause() -> str:
+    """按了一下暂停键：在跑就暂停，停着就接着跑。返回要跟他说的一句，照做了、没在跑的是空的。绝不开新的一趟。约定见 docs/spec/hotkeys.md。"""
+    from ok import og
+    from src.ui import hunting
+    from src.ui.window_fixes import TEST_ONLY
+    before, _run.tapped = _run.tapped, _now()
+    executor = getattr(og, "executor", None)
+    if executor is None or _run.tapped - before < FLICK_S:     # 数的是离上一下多久：一直连着点，从头到尾只算一下，不会来回闪
+        return ""
+    if _run.due is not None:                                   # 正在数秒，又按了：不数了
+        return t("pause.count_held" if _back_out() else "pause.count")
+    if getattr(executor, "exclusive_owner", None) is not None:
+        return _cannot("pause.owner")
+    task = _task()
+    if task is None or not (task.enabled or waiting(task)):
+        channel = _task("AIControlTask")
+        if (errand := getattr(channel, "errand", None)) is not None and errand.report is None:
+            return _cannot("pause.errand", name=errand.title)
+        other = next((one for one in list(executor.onetime_tasks) if one.enabled and one is not channel), None)         # 接口开着没人用，不算在做事
+        return _cannot("pause.other", name=other.name) if other is not None else ""
+    if _in_line(task):
+        _run.later = not _run.later
+        _every(200)
+        return _cannot("pause.opening") if _run.later else t("pause.undone")
+    loop = getattr(task, "hunt", None)
+    if closing_hunt():                                         # 这时停手，世界等级就留在低的那一档
+        return t("pause.closing")
+    if loop is not None and hunting.asks(loop):                # 按一下等于替他选了，会选错
+        return t("pause.asking")
+    shrunk = getattr(task, "_child", None) is None and getattr(task, "_frame_paused", None) is not None        # 他把游戏最小化了，框架停的：窗口回来它自己接着跑。这时按，是要它别接着跑
+    if task.paused or getattr(executor, "paused", False) and not shrunk:
+        early = _opening(task)
+        resume_run()
+        return t("pause.undone") if early else ""
+    if any(task.config.get(name) is True for name in TEST_ONLY):
+        return _cannot("pause.measuring")
+    try:
+        pause_run()
+    except Exception:                                          # 正好在这一下跑完了，框架不收
+        logger.exception("按了暂停键，没停成")
+    return _cannot("pause.refused") if not task.paused else _cannot("pause.opening") if _opening(task) else ""
+
+
 def on_hold() -> bool:
     """有一趟暂停着、还没停：点「接着跑」是接着同一趟，不是另开一趟。"""
     from ok import og
@@ -588,6 +773,10 @@ def resume_run(seg: int | None = None, window=None, ticket=None, asked: bool = F
     """接着跑。暂停着就继续，还是同一趟，什么都不再问；停下了就从第 seg 段再开始，只在同一个游戏日里管用。"""
     from ok import og
     task = _task()
+    if _run.later:                                             # 说过轮到它就停，又不停了
+        _run.later = False
+        _take_back(ticket)
+        return ""
     if on_hold():
         _take_back(ticket)
         return "soon" if _run.due is not None else when_ready(lambda: on_hold() and task.unpause())
@@ -620,16 +809,16 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
     """prepare 是开始之前要写下来的，比如打群落的单子。正在跑的那一趟可能就照着它，所以确定能开始了才写。
     late 也是，不过等数完秒真要开始了才写：数秒时反悔的，上一回写的还在，「再去一次」照着它。
     ticket 是本人看过用卡清单、点了头的凭证，写给任务；空的是没人点头，路上只记不抓。
-    day 是「每天刷新」这一趟要做什么（day_plan.Day），chests 是抓宝箱怪的凭证，again 是没看清的宝箱也再去。
+    day 是「每天刷新」这一趟要做什么（day_plan.Day），chests 是只抓特殊宝箱怪的凭证，again 是没看清的宝箱也再去。
     order 是接着跑的时候还剩哪几张图、按什么先后，空的由任务自己排。"""
     from ok import og
     task = _task()
     if refusal := "soon" if just_started() or _run.due is not None else _refusal(task):
         _take_back(ticket, chests)
         return refusal
-    if prepare:
-        prepare()
+    prepared = prepare() if prepare else None
     _run.started_at = _now()
+    borrow, auto = {**(borrow or {}), **_run.also}, _run.auto           # 用自己的桌面要数几秒才真开始，那时候单子早不在这里面了，先记下
 
     def mark():
         _run.daily = (day.map, *day.want) if day else ()
@@ -644,7 +833,7 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
             late()
         from PySide6.QtWidgets import QApplication
         from ok.ui.qt.tasks.tasks_page import start_task
-        from src.kibo import watch
+        from src.kibo import kicked, watch
         for each in before_start:
             try:
                 each()
@@ -657,12 +846,15 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
             _borrow(task, borrow)
         task.went = None                                       # 上一趟说过的话清掉：这一趟要是没等到游戏就停了，别被当成是它的结果
         getattr(task, "info", {}).clear()
+        if borrow.get(SOURCE) == HUNT:
+            task.farm_order = prepared if window is not None else None
         task.cards, task.chest_cards = ticket, chests          # 每一种开始都写：上一回剩下的不能带进这一趟
         task.daily, task.chest_again, task.map_order = day, bool(again), tuple(order)        # 任务一开跑就取走
         mark()
         _run.opening = True
         try:
-            start_task(task, window or QApplication.activeWindow() or getattr(og, "main_window", None))
+            with kicked.not_him() if auto else nullcontext():
+                start_task(task, window or QApplication.activeWindow() or getattr(og, "main_window", None))
         finally:
             _run.opening = False
         take_back_unused()                                     # 说明框里点了取消的
@@ -705,7 +897,7 @@ def press(button, window=None, ticket=None, asked: bool = False):
     """首页大按钮按下去，button 是 View 里那个。不归这里管的返回 None，由窗口自己做。ticket、asked 见文件开头。
 
     点完开始一秒内再点不算，免得连点两下变成开始又停止。停止键不走这里，任何时候都管用。look_again：连没看清的宝箱、跑完了的图也再来一遍。"""
-    if button.do not in ("start_run", "resume_run", "fetch_eggs", "do_daily", "look_again", "stop_all", "cancel_count"):
+    if button.do not in ("start_run", "resume_run", "look_rest", "fetch_eggs", "do_daily", "look_again", "stop_all", "cancel_count"):
         return None
     if button.do in ("do_daily", "look_again"):
         name, want, again = order_of(button)
@@ -715,12 +907,26 @@ def press(button, window=None, ticket=None, asked: bool = False):
         return "soon"
     if button.do == "resume_run":
         return resume_run(button.arg, window, ticket, asked)
+    if button.do == "look_rest":
+        return look_rest(button.arg, window, ticket, asked)
     if button.do == "start_run":
         return start_run(window, ticket, asked)
     if button.do == "fetch_eggs":
         return fetch_eggs(button.arg, window, ask=not asked)
-    press_stop(button.arg is True) if button.do == "stop_all" else cancel_count()
+    if button.do == "stop_all":
+        press_stop(button.arg is True)
+    else:
+        _back_out()
     return ""
+
+
+def _back_out() -> bool:
+    """数着秒的时候反悔了：不开始了，记下来，挂机单子照这个整张停。返回是不是暂停着、数秒要接着跑的：那一趟还在，不算反悔（2026-12-30 审查）。"""
+    held = on_hold()
+    cancel_count()
+    if not held:
+        _run.backed_out = _now()
+    return held
 
 
 # ---- 借用跑图的设置 ----
@@ -729,7 +935,10 @@ def _borrow(task, values) -> None:
     lent = {key: (task.config.get(key), value) for key, value in values.items()}
     try:
         RESTORE.parent.mkdir(parents=True, exist_ok=True)
-        RESTORE.write_text(json.dumps(lent, ensure_ascii=False), encoding="utf-8")
+        with open(RESTORE, "w", encoding="utf-8") as file:         # 蓝屏、断电也要在：不催它落盘，重启以后里面全是空的（2026-12-30 实机）
+            file.write(json.dumps(lent, ensure_ascii=False))
+            file.flush()
+            os.fsync(file.fileno())
     except OSError:
         logger.warning("借用的设置没写下来", exc_info=True)
     _run.lent, _run.cleared = lent, False
@@ -743,20 +952,28 @@ def restore_map() -> None:
     task = _task()
     if task is None:
         return                                                 # 任务还没装好，要还的先留着
-    lent, _run.lent = _run.lent, None
+    lent, _run.lent, written = _run.lent, None, False
     try:
         saved = json.loads(RESTORE.read_text(encoding="utf-8"))
         if "lent" in saved:                                    # 老版本只借地图，写的是这个样子
             saved = {MAP: (saved["mine"], saved["lent"])}
-        lent = lent or {key: (mine, value) for key, (mine, value) in saved.items()}
-        RESTORE.unlink()
+        lent, written = lent or {key: (mine, value) for key, (mine, value) in saved.items()}, True
     except FileNotFoundError:
         pass
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):                    # 写坏了，再读也是坏的
+        logger.warning("借用的设置记录坏了，还不回去，这几项停在上次借用时的样子。请看一眼首页的设置", exc_info=True)
+        written = True
+    except OSError:
         logger.warning("借用的设置读不出来，还不回去", exc_info=True)
     for key, (mine, value) in (lent or {}).items():
         if task.config.get(key) == value:
             task.config[key] = mine
+    for key in (LEFT, LOOKS):                                  # 只有借着的时候才是真。没还成的话，以后每一趟整图都只飞没看过的、一段都不飞，界面上又看不出来
+        if task.config.get(key) is True:
+            task.config[key] = False
+    if written:                                                # 都还好了才撕掉：还到一半软件没了，下次打开接着还
+        with suppress(OSError):
+            RESTORE.unlink()
 
 
 def _tick() -> None:
@@ -769,13 +986,16 @@ def _tick() -> None:
             logger.exception("数完秒没开始成")
             from ok.core.notifications import alert_error
             alert_error(t("hunt.not_kept"))
+    if _run.later and (task := _task()) is not None and not _in_line(task):          # 轮到它了，或者没等到、不跑了
+        _run.later = False
+        pause_run()
     if _run.lent and (task := _task()) is not None:
         flying = bool((task.info or {}).get("进度"))
         _run.cleared = _run.cleared or task.enabled and not flying
         early = _run.lent.keys() == {MAP}                      # 地图任务一起飞就读过了，读过就还；别的飞的时候还会再看，停了才还
         if not _going(task) or early and _run.cleared and task.enabled and flying:
             restore_map()
-    if _run.due is None and not _run.lent:
+    if _run.due is None and not _run.lent and not _run.later:
         _stop_timer()
 
 

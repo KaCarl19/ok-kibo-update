@@ -23,12 +23,14 @@ from ok.ui.qt.kit.feedback import Pill
 from ok.ui.qt.kit.inputs import NumberBox, require_focus_for_wheel
 from ok.ui.qt.kit.layout import FlowLayout
 
-from src.kibo import consent, data_pack, run_index, tested
+from src.kibo import consent, data_pack, run_index, scan_range, tested
+from src.kibo.hotkeys import split
 from src.kibo.plain_words import classify
 from src.kibo.records import BEIJING
-from src.ui import actions, look
+from src.ui import actions, hotkeys, look
 from src.ui.floating import main_window
 from src.ui.panels import Button, Text
+from src.ui.panels.p_range import RangeLine
 from src.ui.panels.p_set import Ask, Line, Setting, choose, find, flip, going, options, put, small, tell
 from src.ui.texts import t
 from src.ui.ui_state import Button as Press, CHOICES, CLEARANCE, FILL, FOLLOW, FULL_ORDER, HILLS, LIFT, MONTH, ROUTES, to_change
@@ -36,6 +38,7 @@ from src.ui.ui_state import Button as Press, CHOICES, CLEARANCE, FILL, FOLLOW, F
 SOURCES = {code: value for value, code in ROUTES.items()}      # default、mine、recorded、auto → 「路线来源」的值
 SOURCE, FILE, LAPS, RECORDING, MINUTES = actions.SOURCE, "路线文件", "循环次数", "录制文件", "规划最长(分钟)"
 CRUISE, MOUNT, BOOT, FRAMES = "巡航离地高度(米)", "使用坐骑格", "自动启动并进入大世界", "跑图录像(供分析)"
+ASIDE = "路上拐过去看一眼"                                      # 就是 look_aside.SWITCH
 CHECK = "开跑前核对游戏设置"                                    # 就是 game_settings.SWITCH。那边要看图，这里不导入它
 GO_KEY, SWAP_KEYS, TURN_ONLY = "前进键", "切人键", "仅校准转向"
 SCAN, PACE = "跑图时循环扫描", "切人间隔(秒)"                   # 飞着的时候隔几秒切一次人：切一次，游戏就扫一圈
@@ -197,13 +200,19 @@ def _tell_route(get) -> str:
     if code == "recorded":
         return t("auto.r_rec_is", name=line_name(get(RECORDING)))
     if code == "auto":
-        return t("auto.r_plan_is", laps=get(LAPS), n=get(MINUTES))
+        return t("auto.r_plan_is", n=get(MINUTES))
     return t("auto.r_default") if code == "default" else t("auto.r_trial_is")
 
 
 def _own(get) -> bool:
-    """自己画的、软件规划的：没有录过高度。贴着地面飞就照地形走，不贴着只能按一个大约的高度飞，看见山再升。"""
-    return route_of(get) in ("mine", "auto")
+    """自己画的：没有录过高度。贴着地面飞就照地形走，不贴着只能按一个大约的高度飞，看见山再升。
+    软件规划的不算（2026-12-30 起）：它走跑整图那一套，排不了的时候飞的是默认路线。"""
+    return route_of(get) == "mine"
+
+
+def cannot_plan(get) -> bool:
+    """选着「让软件规划」，可是排不了：没选贴着地面飞，或者一张图都没有地形数据。点开始会整张图飞一遍。和 _full_segments 是同一套条件。"""
+    return route_of(get) == "auto" and (get(FOLLOW) is not True or get(LIFT) is False or no_ground())
 
 
 def _old_ground() -> bool:
@@ -252,6 +261,7 @@ CONTROLS = (
     Control("auto.ride", (RIDE,), lambda get: t(dict(RIDES).get(get(RIDE), "auto.ride_hold")), lambda get: get(RIDE) != plan().default(RIDE)),
     Control("auto.backfill", (FILL,), lambda get: t("auto.backfill_max", n=round(get(FILL))) if get(FILL) else t("auto.off"),
             lambda get: get(FILL) != plan().default(FILL)),
+    _switch(ASIDE, "auto.aside"),
     Control("auto.avoid", AVOID, lambda get: t({len(AVOID): "auto.on", 0: "auto.off"}.get(_dodging(get), "auto.avoid_some")).rstrip("。"),
             lambda get: _dodging(get) != len(AVOID)),
     Control("auto.pace", (SCAN, PACE), _tell_pace, lambda get: (get(SCAN) is not False, get(PACE)) != (plan().default(SCAN) is not False, plan().default(PACE))),
@@ -276,11 +286,16 @@ def changed() -> tuple:
 
 def why_no_fill(get) -> str:
     """跑完不会回头补漏的原因，空的就是会补。和任务的 _backfill_minutes 是同一套条件。"""
-    if route_of(get) not in ("default", "recorded"):
+    if route_of(get) not in ("default", "auto", "recorded"):
         return ""
     if get(FOLLOW) is not True or get(LIFT) is False:
         return t("auto.backfill_off")
     return t("auto.fill_avoid") if get(HILLS) is False else ""
+
+
+def why_no_aside(get) -> str:
+    """没看清的不会当场拐过去看的原因，空的就是会。和任务的 _looker_for 是同一套条件。"""
+    return "" if route_of(get) in ("default", "auto") and get(FOLLOW) is True and get(LIFT) is not False else t("auto.aside_none")
 
 
 # ---- 这台电脑上有什么 ----
@@ -290,10 +305,9 @@ def _data() -> Path:
 
 
 def maps_of(get) -> tuple:
-    """要跑哪几张图。画的线看它画在哪张上，软件规划的看人站在哪张上，不知道的两张都算。"""
+    """要跑哪几张图。画的线看它画在哪张上，不知道的两张都算。软件规划的和默认路线一样，看「跑哪张图」。"""
     if _own(get):
-        region = _region(get(FILE)) if route_of(get) == "mine" else getattr(getattr(_state(), "facts", None), "region", None)
-        return (region,) if region else FULL_ORDER
+        return (region,) if (region := _region(get(FILE))) else FULL_ORDER
     return CHOICES.get(get(actions.MAP)) or FULL_ORDER
 
 
@@ -302,7 +316,7 @@ def terrain_missing() -> tuple:
     from src.kibo import game_data
     from src.kibo.patrol_mesh.apc_local import FILES, VERSION
     from src.kibo.place_text import MAPS
-    mesh, own = _data() / "terrain_local" / VERSION, _own(plan().get)
+    mesh, own = _data() / "terrain_local" / VERSION, route_of(plan().get) in ("mine", "auto")
     return tuple(MAPS.get(region, region) for region in maps_of(plan().get) if (own or not all((mesh / name).is_file() for name in FILES[region]))
                  and not any(game_data.ROOT.glob(f"*/{region}-ground.npy")))
 
@@ -506,7 +520,7 @@ class Changes(QFrame):
         self.title = Text(face="panel")
         self.no, self.all = small(t("set.no"), self._shut), small(t("auto.change_all"), self._all, "primary")
         self.box = QVBoxLayout(self)
-        self.box.setContentsMargins(12, 10, 12, 12)
+        self.box.setContentsMargins(*look.CARD_PAD)
         self.box.setSpacing(look.ROW_GAP)
         self.box.addWidget(self.title)
         self.box.addWidget(Text(t("auto.reset_note"), "note", "text3"))
@@ -559,16 +573,15 @@ class RoutePanel(Setting):
             ("default", "auto.r_default", False), ("mine", "auto.r_mine", False), ("recorded", "auto.r_rec", True), ("auto", "auto.r_plan", True))}
         self.picks, self.route = picks, {SOURCES[code]: pick.radio for code, pick in picks.items()}
         self.mine, self.recorded = choose((), self._pick_mine), choose((), self._pick_recorded)
-        self.laps, self.plan_laps = (number(1, 1, 20, 1, lambda n: plan().put({LAPS: int(n)})) for _ in range(2))      # 是同一项，摆在两种路线下面
+        self.laps = number(1, 1, 20, 1, lambda n: plan().put({LAPS: int(n)}))
         self.minutes = number(20, 5, 60, 5, lambda n: plan().put({MINUTES: int(n)}))
         self.go_draw = small(t("auto.r_draw"), lambda: self.pressed.emit(Press("", "see_page", "map")))
         self.mine_line = Line(t("auto.r_which"), self.mine, t("auto.r_check"), fill=True)
         self.recorded_line = Line(t("auto.r_which"), self.recorded, fill=True)
         self.none_line = Line(t("auto.r_none"), self.go_draw)
         self.laps_line, self.minutes_line = Line(t("auto.r_laps"), self.laps), Line(t("auto.r_minutes"), self.minutes)
-        self.plan_laps_line = Line(t("auto.r_laps"), self.plan_laps)
         self.trial = Text(t("auto.r_trial"), "small", "text2")
-        after = {"mine": (self.none_line, self.mine_line, self.laps_line), "recorded": (self.recorded_line,), "auto": (self.minutes_line, self.plan_laps_line)}
+        after = {"mine": (self.none_line, self.mine_line, self.laps_line), "recorded": (self.recorded_line,), "auto": (self.minutes_line,)}
         for code, pick in picks.items():
             self.group.addButton(pick.radio)
             column.addWidget(pick)
@@ -608,6 +621,10 @@ class RoutePanel(Setting):
         self.fill_minutes_line = Line(t("auto.fill_max"), self.fill_minutes)
         column.addWidget(self.fill_line)
         column.addWidget(self.fill_minutes_line)
+        # 游戏扫一次能看多远。放最后：平时用不着改
+        column.addSpacing(6)
+        self.range = RangeLine(number, show_number, lambda: maps_of(plan().get), lambda: float(plan().get(CLEARANCE) or TREES))
+        column.addWidget(self.range)
         column.addStretch(1)
         self._kept = 0                                         # 关掉补漏之前是几分钟，再打开还是它
         self._drawn, self._recorded = None, []                 # None：还没看过这台电脑上有哪些
@@ -669,6 +686,7 @@ class RoutePanel(Setting):
     def sync(self) -> None:
         if self._drawn is None:
             self._drawn, self._recorded = drawn(), recorded()
+            self.range.look()
         get = plan().get
         route, picked = route_of(get), self.wanted or route_of(get)
         self.wait.setVisible(flying(self.fed))
@@ -687,17 +705,16 @@ class RoutePanel(Setting):
         self.recorded_line.tell("" if Path(str(get(RECORDING) or "")).is_file() else t("auto.r_pick"), "warn")
         self._fill_combo(self.recorded, [name for name, _path in self._recorded],
                          next((i for i, (_name, path) in enumerate(self._recorded) if Path(path) == Path(str(get(RECORDING) or ""))), -1))
-        for line in (self.minutes_line, self.plan_laps_line):
-            line.setVisible(picked == "auto")
+        self.minutes_line.setVisible(picked == "auto")
         minutes, laps = get(MINUTES) or plan().default(MINUTES) or 20, get(LAPS) or 1
         show_number(self.minutes, minutes)
-        self.minutes_line.tell(t("auto.r_part", n=minutes * laps))
-        for box in (self.laps, self.plan_laps):
-            show_number(box, laps)
-        self.mount_line.setVisible(route in ("mine", "auto"))
+        self.minutes_line.tell(*((t("auto.r_part_off"), "warn") if picked == "auto" and cannot_plan(get) else (t("auto.r_part", n=minutes), "text2")))
+        show_number(self.laps, laps)
+        self.mount_line.setVisible(route == "mine")             # 别的都不替他换坐骑，改了没反应的不露出来
         put(self.mount, next((i for i, (value, _name) in enumerate(MOUNTS) if value == get(MOUNT)), 0))
         self._show_ride(get(RIDE), route)
         self._show_height(get, route)
+        self.range.sync(flying(self.fed), not why_no_aside(get))         # 默认路线、贴着飞、提前爬升没关：和任务真会飞现排那套的条件一样
         self._show_fill(get)
 
     def _show_ride(self, now, route: str) -> None:
@@ -788,14 +805,14 @@ class HabitsPanel(Setting):
         super().__init__(gap=6)
         self.ask = Ask()
         self.avoid, self.avoid_all = flip(self._avoid), small(t("auto.avoid_all"), lambda: plan().put(dict.fromkeys(AVOID, True)))
-        self.boot, self.check, self.month, self.frames = (flip(lambda on, key=key: plan().put({key: bool(on)}, now=key == MONTH))
-                                                          for key in (BOOT, CHECK, MONTH, FRAMES))
+        self.aside, self.boot, self.check, self.month, self.frames = (flip(lambda on, key=key: plan().put({key: bool(on)}, now=key == MONTH))
+                                                          for key in (ASIDE, BOOT, CHECK, MONTH, FRAMES))
         self.avoid_line = Line(t("auto.avoid"), self.avoid)
         self.pace = Slide(QUICKEST, SLOWEST, t("auto.pace"), lambda n: plan().put({SCAN: True, PACE: float(n)}), "auto.pace_n")
         self.pace.slider.setPageStep(1)
         self.pace_line = Line(t("auto.pace"), self.pace, fill=True)
         self.lines = {key: Line(t(name), switch) for key, name, switch in (
-            (BOOT, "auto.boot", self.boot), (CHECK, "auto.check", self.check), (MONTH, "auto.month", self.month), (FRAMES, "auto.frames", self.frames))}
+            (ASIDE, "auto.aside", self.aside), (BOOT, "auto.boot", self.boot), (CHECK, "auto.check", self.check), (MONTH, "auto.month", self.month), (FRAMES, "auto.frames", self.frames))}
         self.go, self.swaps = KeyBox(t("auto.key_go")), [KeyBox(f"{t('auto.key_swap')} {i}") for i in range(1, 5)]
         self.wrong = Text(face="small", ink="bad")
         for line in (self.avoid_line, *self.lines.values()):
@@ -852,6 +869,8 @@ class HabitsPanel(Setting):
     def _key(self, i: int, name: str) -> None:
         """i 是第几个格子：0 往前走，1 起是换角色。"""
         key, keys = name.lower(), [plan().get(GO_KEY), *_swaps(plan().get)]
+        if self._odd(name, fine=True):                 # 暂停键是 Alt+K 的，软件再去按 K，他按着 Alt 切窗口的那一下就把自己停住了
+            return
         if key in (str(other).lower() for n, other in enumerate(keys) if n != i):
             self._say(t("auto.key_taken"))
             return
@@ -859,9 +878,15 @@ class HabitsPanel(Setting):
         keys[i] = key
         plan().put({GO_KEY: key} if i == 0 else {SWAP_KEYS: ",".join(keys[1:])})
 
-    def _odd(self, name: str) -> None:
-        stop = (options("Basic Options") or {}).get("Start/Stop")
-        self._say(t("auto.key_stop", key=name) if name and name == stop else t("auto.key_odd"))
+    def _odd(self, name: str, fine: bool = False) -> bool:
+        """不能用的键，说为什么。fine：这个键本来能用，只看是不是快捷键里的。返回拦了没有。"""
+        for which in (hotkeys.STOP, hotkeys.PAUSE):
+            if name and name == split(own := hotkeys.key(which))[1]:
+                self._say(t(f"auto.key_{which}", key=own))
+                return True
+        if not fine:
+            self._say(t("auto.key_odd"))
+        return not fine
 
     def _say(self, text: str) -> None:
         self.wrong.say(text)
@@ -893,8 +918,10 @@ class HabitsPanel(Setting):
         self.avoid_all.setVisible(some and not asking)
         self.pace.show_value(get(PACE))
         self.pace_line.tell(t("auto.next") + "。" if busy else t("auto.pace_note" if get(SCAN) is not False else "auto.pace_off"))      # 滑块占了大半行，右边再写就把名字挤成两行
-        for key, switch in ((BOOT, self.boot), (CHECK, self.check), (MONTH, self.month), (FRAMES, self.frames)):
+        for key, switch in ((ASIDE, self.aside), (BOOT, self.boot), (CHECK, self.check), (MONTH, self.month), (FRAMES, self.frames)):
             put(switch, get(key) is True)
+        idle = why_no_aside(get)
+        self.lines[ASIDE].tell(idle or (t("auto.aside_note", n=4 if scan_range.metres() <= 100 else 8) if get(ASIDE) is True else t("auto.aside_off")), works=not idle)      # look_aside.TIMES、WIDE_TIMES
         desk = self.fed.facts is not None and self.fed.facts.where == "desk" and not tested.DESK        # 自己的桌面上也会看了的，两种一样
         self.lines[CHECK].tell(t("auto.check_desk" if desk else "auto.check_note" if get(CHECK) is True else "auto.check_off"), works=not desk)
         self.lines[BOOT].tell("" if get(BOOT) is True else t("auto.boot_off"))
@@ -1055,7 +1082,7 @@ class CalibPanel(Setting):
         self.card = QFrame()
         self.card.setObjectName("card")
         inside = QVBoxLayout(self.card)
-        inside.setContentsMargins(12, 10, 12, 12)
+        inside.setContentsMargins(*look.CARD_PAD)
         inside.setSpacing(look.ROW_GAP)
         self.how, self.place = Text(t("auto.c_how")), Text(t("auto.c_place"))
         self.closed, self.desk = Text(t("auto.c_closed"), "small", "text2"), Text(t("auto.c_desk"), "small", "text2")

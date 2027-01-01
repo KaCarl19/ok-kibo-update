@@ -191,7 +191,8 @@ def _login(v):
     welcome = "欢迎回来" in v.text and v.names.count("切换账号") == 1
     text = "".join(name for name in v.names if not (welcome and name == "切换账号"))
     hard = _any(s.LOGIN_HARD, text)
-    return hard or ([] if v.page or _offline(v) else _any(s.LOGIN_SOFT, text))
+    inside = v.page or s.activity(v.names)          # 活跃页里的「每日登录」「累计登录 5 天」是任务；要密码、验证码的框盖在上面，照样算
+    return hard or ([] if inside or _offline(v) else _any(s.LOGIN_SOFT, text))
 
 
 _PASSIVE = ("检查中", "正在检查", "正在校验", "校验中")
@@ -221,6 +222,30 @@ def _update(v):
     button = any(len(name) <= 6 and not name.startswith("正在") and not name.endswith("中") and _any(s.UPDATE_BUTTONS, name) for name in v.names)
     asked = button or v.look.window == "launcher" or _modal(v.text) or "月卡" in v.text or _any((*s.ENTRY, *s.START), v.names)
     return hits if asked else []
+
+
+def _letters(text):
+    return re.sub(r"[^A-Z]", "", text.upper())
+
+
+def _near(text, word, least=.75):
+    """容忍认错几个字。"""
+    return abs(len(text) - len(word)) <= len(word) // 3 and SequenceMatcher(None, text, word).ratio() >= least
+
+
+def _fallen(v):
+    """全队倒下那一屏的三样：标题、那句话（或者四个图标下面的字认出三个）、按钮。各返回依据了哪个字，没有是空串。
+    标题是花体，那句话颜色很淡，都容忍认错几个；标题拆成两块的，连起来再比。按钮只有两个字，要一字不差。"""
+    letters = [part for name in v.names if len(part := _letters(name)) > 3]
+    title = next((word for word in s.FALLEN_TITLES for part in (*letters, *map("".join, zip(letters, letters[1:]))) if _near(part, word)), "")
+    said = any(_near(name, s.FALLEN_SAYS, .7) for name in v.names) or sum(way in v.names for way in s.FALLEN_WAYS) >= 3
+    return title, s.FALLEN_SAYS * said, next((name for name in v.names if name in s.STAND_UP), "")
+
+
+def _defeated(v):
+    """三样认出两样就是，差的那一样多半没读出来。真要点下去，还得三样都齐（stand_up）。小地图在不在不管：背景是糊掉的大世界，左上角那个圆偶尔还看得出来。"""
+    found = [word for word in _fallen(v) if word]
+    return found if len(found) > 1 else _by_marks("defeated", v)
 
 
 def _loading(v):
@@ -370,7 +395,8 @@ def _launcher(v):
     return start if len(start) == 1 and v.names.count(start[0]) == 1 and not strange else []
 
 
-_SPECIAL = {"paid": _paid, "login": _login, "update": _update, "loading": _loading, "offline": _offline, "home_exit": _home_exit, "popup": _popup,
+_SPECIAL = {"paid": _paid, "login": _login, "update": _update, "loading": _loading, "offline": _offline,
+            "defeated": _defeated, "home_exit": _home_exit, "popup": _popup,
             "title": _title, "notice": _notice, "map": _map, "home": _home, "battle": _battle, "launcher": _launcher,
             "world_ride": partial(_world, riding=True), "world_walk": partial(_world, riding=False),
             **{scene: partial(_sent_out, kind=kind) for kind, scene in _OUT.items() if scene in s.SENT_OUT}}
@@ -381,7 +407,10 @@ def _row(name):
 
 
 ORDER = (*((scene, partial(_sent_out, kind=kind)) for kind, scene in _OUT.items()),
-         *map(_row, ("paid", "login", "update", "loading", "offline", "home_enter", "home_exit", "dungeon", "defeated", "popup", "title")),
+         # 模式选择页正中有「确认」，要认在提示框前面
+         *map(_row, ("paid", "login", "update", "loading", "offline", "home_enter", "home_exit", "dungeon", "defeated", "play_mode", "activity",
+                     "popup", "title")),
+        
          ("popup", _title_unclear), *map(_row, ("monthly_card", "reward", "notice")), ("popup", _notice_unclear),
          *map(_row, ("battle_settle", "dialogue", "cutscene", "menu", "wheel", "difficulty", "teleport", "map_filter", "map", "world_map",
                       "capture", "kibo_new")),
@@ -458,6 +487,47 @@ def find(look, button, pick=""):
         return None
     left, top, right, bottom = button.blank or (0., 0., 0., 0.)
     return ((left + right) / 2, (top + bottom) / 2, hits[0][2]) if button.blank else hits[0]
+
+
+def stand_up(look):
+    """全队倒下那一屏上的「复苏」：(点哪里 x, y, 按钮上的字)、空串；不该点的是 None、为什么。
+    只认见过的那一种：三样都齐、只有这一颗按钮、整屏没有一个没见过的字。复活要是要花道具、花钱，或者有框盖在上面，总会多出几个字。没写字的图标看不出来。"""
+    v = _View(look)
+    if _paid(v):
+        return None, "画面上有要花钱的字，软件没有点"
+    title, said, _ = _fallen(v)
+    if not (title and said):
+        return None, "没认准是不是全队倒下的那一屏，软件没有点"
+    buttons = [(text, word) for text, word in v.rows if text in s.STAND_UP]
+    if len(buttons) != 1:
+        return None, "「复苏」不止一个，软件没有点" if buttons else "没找到「复苏」"
+    text, button = buttons[0]
+    if not _inside(button, s.STAND_UP_ZONE, False):
+        return None, f"「{text}」不在平常的地方，软件没有点"
+    odd = [(name, word) for word in look.words if word is not button and not _seen_there(name := clean(word.text, look.lang), word)]
+    if odd:
+        name, word = min(odd, key=lambda row: not _inside(row[1], s.STAND_UP_BESIDE, True))          # 先说按钮旁边的
+        if _inside(word, s.STAND_UP_BESIDE, True):
+            return None, f"「{text}」旁边还写着「{name[:12]}」，怕是要花东西，软件没有点"
+        return None, f"除了「{text}」还写着「{name[:12]}」，软件没有点"
+    return (button.x, button.y, text), ""
+
+
+def _seen_there(text, word):
+    """这几个字，真图上那一屏有没有：标题、那句话、四个图标的字、左下角的编号，都容忍认错几个。认出来的零碎笔画也算有。
+    写成「只许有」，不写成「不许有哪些」：弹在上面的框，按钮常常漏读，只剩一句没见过的话。照整屏的字看，不照 _View 理过的：小地图认岔的时候，左边那一栏的字会被它丢掉。"""
+    if not any(map(str.isalnum, text)):
+        return True                                         # 标点、分隔线
+    if text.isascii() and text.isalpha() and (len(text) <= 2 or _inside(word, s.FALLEN_TITLE_ZONE, False)):
+        return True                                         # 按钮上的闪光、标题底下的装饰
+    if len(text) == 1 and word.x and word.y and abs(word.y - s.FALLEN_ARROW_Y) < .012 and any(abs(word.x - x) < .012 for x in s.FALLEN_ARROWS):
+        return True
+    if text.isascii() and (_inside(word, s.FALLEN_ID_ZONE, False) or any(_near(_letters(text), title) for title in s.FALLEN_TITLES)):
+        return True
+    return _near(text, s.FALLEN_SAYS, .7) or len(text) > 3 and text in s.FALLEN_SAYS or any(_near(text, way) for way in s.FALLEN_WAYS)
+
+
+CHECKS = {"复苏": stand_up}             # Edge.check → 函数：点以前整屏再过一遍，返回 (点哪里, 不点是为什么)
 
 
 # ---- 设置页：主菜单左上角的齿轮点进去。读每一项在 src/kibo/game_settings.py ----

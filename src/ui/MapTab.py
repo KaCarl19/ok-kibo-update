@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QLineEdit, QListWidget, QListWidgetItem, QVBoxLayo
 from PySide6.QtGui import QKeySequence, QShortcut
 from html import escape
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QMessageBox, QSizePolicy, QWidget
 from ok.ui.qt.kit import Button, Card, ComboBox, Dialog, FlowLayout, Label, Switch, show_toast
@@ -30,28 +30,24 @@ from src.kibo.special_alerts import SpecialAlerts
 from src.kibo.live_height import LiveHeight
 from src.kibo.live_web import LiveWeb
 from src.kibo.mesh_sketch import drafts, from_screen
-from src.kibo import mesh_gaps, world_chests
+from src.kibo import mesh_gaps, scan_range, world_chests
 
 # 副屏/手机网页地图留到后续版本（主人 2026-12-10：1.0 不带）。代码保留，改成 True 即恢复入口。
 PHONE_MAP_ENABLED = False
 from src.kibo.day_plan import CHEST, EGG
 from src.kibo.kibo_marks import is_over
-from src.kibo.records import RecordBook
-from src.kibo.sweep_store import SweepStore
+from src.kibo.records import RecordBook, source_of
+from src.kibo.sweep_store import SweepStore, ground_radius
 from src.ui.floating import main_window
 from src.ui.line_layer import FAINT_RED, LineBar, LineLayer, LinePanel, open_door, sketch
 from src.ui.mascot import RouteStatePill
 from src.ui.chest_layer import ChestBar, ChestLayer, ChestPanel, named
 from src.ui.day_chest_layer import DayChestBar, DayChestLayer
-from src.ui.egg_layer import EggGo, EggLayer, EggToggle
+from src.ui.egg_layer import EggGo, EggLayer, EggToggle, words as egg_words
 from src.ui.go_layer import GoBar
 from src.ui.swept_layer import FADED, SweptBar, SweptLayer, SweptPanel, mark_lines, show_doubted, spot
 from src.ui.texts import t
 from src.ui.ui_state import Button as Press
-from bsm.explore import DEFAULT_SCAN_METERS
-
-# 与 planner 的 0.8 地面覆盖系数一致，给地形高度差留出余量。
-GROUND_RADIUS_METERS = DEFAULT_SCAN_METERS * .8
 
 ZOOM_MIN, ZOOM_MAX, ZOOM_DEFAULT = 1 / 16, 2.0, 0.5
 FITS = 80      # 空着的不到这么高，几处摆不开，只看一处
@@ -532,7 +528,7 @@ class MapCanvas(QWidget):
             painter.drawPolygon(QPolygonF([self._screen(*q) for q in area["polygon"]]))
             painter.restore()
         self._draw_points(painter)
-        if self.eggs is not None and self.swept.on:        # 关掉「看过的地方」就是想看干净的地图
+        if self.eggs_shown():
             self.eggs.paint(painter)
         if self.chests is not None:
             self.chests.paint(painter)
@@ -583,7 +579,7 @@ class MapCanvas(QWidget):
         if areas:
             painter.setFont(QFont("Microsoft YaHei UI", 10))
             painter.setPen(QColor("#ff9297"))
-            painter.drawText(12, self.height()-12, "禁飞区（城区，强制下坐骑）")
+            painter.drawText(12, self.height()-12, "红色的飞不进去：空气墙围着，或者你自己画的")
 
     def _draw_height(self, painter, pos):
         """自动飞的时候，人旁边写离地几米。自己飞的时候软件不知道，什么都不写。"""
@@ -705,8 +701,9 @@ class MapCanvas(QWidget):
     def _mark_menu(self, position, where):
         """点在特殊奇波的星上就弹出那几样，返回真。"""
         if not self.public and self.region:
-            candidates = []
-            for mark in self.service.kibo_marks.marks(self.region):
+            candidates, store = [], self.service.kibo_marks
+            unclear = store.likely(self.region) if self.show_hints else []         # 问号也点得开：以前点不动，去不掉（玩家 2026-12-30）
+            for mark in (*store.marks(self.region), *unclear):
                 delta = self._screen(*spot(mark)) - position
                 distance = math.hypot(delta.x(), delta.y())
                 if distance <= 14:
@@ -719,7 +716,7 @@ class MapCanvas(QWidget):
                 go = menu.addAction("去这里") if self.go is not None and self.go.allowed() else None
                 told = {menu.addAction(words): how for words, how in
                         ((("改回还在", ""),) if is_over(mark) else (("抓到了", "caught"), ("去了没有", "away")))}
-                action = menu.addAction("删除这个特殊奇波标点")
+                action = menu.addAction("看错了，去掉" if mark in unclear else "删除这个特殊奇波标点")
                 chosen = menu.exec(where)
                 if go is not None and chosen == go:
                     self.go.pick_mark(mark)
@@ -770,8 +767,25 @@ class MapCanvas(QWidget):
         if not self._mark_menu(position, where):
             self._tapped(position, where, xy)
 
+    def eggs_shown(self):
+        return self.eggs is not None and self.swept.on        # 关掉「看过的地方」就是想看干净的地图
+
+    def event(self, event):
+        """鼠标停在蛋巢上：说这一处现在有没有、几时再有。"""
+        if event.type() == QEvent.ToolTip and self.eggs_shown() and (nest := self.eggs.at(event.pos())) is not None:
+            QToolTip.showText(event.globalPos(), escape(egg_words(nest)), self)
+            return True
+        return super().event(event)
+
     def _tapped(self, position, where, xy):
         if self.day_chests is not None and self.day_chests.tap(position):
+            return
+        nest = self.eggs.at(position) if self.eggs_shown() and not self.drawing else None
+        if nest is not None and (self.chests is None or self.chests.at(position) is None):
+            QToolTip.showText(where, escape(egg_words(nest)), self)
+            if self.go is not None and self.map_data() is not None:
+                self.follow = self.follow and self.auto_region()               # 同下面那一句
+                self.go.pick(self.region, nest.x, nest.y, name="固定蛋点" if nest.fixed else "蛋巢")
             return
         p = self.chests.at(position) if self.chests is not None else None
         p = p or next((p for pos, radius, p in reversed(self._hits) if (pos - position).manhattanLength() <= radius * 1.3), None)
@@ -1038,7 +1052,8 @@ class MapTab(CustomTab):
         restore.clicked.connect(self.service.kibo_marks.restore_deleted)
         records.addWidget(_toolbar_group(restore))
         self.add_widget(bar)
-        self.store.tracker.foot_radius = self.store.tracker.mount_radius = GROUND_RADIUS_METERS
+        self.store.tracker.foot_radius = self.store.tracker.mount_radius = ground_radius()
+        self.store.tracker.wide = scan_range.metres() != scan_range.LOW_M         # 照改过的范围换上的，改回去要跟着退
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.timeout.connect(self._flush)
@@ -2130,7 +2145,7 @@ class MapTab(CustomTab):
         label.setPixmap(QPixmap.fromImage(image).scaled(image.width()*3, image.height()*3))
 
     def _toggle_web(self, enabled):
-        import json
+        from src.kibo.json_file import replace_json
         self.web_urls.clear()
         if enabled:
             try:
@@ -2153,7 +2168,7 @@ class MapTab(CustomTab):
         self.qr_button.setEnabled(enabled)
         self.web_button.setToolTip("")
         self.web_settings.parent.mkdir(exist_ok=True, parents=True)
-        self.web_settings.write_text(json.dumps(dict(enabled=enabled, port=self.web_port)), "utf-8")
+        replace_json(self.web_settings, dict(enabled=enabled, port=self.web_port))
 
     @property
     def name(self):
@@ -2472,6 +2487,10 @@ class MapTab(CustomTab):
         tracker = self.store.tracker
         version = tracker.version
         tracker.ensure_fresh_day()
+        if (minute := int(time.time() // 60)) != getattr(self, "_egg_minute", None):          # 蛋巢还要等多久，写着的字跟着走
+            self._egg_minute = minute
+            self.egg_toggle.refresh()
+            self.canvas.update()
         SpecialAlerts.attach(self.service)
         self.service.poll()
         self._sync_special()
@@ -2537,7 +2556,7 @@ class MapTab(CustomTab):
             self.canvas.update()
         elif event == "special_kibo_record":
             mark = payload
-            self.book.add(mark["region"], mark["x"], mark["y"], None, "map_minimap",
+            self.book.add(mark["region"], mark["x"], mark["y"], None, source_of(mark),
                           note=mark.get("source", "小地图图标推算"), accuracy_m=mark.get("radius"),
                           mark_id=mark.get("id"), snap=mark.get("snap"))
             return True  # 写入完成，或同一编号已在记录簿

@@ -102,7 +102,7 @@ def _route(data):
 
 @lru_cache(maxsize=2048)                    # 比一次能导进来的多，不然每列一次都要全部重读
 def _read(path, region, _changed):
-    """文件没改过就不重读。_changed 是它最后一次改动的时间。"""
+    """文件没改过就不重读。_changed 是它最后一次改动的时间和大小：紧接着改的，时间会一样。"""
     data = json.loads(path.read_text(encoding="utf-8"))
     kept, route = data["line"], _route(data["line"]["route"])
     if not data["region"] == route.region == region or not route.blocks:
@@ -117,7 +117,8 @@ def lines(folder, region):
         if path.name.endswith((".track.json", ".keys.json")):
             continue
         try:
-            found.append(_read(path, region, path.stat().st_mtime_ns))
+            now = path.stat()
+            found.append(_read(path, region, (now.st_mtime_ns, now.st_size)))
         except Exception:                   # 坏成什么样都有可能，一个坏的不能让整张列表出不来
             bad += 1
     found.sort(key=lambda line: [int(part) if k % 2 else part.casefold() for k, part in enumerate(re.split("([0-9]+)", line.name))])      # 一起导进来的时间一样，照名字排，10 在 2 后面

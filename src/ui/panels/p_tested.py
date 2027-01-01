@@ -29,6 +29,11 @@ OPENED = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")          # 这次�
 SHEETS = "self", "ran"                  # 不用再请他对三样的，给他留一个「再对一遍」
 
 
+def owns(press) -> bool:
+    """先问的时候要不要连他自己选的路线、坐骑一起问。挂机单子里有跑图的也要。"""
+    return press.do in OWN or press.arg == "own"
+
+
 # ---- 现在是什么 ----
 @dataclass(frozen=True)
 class Looked:
@@ -309,7 +314,7 @@ class Asked(QFrame):
         for widget, row in zip(self.rows, rows):
             widget.write(row.name, now_words(row), row.say)
         if not rows:
-            for widget, (tab, name, want, bad) in zip(self.rows, tested.sheet(lang)):
+            for widget, (tab, name, want, bad) in zip(self.rows, tested.sheet(lang, game_version.text(lang))):
                 widget.write(name, t("tested.sheet_to" if want.isdigit() else "tested.sheet_in", tab=tab, want=want), bad)
         for widget in self.rows:                                # 要问的字大一点，是正文；单子上的和清单里的一样小
             widget.name.dress(face="panel" if rows else "body")

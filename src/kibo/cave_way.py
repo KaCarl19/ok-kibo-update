@@ -18,6 +18,8 @@ BLIND_M, BLINDS = 10., 2        # 认不出位置：照原来的方向再飞这�
 FIRST_M, SURE_M, SURE_DEG = 14., 6., 20.        # 刚拐过这么多度的弯、还没量准镜头朝哪：先飞这么远，照飞出去这么远的方向改准，再一口气飞
 SHORT_M = 3.5                   # 不知道镜头朝哪：先飞这么一点，照飞出去的方向认
 BACK_M, BUMPS = 4., 1           # 撞住了退这么远，重新对准再飞；一共只许这么几回，再撞就不来回磨了
+BACKWARD_DEG = 120.             # 飞出去的方向和以为的差这么多度：贴着墙滑不会往回滑，是镜头朝哪认反了
+STRAY_M = 20.                   # 偏出这一段这么远，当场停：再飞只会越走越远
 STEPS = 90
 
 
@@ -37,6 +39,7 @@ class _Way:
         self.port, self.path, self.scale, self.lid, self.going = port, [tuple(map(float, p)) for p in path], scale, lid, going
         self.sure = False                                    # 镜头朝哪是照飞出去的方向量过的，之后没有大转过
         self.yaw, self.bumps, self.last = port.yaw(), 0, None            # last：最近一次在哪，认不出的时候是推的
+        self.first = None                                    # 头一眼在哪
 
     def fly(self):
         k, lost, blind = 0, 0, 0
@@ -55,8 +58,10 @@ class _Way:
                     raise Shut("在洞里认不出自己在哪")
                 self.port.sleep(CALM_S)
                 continue
-            lost, blind, self.last = 0, 0, at
+            lost, blind, self.last, self.first = 0, 0, at, self.first or at
             gap = self.gap(at, goal)
+            if self.strayed(at, self.path[k - 1] if k else self.first, goal) > STRAY_M:
+                raise Shut("偏出洞里的走廊太远")
             if gap <= (LAST_M if k == len(self.path) - 1 else REACH_M):
                 if k == len(self.path) - 1:
                     self.level(goal[2])
@@ -77,6 +82,12 @@ class _Way:
             if not self.ahead(at, goal, step):
                 self.bumped()
         raise Shut("在洞里绕来绕去，没飞到头")
+
+    def strayed(self, at, a, b):
+        """离 a 到 b 这一段有几米。"""
+        (x, y), (u, v) = ((q - p) * self.scale for p, q in zip(a[:2], at[:2])), ((q - p) * self.scale for p, q in zip(a[:2], b[:2]))
+        along = max(0., min(1., (x * u + y * v) / max(1e-9, u * u + v * v)))
+        return math.hypot(x - along * u, y - along * v)
 
     def reckon(self, at, step):
         """认不出位置的时候，照镜头的方向推现在在哪。"""
@@ -125,7 +136,7 @@ class _Way:
             if gap < best[0] - STILL_M:
                 best[:] = gap, seconds
             off = ((here[0] - at[0]) * math.cos(a) + (here[1] - at[1]) * math.sin(a)) * self.scale
-            return known and (step > 2 * BRAKE_M and gap <= whole - step + BRAKE_M or seconds - best[1] > STILL_S or abs(off) > ASIDE_M)
+            return known and (step > 2 * BRAKE_M and gap <= whole - step + BRAKE_M or seconds - best[1] > STILL_S or abs(off) > ASIDE_M or gap > whole + ASIDE_M)
         port.forward(press_seconds(step), look)
         port.sleep(CALM_S)
         now = port.where()
@@ -133,9 +144,15 @@ class _Way:
             if known:
                 self.reckon(at, step)
             return True
-        if self.gap(at, now) >= TRUST_M and (not known or abs(angle_diff(bearing(*at, *now), self.yaw)) < SLANT_DEG):
+        slant = abs(angle_diff(bearing(*at, *now), self.yaw)) if known else 0.
+        if self.gap(at, now) >= TRUST_M and (slant < SLANT_DEG or slant > BACKWARD_DEG):
             self.yaw = bearing(*at, *now)                    # 走的方向就是镜头的方向，比小地图箭头准
             self.sure = self.gap(at, now) >= SURE_M
+            if slant > BACKWARD_DEG:                         # 朝反方向飞出去了，不是撞住
+                return True
+            a, b = math.radians(aim), math.radians(self.yaw)
+            if self.gap(at, now) * math.cos(a - b) >= whole:         # 滑过了那一点，离它反而没近多少：也不是撞住
+                return True
         return not known and self.yaw is not None or whole - self.gap(now, goal) > STUCK_SHARE * min(step, BRAKE_M)
 
     def bumped(self):

@@ -7,6 +7,7 @@ import cv2
 
 from apmap.bsm.mapdata import SIZE
 from apmap.bsm.render import METERS_PER_PIXEL
+from src.kibo import scan_range
 from src.kibo.no_go import hidden, pocket
 
 
@@ -54,8 +55,10 @@ BOSS_PORTS = {
 }
 
 
-def lookout(region, spots, reach_m=100.):
-    """这些地方（底图像素）从哪个首领的落点看得到最多：(BossPort, 看得到的是第几个)。一处都看不到是 (None, ())。隔着空气墙的不算看得到。"""
+def lookout(region, spots, reach_m=None):
+    """这些地方（底图像素）从哪个首领的落点看得到最多：(BossPort, 看得到的是第几个)。一处都看不到是 (None, ())。隔着空气墙的不算看得到。
+    reach_m：多远以内看得到，不给就照扫描范围。"""
+    reach_m = scan_range.metres() if reach_m is None else reach_m
     shut = [pocket(region, *spot) for spot in spots]
 
     def seen(port):
@@ -79,10 +82,20 @@ def map_header(title, floor):
                 and re.search(r"[0-9]+层", normalized_title(floor)) is not None))
 
 
+def under_level(x, y):
+    """压在左上角的等级按钮底下：点下去开的是等级面板，点几回都一样（2026-12-30 实飞）。按钮占 (.03–.17, .13–.19)，图标自己还有半径。"""
+    return x < .2 and y < .22
+
+
+def in_view(x, y):
+    """在地图上、四周的面板和按钮以外。压着缩放条的也算，多半点不开。"""
+    return .08 <= x <= .665 and .08 <= y <= .92 and not under_level(x, y)
+
+
 def clickable(x, y):
     """大地图上这个位置点得到传送点：四周的面板和按钮以外，也不压着底下那条缩放条。缩放条上下一带都会把点击吃掉
     （2026-12-22 弗利斯，传送点在 (.42, .89)，两次都点不开）。"""
-    return .08 <= x <= .665 and .08 <= y <= .92 and not (.36 <= x <= .64 and y >= .85)
+    return in_view(x, y) and not (.36 <= x <= .64 and y >= .85)
 
 
 def drag_step(dx, dy, short=False):

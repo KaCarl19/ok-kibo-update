@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from math import cos, hypot, inf, sin
 
-from src.kibo.kibo_marks import METERS_PER_PIXEL, SCREEN_ONLY, is_confirmed
+from src.kibo.kibo_marks import FLOATS, METERS_PER_PIXEL, SCREEN_SEEN, is_confirmed
 
 REARM_S, TWICE_S = 60., 3.              # 隔这么久没再看见，才算又来一次；只看到方向的，这么近的两眼才算看见了。和地图进程那边一样
 GUESS_M = 60.                           # 响的时候只看到方向的，多远是猜的，差三十来米，人又走了几步：后来在这么近看到的就是它
@@ -18,6 +18,7 @@ class Rings:
     def __init__(self):
         self.blind = -inf                      # 没看出在哪就响了的那一声，是几时
         self.told, self.glimpsed = {}, {}      # 响过的：编号 → (最后看见, 标点)；只看到方向、还没响的：编号 → 上一眼
+        self.floated = set()                   # 照画面上的浮标响过的编号
 
     def lost(self) -> None:
         """换了图、重新认位置：地图进程的冷却从头算，后面看到的不会是没定出位置的那一声。响过的那几只照旧记着。"""
@@ -34,10 +35,12 @@ class Rings:
             if alerted and (nameless or not marks) or waiting and nameless:       # 说过看错了的那一处又亮了，不算没看出在哪：不能拿它去挡后面真的那只
                 self.blind = stamp
             return alerted
-        if not (seen := [mark for mark in named if mark.get("source") != SCREEN_ONLY]):       # 只有画面上的浮标：响不响、几时再响都听地图进程的，它另有一套规矩
-            for mark in named if alerted else ():
+        if not (seen := [mark for mark in named if mark.get("source") not in FLOATS]):       # 只有画面上的浮标：一只只响一回，近处看准过的那颗星（float_at）不响。专门去看、算看到了的，不等地图进程的冷却：那是别的一只占着的
+            new = [mark for mark in named if (alerted or mark["source"] == SCREEN_SEEN and self._same(mark, ()) is None) and not mark.get("float_at") and mark["id"] not in self.floated]
+            for mark in new:
                 self._keep(mark, stamp)
-            return alerted
+                self.floated.add(mark["id"])
+            return bool(new)
         near, here = {mark["id"] for mark in sure if mark}, {name for mark in named for name in (mark["id"], mark.get("same_as")) if name}
         if waiting:                                                               # 刚才那一声就是它
             self._keep(next((mark for mark in seen if mark["id"] in near), seen[0]), stamp)

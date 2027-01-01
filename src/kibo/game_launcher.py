@@ -1,14 +1,17 @@
 """子会话启动流程：看启动器和标题页，决定下一步点哪里。画面判定与操作分开，键鼠由 camera.enter_world 发（docs/spec/start.md）。"""
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 import logging
+import math
 import re
 from threading import Lock
 import time
 from typing import NamedTuple
+import unicodedata
 
 from src.kibo import game_screen, game_version, kicked, servers
 from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, _written_here, canonical, detect, game_exe
+from src.kibo.channel.scenes import LOGIN_HARD, activity
 from src.kibo.run_recorder import keep_newest
 from src.kibo.servers import CN, JA, KO, NAMES, NOT_MADE, Proof, of_game
 
@@ -102,6 +105,8 @@ NOT_OPENED = {
     "no_game": "点了「启动游戏」，等了很久游戏也没有出来。请到「后台桌面」里看看启动器写着什么，把游戏开到大世界，再点开始。",
 }
 UPDATE_FIRST = "启动器要先更新游戏。请到「后台桌面」里点「更新」，等它装完、出现「启动游戏」，再点开始。"
+# 启动器自己要更新：那个框上写着「退出启动器」「立即更新」，游戏的更新没有前一个（2026-12-31 实机）
+UPDATE_LAUNCHER = "启动器自己要更新，不是游戏要更新。请到「后台桌面」里点「立即更新」，等启动器自己重新打开、出现「启动游戏」，再点开始。"
 LAUNCH_UNCLEAR = "未能确认官方启动器状态"      # 不知道启动器开没开成。不能再开一次
 
 
@@ -120,12 +125,13 @@ STILL_THERE = "游戏里弹出了一个要你自己点的提示框，软件没�
 BOXES, FADE_S = 2, 5.               # 断线的框最多替他关这么多次；点了 × 以后，这么久还在才算没关掉
 INSIDE, STRANGE = "停在游戏里的某一页", "停在没见过的一页"      # 不用重开游戏，关掉那一页就是大世界。怎么走由外面定（camera.enter_world）
 LOADING = "游戏自己的加载画面"               # 只等。它说明用户已经登好了
+STORY = "正在放剧情"
 WAIT_S, SURE_S = 180, 8                         # 下面几种等这么久；一直是它，过了这么久才算数：标题页淡入、刚进大世界的那几眼也很像
 # 已经在游戏里面、只能等的几种：(刚看到时说什么, 等过了头说什么)。认是哪一种在 channel/lost.py
 WAITS = {
     "正在打架": ("有奇波在打你，软件先等着。请打完或者跑开，之后会自己接着走，最多等 3 分钟", "角色还在打架，等了 3 分钟也没停。请打完或者跑开，再点继续。"),
-    "正在放剧情": ("游戏像是正在放剧情，软件不会乱点。请看完这段剧情，看完会自己接着走；要是停在别的画面，请关掉它。最多等 3 分钟",
-                   "游戏像是还在放剧情，已经等了 3 分钟。请看完这段剧情，再点继续。"),
+    STORY: ("游戏像是正在放剧情，软件不会乱点。请看完这段剧情，看完会自己接着走；要是停在别的画面，请关掉它。最多等 3 分钟",
+            "游戏像是还在放剧情，已经等了 3 分钟。请看完这段剧情，再点继续。"),
     "小地图认不出": ("看着已经在大世界了，可是左上角的小地图认不出来，软件先等着。请看看它是不是被挡住了", "看着已经在大世界了，可是左上角的小地图一直认不出来。请看看它是不是被挡住了，再点继续。"),
 }
 SIGN_IN = "游戏要登录。请到「后台桌面」里登录，登好以后会自己接着进大世界，最多等 10 分钟"
@@ -140,6 +146,51 @@ RESOURCE_PROMPTS = ("需要更新", "需更新", "本地资源需要", "本地�
                     "更新中", "更新游戏", "版本过低", "版本不一致", "安装中", "正在安装",
                     "修复中", "需要修复", "检查更新", "正在校验", "更新客户端",
                     "立即下载", "开始下载", "开始更新", "立即安装", "立即修复", "资源合并中")
+
+
+# 头一次进游戏要下载、校验、编译画面，常常超过 3 分钟。画面上的数字还在变就接着等：每变一次最多再等 PROGRESS_S，一共不超过 PROGRESS_MOST_S。后一个写 0 就是老样子
+PROGRESS_S, PROGRESS_MOST_S = 120., 2400.
+# 看着像没见过的一页、像剧情，上面却写着数字的：头一回见先等 FIRST_S 看它变不变；变过的，停了 STILL_S 才不当成在准备资源。后一个要比 PROGRESS_S 短，到点以前还轮得到去按 Esc
+FIRST_S, STILL_S = 10., 90.
+_NUMBERS = re.compile(r"(?:\d+(?:\.\d+)?(?:[KMGT]i?B)?/)?\d+(?:\.\d+)?[KMGT]i?B|\d{1,3}(?:\.\d+)?%", re.IGNORECASE)
+
+
+def progress_text(boxes) -> str:
+    """这一眼写着的进度：百分之几、几 MB、几 GB，连成一小串。没有是空串。"""
+    names = (unicodedata.normalize("NFKC", "".join(str(box.name).split())) for box in boxes or ())
+    return " ".join(one for name in names for one in _NUMBERS.findall(name))[:60]
+
+
+class Progress:
+    """进度还在不在走。两种桌面都用，钟由外面给：prepare 给的是电脑的钟，_until_title 给的是等了多少秒。"""
+
+    def __init__(self, began):
+        self.most, self.until, self.at = began + PROGRESS_MOST_S, -math.inf, -math.inf         # until：凭进度最多等到什么时候；at：最近一次变
+        self.seen, self.changes, self.next_say = deque(maxlen=4), 0, math.inf       # 停在一个数上、这一眼那一眼认成两三样的，不算在走
+
+    def see(self, text, now):
+        if text and text not in self.seen:
+            self.seen.append(text)
+            self.changes += 1
+            self.at = now
+            self.until = max(self.until, min(now + PROGRESS_S, self.most))
+            if self.changes == 1:
+                self.next_say = now + 20.       # 平常进游戏也闪过几个百分数，不用说
+
+    def moving(self, now):
+        """真的变过，而且没停多久。画面上本来就写着一个数的不算。"""
+        return self.changes > 1 and now < self.until
+
+    def busy(self, text, now):
+        """这一眼就写着数字（text），而且刚变过：这一屏是在准备资源。画面上已经没有数字了的，前面走得再欢也不算。"""
+        return bool(text) and now < self.most and now - self.at < (STILL_S if self.changes > 1 else FIRST_S)
+
+    def due(self, now):
+        """该不该说一声到哪了。半分钟最多一句。"""
+        if not self.moving(now) or now < self.next_say:
+            return False
+        self.next_say = now + 30.
+        return True
 
 
 def _normalised_names(names: list[str]) -> list[str]:
@@ -393,6 +444,8 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
     # 除这一个按钮外还有别的登录字样，仍按登录页停下。
     welcome = any("欢迎回来" in name for name in names) and names.count("切换账号") == 1
     login_text = "".join(name for name in names if name != "切换账号") if welcome else joined
+    if activity(names) and not any(word in login_text for word in LOGIN_HARD):       # 游戏里的活跃页：「每日登录」「累计登录 5 天」是任务，不是要登录。盖着要密码、验证码的框的不算
+        return "未知", None
     if any(word in login_text for word in _LOGIN_WORDS):
         return "需要手动登录", None
     if _startup_matches(names):
@@ -460,7 +513,7 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
     elif "公告" in text:
         if (sum(name in close for name in names) != 1
                 or any(name not in close and name != "公告" and not _title_label(name) for name in names)):
-            return "请手动关闭公告", None
+            return NOTICE_PAGE, None
         targets = close
     elif any(word in text for word in ("加载中", "正在加载", "连接中")):
         return "等待", None
@@ -656,6 +709,8 @@ def watch_version(manager, leaving, each=lambda opened: None):
             if was and not now:
                 game_screen.back()
                 look_once(manager())
+            elif now:
+                game_screen.mind()
             was = now
             each(now)
         except Exception:
@@ -1230,6 +1285,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
     waiting = None
     update_frames = odd = 0                          # odd：连着几眼原来的字像外服
     pictured = None                                  # 最近存了图的那一眼，画面上是哪些字
+    itself = False                                   # 最近一眼要更新的是启动器自己
 
     def still_loading():
         """启动器刚打开时新闻栏还没画完，新闻标题里的「更新」会被当成更新提示（2026-12-21 实测）。
@@ -1281,6 +1337,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
                 if fresh:
                     pictured = names
                     _keep_block_shot(frame, names)
+                itself = "退出启动器" in "".join(_normalised_names(names))
                 try:
                     _check_launcher_page(names, frame, shot=names != pictured, update_shot=update_frames + 1 >= _UPDATE_FRAMES)
                 except (UpdateRequired, PageUnclear):
@@ -1345,7 +1402,7 @@ def start_via_launcher(agent, game, read_text, check, press, *, session, sleep=t
         raise LaunchPaused(NOT_OPENED[seen])
     except UpdateRequired:
         logger.info("启动器没有开出游戏：原因=updating")
-        raise UpdateRequired(UPDATE_FIRST) from None
+        raise UpdateRequired(UPDATE_LAUNCHER if itself else UPDATE_FIRST) from None
     finally:
         agent.try_call("configure", window=GAME_WINDOW)
 
@@ -1426,7 +1483,8 @@ _TITLE_UNCLEAR_LIMIT = 3
 _TITLE_UNCLEAR_S = 20.                           # 标题页上有说不准的字：背景在动，多半过一会儿就好，连着这么久都是才停
 _LOGIN = "需要手动登录"
 _LOGIN_WAIT_S = 600                              # 停在登录页就等用户登好，最多这么久
-PASSING = (_TITLE_UNCLEAR, "需要人工确认弹窗", _LOGIN, "需要手动处理游戏更新")       # 过场时常认错的几种，连着三眼都是才算
+NOTICE_PAGE = "请手动关闭公告"
+PASSING = (_TITLE_UNCLEAR, "需要人工确认弹窗", _LOGIN, "需要手动处理游戏更新", NOTICE_PAGE)       # 过场时常认错的几种，连着三眼都是才算
 
 
 def _review_title(agent, info, frame, inspect, name, x, y, check):
@@ -1461,17 +1519,19 @@ def _review_title(agent, info, frame, inspect, name, x, y, check):
 
 def prepare(manager, session, check, inspect, click, *, read_text=None, press_launcher=None,
             press_home=None, home_confirm=None, sleep=time.sleep, notify=None, language=None,
-            bound_agent=None, allow_entry=True, walk_back=None, began=None, puzzled=None, here=None):
+            bound_agent=None, allow_entry=True, walk_back=None, began=None, puzzled=None, here=None, progress=None):
     """一眼一眼看到进了大世界为止。inspect(画面) 说现在怎么样、点哪里；walk_back() 在它说停在哪一页时把人走回大世界，
     返回有没有进展（按过键，或者看清已经在大世界了），走不了由它抛错。began 是自己用的：开过启动器再从头看时，记着最早是什么时候开始的。
     puzzled：[kicked.Out]，非空就是说不清怎么到的标题页：做到一半才来的，或者看到过「退出登录」的框、没等看清就没了。这时见到标题页不点，照它停。
     看到过框又没了的，最后不管凭什么停下，外面都要照它说（camera.enter_world）。
-    here(游戏路径)：要开启动器以前先看一眼自己的桌面，见 on_own_desktop。"""
+    here(游戏路径)：要开启动器以前先看一眼自己的桌面，见 on_own_desktop。
+    progress()：刚才那一眼写着的进度（progress_text）。还在变就接着等，不给就只等 3 分钟。"""
     agent = bound_agent if bound_agent is not None else manager.child_session_client()
     next_shot = 0
     next_note = time.monotonic() + (10 if began is None else 90)       # 刚开起来的，加载要一分多钟，这时叫人关菜单只会让他糊涂
     started = time.monotonic() if began is None else began
     deadline = time.monotonic() + 180
+    going = Progress(started)
     next_front_note = 0
     closed_layers = set()
     handled = set()
@@ -1545,7 +1605,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                 # 这是新开的游戏。半路闪退的，先前等的剧情、登录和点过的标题页都不算数，从头看起
                 return prepare(manager, session, check, inspect, click, read_text=read_text, press_launcher=press_launcher, press_home=press_home,
                                home_confirm=home_confirm, sleep=sleep, notify=notify, language=language, bound_agent=bound_agent,
-                               allow_entry=allow_entry, walk_back=walk_back, began=started, puzzled=puzzled)
+                               allow_entry=allow_entry, walk_back=walk_back, began=started, puzzled=puzzled, progress=progress)
             since, late = ("", 0.), ""          # 开起来又没了：等过了头，别说成还在放剧情
         else:
             frame = agent.frame()
@@ -1630,6 +1690,14 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     signing, deadline = False, now + 180
                     if state == LOADING:
                         tell("登好了，正在进入大世界")
+                if progress is not None and not signing and state in ("等待", "未知", LOADING, STORY, STRANGE, _TITLE_UNCLEAR):
+                    going.see(text := progress(), now)
+                    deadline = max(deadline, going.until)
+                    if going.busy(text, now):           # 字少的像剧情、字多的像没见过的一页、底下带着备案的像认不清的标题页，其实是在下载、编译：只等，不按 Esc
+                        state = "未知" if state in (STORY, STRANGE, _TITLE_UNCLEAR) else state
+                        next_note = max(next_note, now + 60)
+                    if text and going.due(now):
+                        tell(f"游戏在准备资源，已经到 {text}，软件接着等")
                 said, late = "", late if state in ("未知", "等待") else ""
                 if state == LOADING or signing and state in LOOKED:         # 滑块、选号这些没见过的小页面，用户正在上面点
                     state = "未知"
@@ -1803,6 +1871,8 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                         click(x, y)
                         if once:
                             handled.add(kind)
+                            if kind == "标题":
+                                going = Progress(time.monotonic())          # 点进去以后的另算：标题页以前走过的数字，不能说明现在这一屏还在下载
                             logger.info("已确认%s操作，累计耗时 %.1f 秒", kind, time.monotonic() - started)
                             if signing:         # 登好了，也点进去了。标题页在登录框后面露一眼的不算
                                 signing, deadline = False, time.monotonic() + 180

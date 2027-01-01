@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from math import dist
+
+from cv2 import error as VisionError
+from ok.task.exceptions import CaptureBusyException, CaptureException, WaitFailedException
 
 from apmap.bsm.render import METERS_PER_PIXEL
 from src.kibo import goto, no_go
@@ -13,12 +17,14 @@ from src.kibo.run_summary import FOUND, BackfillEnd
 
 logger = logging.getLogger(__name__)
 
-HERE_M = 15.            # 离那里这么近，就是已经在了
+HERE_M = 10.            # 离那里这么近，就是已经在了。原来是 15 米：差 11、14 米的说到了，人没动（2026-12-31 实机 212616、212813）
+TOWN_M = 15.            # 城里、山洞里照旧这么近就算：再飞一次要先换模式、传送走，或者从洞口重新进
+ARRIVE_M = 5.           # 只差几十米的那一小段，飞的那边离它这么近才算到。平常照他设的到点半径（8 到 15 米），差十来米的一动不动就算到了
 NEAR_M = 30.            # 飞的那边给扫图放宽过，说「到了」时可能还差几十米：比这远的不算到
 # 飞的那边说的原话里有哪个词，就换成哪一句。从上往下先对上的算；都对不上的说「中途出了岔子」，原话在日志里
 PLAIN = ((("付费",), "路上碰到付费画面，停下了"), (("风险确认",), "你收回了键鼠风险那个勾"), (("禁飞", "边界", "空气墙", "城区"), "那里飞不进去"),
-         (("打起来",), "洞里的首领打起来了，先躲开了"), (("更新过",), "游戏更新过，这个洞软件要重新核对，先去不了"), (("受阻", "障碍", "脱困", "绕行", "困住", "挡着"), "路上有东西挡着，绕不过去"),
-         (("传送", "地图", "加载", "面板"), "没能传送过去"), (("多高", "高度对不上"), "认不准自己飞多高"),
+         (("打起来",), "洞里的首领打起来了，先躲开了"), (("更新过",), "游戏更新过，这个洞软件要重新核对，先去不了"), (("多人模式",), "弗利斯城里还是多人模式，坐骑飞不进去"), (("受阻", "障碍", "脱困", "绕行", "困住", "挡着"), "路上有东西挡着，绕不过去"),
+         (("弗利斯城里的传送点",), "弗利斯城里的传送点还没点亮，先自己去点亮它"), (("传送", "地图", "加载", "面板"), "没能传送过去"), (("多高", "高度对不上"), "认不准自己飞多高"),
          (("掉下来",), "从坐骑上掉下来了"), (("没飞起来",), "坐骑没飞起来"), (("坐骑", "骑乘", "起飞"), "没骑上坐骑"), (("定位", "位置", "自己在哪"), "认不出人在哪"))
 FOUND_SAID, SHORT = "路上看到了特殊奇波，照你的设置停在它旁边", "没能停到跟前"
 WALKED = "路上有东西挡着，绕不过去", "没骑上坐骑", "中途出了岔子", SHORT          # 走着去的也会落到这几句上，见 _on_foot
@@ -111,9 +117,25 @@ def _travel(task, asked, nav, state, fly, visit):
 
 def _once(task, asked, nav, state, fly, label, visit):
     """看人在哪、挑从哪边过去，飞一次。返回 (停在哪, 没到的缘故, 最后看到人在哪, 是不是不用再飞了)。"""
+    from src.tasks import city_hands
+    from src.tasks.KiboRouteTask import KiboRouteTask, NoStation
     here = _standing(task, state)
     if (cave := goto.den(asked)) is not None:
         return _into(task, asked, nav, state, fly, label, cave, here, visit)
+    city_hands.tidy(task, state)
+    waits = vars(task).get("_backfill_relocate") or vars(task).get("_transfer_pending") or here.located and no_go.walled_off(here.region, here.x, here.y)
+    if no_go.in_city(asked.region, asked.x, asked.y) and not waits and (left := _left(asked, here)) is not None and left <= TOWN_M:
+        return asked, "", here, True                     # 已经站在那里了：不替他换模式，也不传送走
+    if no_go.in_city(asked.region, asked.x, asked.y) and KiboRouteTask._exact_ready(nav, asked.region):          # 要先换成单人模式，才算得出从哪边飞进去
+        try:
+            why = city_hands.solo(task, state)
+        except LaunchPaused:
+            raise
+        except (RuntimeError, OSError, ValueError, CaptureException, CaptureBusyException, WaitFailedException, VisionError) as error:          # 没传送成的，再来一回
+            return asked, str(error), state(), isinstance(error, NoStation)
+        if why:
+            return asked, why, state(), city_hands.given_up(task)
+        here = _standing(task, state)
     # 上一次半路卡住的、传送到一半的、停在空气墙围住的首领洞里的，都先传送走
     away = bool(vars(task).pop("_backfill_relocate", False) or vars(task).get("_transfer_pending")
                 or here.located and no_go.walled_off(here.region, here.x, here.y))
@@ -125,25 +147,45 @@ def _once(task, asked, nav, state, fly, label, visit):
         task._mark_teleport_ground(here)             # 站在地上：高度从脚下的地面算起
     vars(task).pop("_backfill_blocked", None)        # 上次卡在半路的那一带，这回重新试
     task._backfill_relocate = away or bool(door)     # 挑好了先传送的要说死，不然那边看人更近，又改成照直飞，正好从首领头顶过
+    beside = near and door is None and _left(goal, here) <= TOWN_M
     task.info_set("进度", label)
     points = [Waypoint(*at, mount=True) for at in (*bends, (goal.x, goal.y))]
     try:
-        ok, why = fly(goal.region, points if bends else points[0], label, near and door is None)
+        with _closer(nav, near and door is None and _left(goal, here) <= NEAR_M):
+            ok, why = fly(goal.region, points if bends else points[0], label, near and door is None)
     except BackfillEnd as end:
         if str(end) == FOUND:
             task._release_forward_hard()             # 记着「已停」时松键不会取消游戏的自动前进，坐骑会自己一直往前飞
         return goal, str(end), state(), True
     here = state()
-    if ok and _there(goal, here):
+    left = _left(goal, here)
+    if ok and _there(goal, here) and not (beside and left is not None and left > HERE_M):
         return goal, "", here, True
+    if beside and left is not None and left <= NEAR_M:
+        vars(task).pop("_backfill_relocate", None)      # 只差十来米、中间过不去：停在这里，说还差几米。传送走再绕一大圈飞回来，多半还是停在这儿
+        return goal, SHORT if ok else why, here, True
     return goal, SHORT if ok else why, here, False
+
+
+@contextmanager
+def _closer(nav, short):
+    """这一程只有几十米的，要飞的那边停得近一点，飞完放回去。"""
+    kept = getattr(nav, "arrive_m", None)
+    if not short or not isinstance(kept, (int, float)):
+        yield
+        return
+    nav.arrive_m = min(kept, ARRIVE_M)
+    try:
+        yield
+    finally:
+        nav.arrive_m = kept
 
 
 def _into(task, asked, nav, state, fly, label, cave, here, visit):
     """去的是山洞里：能传送进去的传送，不能的从口上飞进去，停在走廊上离它最近的地方。"""
     from src.tasks import cave_hands
     goal = goto.settle(asked)
-    if (left := _left(goal, here)) is not None and left <= HERE_M:
+    if (left := _left(goal, here)) is not None and left <= TOWN_M:
         return goal, "", here, True
     if here.located and here.mounted is False:
         task._mark_teleport_ground(here)

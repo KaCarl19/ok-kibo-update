@@ -1,4 +1,4 @@
-"""当前跑图的补飞清单和中文总结。不读取历史录像、玩家数据或控制游戏。"""
+"""当前跑图回头补漏的清单和中文总结。不读取历史录像、玩家数据或控制游戏。"""
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import takewhile
@@ -7,15 +7,20 @@ import re
 from statistics import mean, median
 import time
 
+from src.kibo import place_text
+from src.kibo.chest_book import by_special, said
 
-TIME_UP = "补飞时间已到"
+
+BACK, UNCLEAR = "回头看", "没看清的特殊奇波"         # 路线飞完以后单独去的每一程，段名、进度都这样开头：「回头看 没看清的特殊奇波」。界面、tools/run_report.py、shadow_run.py 照它认
+TIME_UP = "回头看的时间到了"
 LOOK_S = 70.                              # 去看一只没看清的特殊奇波平均要这么久（2026-12-23 实飞 8 只，平均 67 秒）
 SPARE_S = 120.                            # 再加一笔：换图多花的（头一只 72 到 87 秒），和到点时正飞着、不打断的那一程（常要一分半）
 LOOKS_MIN = 20.                           # 补漏关着时，去看没看清的特殊奇波最多花这么多分钟
 CLOSED = "补漏关着，"                     # 开始去看以前、看完以后都是这么开头：那几分钟不算补漏用的，以后估时间不照它
 UNSURE = "可能还有 {} 只没看清"
 KEPT = "剩下的时间留给没看清的特殊奇波"
-FOUND = "已按发现特殊奇波后的设置停止补飞"      # 画面没问题，只是不飞了
+FOUND = "已按发现特殊奇波后的设置停下"      # 画面没问题，只是不飞了
+BESIDE = "旁边有特殊奇波"                # 总结里单数的一种，账上没有
 
 
 class Look(tuple):
@@ -26,12 +31,17 @@ class Look(tuple):
         return look
 
 
+def look_minutes(count):
+    """飞过去看清这几只大约几分钟。"""
+    return max(1, round(LOOK_S * count / 60))
+
+
 def _id(look):
     return getattr(look, "id", look)
 
 
 class BackfillEnd(Exception):
-    """正常结束补飞，不能被导航当成可重试的传送故障。"""
+    """正常结束回头补漏，不能被导航当成可重试的传送故障。"""
 
 
 @dataclass
@@ -67,10 +77,13 @@ class RunSummary:
         self.deadline = None
         self.cancelled = None
         self.pass_started = False
-        self.outcome = "未启动补飞"
-        self.unseen = 0          # 补飞停下时还没去看成的特殊奇波有几只
+        self.outcome = "没有回头补漏"
+        self.unseen = 0          # 回头看停下时还没去看成的特殊奇波有几只
         self.unsure = 0          # 这一趟看到过、到最后也没看清的特殊奇波几只，见 count_unsure
+        self.unsure_at = []      # 它们在哪：(图, x, y)
+        self.looks_only = False  # 这一趟一段路线都不飞，只回头看没看清的那几只
         self.looked = {}         # 专程去看过的：标记的编号 → 飞到了没有
+        self.asides = 0, 0       # 路上当场拐过去看没看清的特殊奇波：(几次, 看清几次)，见 look_aside
         self.since = time.time()
         self.flown = False       # 路线飞完、漏的也补完了，后面只是顺便捡
         self.picking = "捡蛋"    # 顺便捡的是哪一样
@@ -81,6 +94,12 @@ class RunSummary:
         self.chest_shut = ""     # 为什么这一趟不再开宝箱
         self.afar = {}           # 首领的名字 → 传送到它旁边转了一圈，围墙里还有几只只看到方向的
         self.catches = []        # 路上去抓过、或者碰到了没去抓的特殊奇波：catch_skips.Catch
+
+    def only_look(self, regions):
+        """这一趟一段路线都不飞，只回头看这几张图上没看清的特殊奇波。"""
+        self.looks_only, self.planned = True, ()
+        for region in regions:
+            self.maps[region]                    # 只看 maps 里有的图
 
     def begin(self, region, segment):
         """一段从头开始飞。前面飞过没成、又整段重来的，那一回没飞到的点不算数，这回飞到哪算哪。"""
@@ -117,7 +136,7 @@ class RunSummary:
         后面的图上还有特殊奇波没看的，一只留 LOOK_S 秒，另加 SPARE_S 秒，前面的图补漏时用不到这一段。
         covered(book) 给出算作已覆盖的目标；不给时只认账本确认的。gaps=False 不补跳点（回放的跳点是卡住过的地方）。
         looks 是要再去看一眼的 (图, x, y)，这趟没跑的图不去。补漏关着（minutes 是 0）的，只去看这几只，别的都不补。
-        more() 给出飞完以后还没看清的，补飞路上新看到的再去看一眼。
+        more() 给出飞完以后还没看清的，回头的路上新看到的再去看一眼。
         tour(图, {目标: (x, y)}) 把漏掉的排成几程：([(航点, 叫什么)], {去不了的: 为什么})，排不了给 None，就一个一个飞过去。"""
         from src.kibo.route_design import NO_TIME
         done = covered or (lambda book: book.scanned)
@@ -130,16 +149,16 @@ class RunSummary:
         except (TypeError, ValueError, OverflowError):
             minutes = math.nan
         if not math.isfinite(minutes):
-            self.outcome = "补飞时限无效，已跳过补飞"
+            self.outcome = "「跑完回头补漏」的分钟数填得不对，没有回头补漏"
             return
         closed = minutes <= 0
         if closed and not waiting:
-            self.outcome = "已关闭补飞"
+            self.outcome = "补漏关着，也没有没看清的特殊奇波"
             return
         if closed:
             minutes, books, gaps, tour = min(LOOKS_MIN, (LOOK_S * len(waiting) + SPARE_S) / 60), {}, False, None
         self.deadline = self.clock() + 60 * minutes
-        self.outcome = "补飞中断，保留剩余点"
+        self.outcome = "回头补漏半路断了，剩下的没去"
         visited = {}
 
         def see(look):
@@ -148,7 +167,7 @@ class RunSummary:
             if look in waiting:
                 waiting.remove(look)
             try:
-                visited[look] = navigate(look[0], make_point(*look[1:]), "没看清的特殊奇波")
+                visited[look] = navigate(look[0], make_point(*look[1:]), UNCLEAR)
             except BackfillEnd as end:
                 if str(end) == TIME_UP:
                     waiting.append(look)
@@ -164,7 +183,7 @@ class RunSummary:
                     gap.result = "回放不补点"
                     continue
                 if not gap.safe:
-                    gap.result = "边界限制，不补飞"
+                    gap.result = "在地图边界外，不去补"
                     continue
                 xy = gap.region, gap.point.x, gap.point.y
                 if xy not in visited:
@@ -235,7 +254,7 @@ class RunSummary:
                         for key in pending:
                             result.attempts.setdefault(key, KEPT)
                         break
-                    # 同一地图内就近补飞，途中顺带确认的目标不用专程再跑。
+                    # 同一地图内就近去补，途中顺带确认的目标不用专程再跑。
                     here = last.get(region)
                     key = min(pending, key=lambda k: (math.dist(here, book.targets[k]), k)) if here else min(pending)
                     pending.remove(key)
@@ -271,7 +290,7 @@ class RunSummary:
                 result.attempts.update(dict.fromkeys(keys, self.outcome))
             raise
         else:
-            self.outcome = CLOSED + "只去看了没看清的特殊奇波" if closed else "已完成一轮补飞"
+            self.outcome = CLOSED + "只去看了没看清的特殊奇波" if closed else "回头补漏补完了一轮"
         finally:
             self.deadline = None
             self.unseen = len(waiting)
@@ -281,8 +300,10 @@ class RunSummary:
 
     def count_unsure(self, marks):
         """这一趟看到过、现在还没看清的几只。marks 是 KiboMarks：看准了的、多半看错的它自己不算。飞到跟前看过、还是说不准的不算，那是看错了还没判。"""
-        self.unsure = sum(mark["last"] >= self.since and not self.looked.get(mark["id"])
-                          for region, result in self.maps.items() if result.segments for mark in marks.likely(region))
+        from src.kibo.snap import where
+        self.unsure_at = [(region, *where(mark["x"], mark["y"], mark.get("snap"))) for region, result in self.maps.items() if result.segments or self.looks_only
+                          for mark in marks.likely(region) if (self.looks_only or mark["last"] >= self.since) and not self.looked.get(mark["id"])]
+        self.unsure = len(self.unsure_at)
         same = marks.same()                  # 路上先当成另一只、后来算成同一只的，只数一次：要和地图上的星一样多
         for result in self.maps.values():
             for mark_id in [one for one in result.sightings if one in same]:
@@ -311,6 +332,8 @@ class RunSummary:
         """给玩家看的一句话：跑了多久、到没到终点、发现几只、漏了几个点。"""
         minutes = max(0, round((self.clock() - self.started) / 60))
         total = sum(len(r.segments) for r in self.maps.values())
+        if self.looks_only:
+            return self._look_line(names, minutes, stopped)
         if self.chests and not total:
             return self._chest_line(names, minutes, stopped or self.chest_shut)
         if self.eggs and not total:
@@ -334,23 +357,35 @@ class RunSummary:
             parts.append("、".join(names.get(region, region) for region in left) + "没跑")
         if self.unsure:
             parts.append(UNSURE.format(self.unsure))
-        if opened := self._chests()["开了"]:
-            parts.append(f"顺便开了 {opened} 个宝箱")
+        got = self._chests()
+        if got["开了"]:
+            parts.append(f"顺便开了 {got['开了']} 个宝箱")
+        if got[BESIDE]:
+            parts.append(f"{got[BESIDE]} 处宝箱旁边有特殊奇波，没去开")
         parts += self._picked()
         if stopped and self.flown:
             parts.append(f"{self.picking}半路停下了（{stopped}）")
-        ends = Counter(one.how for one in self.catches)
-        if ends["caught"]:
-            parts.append(f"抓到 {ends['caught']} 只")
-        if left := ends["spared"] + ends["left"] + ends["unsure"]:      # 跑掉的不在了，不算留着的
-            parts.append(f"留给你 {left} 只")
+        parts += self._caught()
         return f"{head}：" + "，".join(parts) + "。" + ("去「地图」看位置。" if found or self.unsure else "") + self._far()
+
+    def _look_line(self, names, minutes, stopped):
+        """只回头看的那种：没有第几段。"""
+        found = sum(len(result.sightings) for result in self.maps.values())
+        return (f"没跑完（{stopped}）" if stopped else "跑完了") + "：" + "，".join(
+            ["、".join(names.get(region, region) for region in self.maps), f"{BACK}{UNCLEAR}", f"用时 {minutes} 分钟",
+             f"发现特殊奇波 {found} 只" if found else "这趟没发现特殊奇波", *([UNSURE.format(self.unsure)] if self.unsure else []), *self._caught()]) + "。"
+
+    def _caught(self, what="只"):
+        ends = Counter(one.how for one in self.catches)
+        left = ends["spared"] + ends["left"] + ends["unsure"]           # 跑掉的不在了，不算留着的
+        return [f"{said} {n} {what}" for said, n in (("抓到", ends["caught"]), ("留给你", left)) if n]
 
     def _far(self):
         return "".join(f"{name}那里面可能还有 {n} 只特殊奇波，只看到方向，要你自己进去看。" for name, n in self.afar.items() if n)
 
     def _chests(self):
-        return Counter(state for _, _, state, _ in self.chests)
+        """每一种几处。旁边有特殊奇波、没去开的单数一种，不算在没看清里。"""
+        return Counter(BESIDE if by_special(state, why) else state for _, _, state, why in self.chests)
 
     def _picked(self):
         picked = sum(bool(egg) for _, _, egg, _ in self.eggs)
@@ -361,8 +396,8 @@ class RunSummary:
         return (f"没捡完（{stopped}）" if stopped else "捡宝箱结束") + "：" + "，".join(
             ["、".join(dict.fromkeys(names.get(region, region) for region, *_ in (*self.chests, *self.eggs))), f"用时 {minutes} 分钟", f"开了 {got['开了']} 个",
              *(say.format(got[state]) for state, say in (("没有", "{} 处今天没有"), ("没看清", "{} 处没看清"), ("没开成", "{} 处没开成"),
-                                                         ("宝箱怪", "碰到 {} 只宝箱怪（没理它）")) if got[state]),
-             *([f"还有 {left} 处没看"] if left else []), *self._picked()]) + "。"
+                                                         (BESIDE, "{} 处旁边有特殊奇波，没去开"), ("宝箱怪", "碰到 {} 只宝箱怪" + "（没理它）" * (not self.catches))) if got[state]),
+             *self._caught("只特殊奇波"), *([f"还有 {left} 处没看"] if left else []), *self._picked()]) + "。"
 
     def _egg_line(self, names, minutes, stopped):
         got = Counter(egg for _, _, egg, _ in self.eggs if egg)
@@ -377,13 +412,17 @@ class RunSummary:
         yield self.outcome if self.maps else ""
         if self.unseen:
             yield f"还有 {self.unseen} 只没看清的特殊奇波没来得及去。"
+        for region, x, y in self.unsure_at:
+            yield f"- 没看清的在：{place_text.full(region, x, y)}"
+        if self.asides[0]:
+            yield "路上拐过去看了 {} 次，当场看清 {} 次。".format(*self.asides)
         if far := self._far():
             yield far
         for region, nest, egg, why in self.eggs:
             yield f"- 蛋巢 {nest.id}（{names.get(region, region)} {nest.x:.0f}, {nest.y:.0f}）：" + (f"捡到「{egg}」" if egg else f"没捡成，{why}")
         for region, spot, state, why in self.chests:
-            how = {"没有": "今天没有", "宝箱怪": "这里有一只宝箱怪"}.get(state, state)
-            yield f"- 宝箱 {spot.id}（{names.get(region, region)} {spot.x:.0f}, {spot.y:.0f}）：" + "，".join(filter(None, (how, why)))
+            how = {"没有": "今天没有", "宝箱怪": "这里有一只宝箱怪"}.get(state)
+            yield f"- 宝箱 {spot.id}（{names.get(region, region)} {spot.x:.0f}, {spot.y:.0f}）：" + ("，".join(filter(None, (how, why))) if how else said(state, why))
         for region, result in self.maps.items():
             yield f"## {names.get(region, region)}"
             segments = result.segments
@@ -391,7 +430,7 @@ class RunSummary:
             yield "分段记录：" + "；".join(f"{k}（{v}）" for k, v in segments.items())
             gaps = [g for g in self.gaps.values() if g.region == region]
             remaining = [g for g in gaps if not g.resolved]
-            yield f"跳点：补飞前 {len(gaps)}，补飞后剩余 {len(remaining)}。"
+            yield f"没飞到的点：回头补之前 {len(gaps)} 个，补完还剩 {len(remaining)} 个。"
             for g in remaining:
                 yield f"- {g.segment}第 {g.index} 点（{g.point.x:.0f}, {g.point.y:.0f}）：{g.reason}；{g.result}"
             if (book := books.get(region)) is not None:
@@ -400,7 +439,7 @@ class RunSummary:
                 else:
                     estimated = book.scanned | (book.estimate.scanned if book.estimate is not None else set())
                     yield f"全图 {len(book.targets)} 个目标，按高度上界确认 {len(book.scanned)}，按估计高度含已确认 {len(estimated)}。"
-                    yield f"本轮补飞范围仍有 {len(result.targets - book.scanned)} 个上界未确认目标。"
+                    yield f"这一趟要看的里面，还有 {len(result.targets - book.scanned)} 个没确认看到。"
             for key, status in result.attempts.items():
                 yield f"- 扫描目标 {key}：{status}"
             yield f"特殊奇波记录 {len(result.sightings)} 处。"

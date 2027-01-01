@@ -191,11 +191,10 @@ class ExactGround:
 
     def tagged(self, x, y):
         wx, wz = self.data.world(x, y)
-        h = self.data.surface.at(wx, wz)
+        h, index = self.data.surface._point(wx, wz)
         if h is None:
             return ()
-        i, j, ok = self.data.surface._index([wx], [wz])
-        wet = bool(ok[0]) and bool(self.data.flags[j[0], i[0]] & WATER)
+        wet = bool(self.data.flags[index] & WATER)
         return ((h, WATER_TAG if wet else LAND_TAG),)
 
     def layers(self, x, y):

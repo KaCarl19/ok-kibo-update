@@ -6,6 +6,7 @@ from math import ceil, cos, dist, floor, isfinite, sin, tau
 
 import numpy as np
 
+from src.kibo import scan_range
 from src.kibo.obstacles import grid_detour, regional
 from src.kibo.no_go import zones
 from src.kibo.route import Waypoint
@@ -205,8 +206,9 @@ def _cover(coords, radius, inside, priority=0):
     return stops, masks
 
 
-def plan(points, start, region, m_per_px, *, inside, scan_m=100, cover_ratio=.8,
+def plan(points, start, region, m_per_px, *, inside, scan_m=None, cover_ratio=.8,
          max_minutes=5, speed=8, spacing_m=40):
+    scan_m = scan_range.metres() if scan_m is None else scan_m
     if not all(isfinite(v) and v > 0 for v in
                (m_per_px, scan_m, cover_ratio, speed, spacing_m, max_minutes)):
         raise ValueError("规划比例、半径、速度、间距和时限必须为正数")
@@ -284,14 +286,15 @@ class Segment:
     covered_ids: set
 
 
-# 扫描范围是以玩家为中心、半径 scan_m 的球体（主人实测 100 米）。离地 h 米时地面覆盖半径 = √(scan_m² − h²)，
-# 规划按 cover_ratio·scan_m = 80 米算，相当于假设离奇波高度差 ≤ 60 米；飞太高会漏扫，起飞爬升不要过久。
-def plan_segments(points, transfers, region, m_per_px, *, inside, scan_m=100, cover_ratio=.8,
+# 扫描范围是以玩家为中心、半径 scan_m 的球体，不给就问 scan_range。离地 h 米时地面覆盖半径 = √(scan_m² − h²)，
+# 规划按 cover_ratio·scan_m 算（100 米时是 80 米），相当于假设离奇波高度差 ≤ 60 米；飞太高会漏扫，起飞爬升不要过久。
+def plan_segments(points, transfers, region, m_per_px, *, inside, scan_m=None, cover_ratio=.8,
                   speed=8, spacing_m=40, segment_minutes=5, jump_m=0, avoid=(), avoid_m=60, setup_s=10, terrain=None, groups=(), single_segment=False, blocked=frozenset(), obstacles="auto", stats=None):
     """整图全覆盖：一次求出覆盖全部点的航点和顺序，再切成若干段，每段从最近的传送点出发。
 
     在有序航点间优化分段；按进场距离、段时长软目标及传送代价选择切点。
     """
+    scan_m = scan_range.metres() if scan_m is None else scan_m
     areas = zones(region, m_per_px)
     if obstacles == "auto":
         centers = tuple(tuple(sum(axis)/len(g) for axis in zip(*[(p.x,p.y) for p in g]))

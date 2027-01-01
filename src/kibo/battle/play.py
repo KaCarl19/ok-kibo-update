@@ -27,20 +27,25 @@ import cv2
 from apmap.bsm import special_kibo
 from apmap.bsm.calibrate import crop_roi, detect_minimap, roi_bounds
 from apmap.bsm.locator import minimap_visible
-from src.kibo import screen_marker
+from src.kibo import far_sight, run_pictures, screen_marker
 from src.kibo.channel.scenes import BANNED_KEYS
 from src.kibo.records import BEIJING
 
 from .arms import CAP_M, FAR_M
+from .blows import Blows
 from .controller import Controller, Intent, Reading
 from .heads import FRESH, VIEW, Heads, _apart, _side, assign, shift
-from .hud import ELEMENTS, TRUST, BattleHud, frame_box, look
+from .hud import ELEMENTS, TRUST, UNREAD, BattleHud, frame_box, look, unread
 from .policy import change, preset
 from .profile import basic
 
 logger = logging.getLogger(__name__)
+notice_log = logging.getLogger("ok.kibo.notice")            # 只有挂在 ok 底下的才写进软件的日志
 ROOT = Path(__file__).resolve().parents[3] / "user_data" / "fights"      # 只留本机
 KEEP, CLIPS = 20, 20        # 记录留最近多少场；一份记录里，没打的、像特殊奇波的，各最多存多少张小图
+PICTURE_BYTES = 64 << 20   # 盘慢时不能让六百张原图排着队等缩小。文字另算，诊断小图还可以多留一张 4K 原图
+CLIP_RESERVE = 32 << 20
+TRACE_FIGHT = False         # 只给本来就写本机记录的场次多记出手和收尾
 # 动作 → (默认键, 中文名)。默认键取自客户端键位表。手只认这些名字，别的一律不发。没有合击：它和「对话」「采集」是同一个 F 键，
 # 群落旁边常站着人、长着花，按下去打开的是对话。打小怪用不上，以后打首领要用，得先认右边有没有带 F 的那一行
 KEYS = {"attack": ("mouse_left", "普攻"), "heavy_attack": ("mouse_left", "重击"), "skill": ("e", "星鸣技"), "ultimate": ("r", "星决技"),
@@ -104,6 +109,12 @@ BOBS = .5                   # 正挥着，它往上飘一下、不到这么久�
 HOVER, HOVER_AGAIN = 2., 2.5             # 到了跟前还太高：最多等这么久就先放下，去打别的；走以前再看它一眼，还高就只再等 HOVER_AGAIN。HOVER 填 math.inf 就是老样子：等满 HANG，按「许不许挥」算，常常拖到十六秒
 HASTE = True                # 省掉用不着的停顿：往站位走的时候小地图糊一下不站住，还远就闪着跑；刷新点就这么几个、都倒了的，转圈快一点，不走回去转第二圈，也不按锁定找；锁着的那只名牌出了画面又露出来，还算它。填假就是老样子
 NEAR_SIZE = 1.12           # 来路看清了的，名牌放大到这么多倍才算到了刀口边：1 倍的还有七八米
+KEEP_ON, TRY_S, TRIES = True, 3., 3   # 够数以后锁着一只看不清是谁的，放手以前先弄清楚：带着自己的奇波、来路看清了的，站着隔空打这么久；个子高的锁着往后退，让名牌露出来。一处最多为几只这样。KEEP_ON 填假就是老样子：看 SHY_S 秒就放
+ASIDE_TALL, BESIDE_S = .6, 6.           # 来路没看清的，个子高的名牌偏开得比它高出星的这么多倍还多，说不准是不是它的：往后退才露出来的，这么久以内不认；认了的，不让自己的奇波隔空打。ASIDE_TALL 填 math.inf 就是老样子：偏二百二十像素以内都算它的
+ESCORT = True               # 带着星云伊欧、上场的就是她：天上的、隔着沟的不换人去打，站在原地让它打（它够得着三十米、头顶上）；来路没看清、看清了它头上没写 SPECIAL 的也一样。填假就是老样子
+NEARBY, CENTRE_S = 1.3, 2   # 一近一远两块单子上的名牌：近的那块大这么多倍以上，先转过去对正、再按锁定，最多对这么多回。以前按了锁到远的，追出去十来米，近的再没找到。NEARBY 填 math.inf 就是老样子：先打靠正中的
+FAR_KIN, FAR_PX = 6, 11.    # 顶着血条、圆标接连这么多眼认准了，单子上哪一种都没有（读到过一眼对得上的就不算）：还隔着六七米以上（圆标不到 FAR_PX 像素）、也没在咬人的，不走过去打，锁着的放掉。填 math.inf 就是老样子：看到了就去打
+ALIEN_HP = 20.              # 数成倒了以后，旁边冒出来一条掉过血的：圆标认准了、单子上哪一种都没有，血还剩百分之这么多以上的，不当成「刚才那只没倒」。只剩一口气的圆标常常认错成火（几趟里八回，血都不到 14），照旧
 SHY_S = 1.2                 # 只数够了以后，锁着一只看不到名牌的，最多看它这么久：是锁定自己跳过去的，不去追
 HANDY_SIZE = .85          # 名牌放大到这么多倍的，离人七八米以内
 HANDY_M = 8.                # 锁定挑中了单子外的小怪、离人这么近的：顺手打掉，不解开重锁（主人：宁愿错杀，也不要漏杀）。解开了，锁定多半又挑中它，12-29 实机第 11 场为它转了二十多秒。精英、特殊的照旧不碰。填 0 就是老样子
@@ -114,8 +125,13 @@ SOARS, SWAPS = 1., 3        # 锁着的飞得太高，这么久还没降下来�
 FUTILE = 30.                # 这么久一只没倒、一滴血没掉，眼前又只剩太高的、打不中的，就算了
 ROAM_M, HOME_M = 15., 12.   # 锁上的离最近的刷新点超过这么多米，就是别的群里的，不追；只数没够、人离站位又超过这么多米，走回去再看一圈
 QUIT_S, NEXT_M = 8., 12.   # 打倒过、还没够数的：最后一只倒下、最后看到够得着的以后，过了这么久就走；转完一圈没有的，下一个站位在 NEXT_M 米以内的不再去（站在这里就看得到那边），也不走回去。真记录：上一只倒下 5 秒以内走到站位的，31 回里 13 回又打到；转过一圈再去下一站的 18 回一只没有，走回去的 10 回也一只没有，花了 156 秒。QUIT_S 填 math.inf 就是老样子
+FROM_FIRST, LATE_LOOK_S, LATE_MORE_S, LATE_GAP_S, HERE_S = False, 2.5, 2., 6., .5     # 每只从自己倒下算十分钟，先来的时候后几只还没出来（late_until）：转完一圈没有的，隔 LATE_LOOK_S 秒原地再找，一直到该出来的那一刻再过 LATE_MORE_S 秒；这一阵里、连同过后 LATE_GAP_S 秒（重生自己会晚零到六秒），开打 HERE_S 秒以后才露面的一律满两秒才动手。FROM_FIRST 只管在跟前等后几只（late_until），不要打开：打着的时候小地图不画图标，这时候冒出来的特殊奇波防不住（2100 场打到 31 场，十秒里一下都不挥也还有 1 场）。流程改成照末一只倒下算，到了先站着看满再打（hunt_loop.FROM_VISIT）；收紧（hatch_until）一直管着
 LOOT, OWED_S = True, 1.5    # 照左边的掉落（尤尼）补数打倒几只；血条数的一直比掉落少，等这么久才补。LOOT 填假就是老样子：只看血条
-LEAVE_FULL = False          # 够数了、左边的掉落也对得上，就马上走，不再转一圈看旁边。「够数也转满一圈」是定好的约定，要主人点头才能打开；填真一处约省两秒
+LOOT_DOWN, DOWN_S, ALIVE_S = True, 3., 10.   # 血条数的已经够了，左边的掉落却一直（这么久）少，照掉落改没够：再仔细找一圈，每一面按一下锁定。一场只改一次；没找到、最近 ALIVE_S 秒也没有谁还剩三成血的，改回来，不为它再跑一趟。LOOT_DOWN 填假就是老样子：只往上补，不往下改
+DRY_KILLS, DRY_BOUTS = 6, 3   # 「尤尼」一天有个头，拿满了左边就不再出这一行（20261231_155946 打到第 98 分钟起一行都没有，过了凌晨四点又有了）：接连这么多场、一共打倒这么多只，一行都没出过，就当今天拿满了，只照血条数，不照掉落改。又看到一行就接着用。DRY_KILLS 填 math.inf 就是老样子
+LEAVE_FULL, DROPS_S, STAYS_SIZE = False, .9, .85         # 够数了、凭据齐了（_all_down），就马上走，不转那一圈。先关着：照三小时的真记录量，一圈平均只省 10 秒，不到定好的 15 秒（fight.md「第七轮」）。填真就打开。倒下以后这么久掉落才冒得出来；名牌放大到这么多倍（离人七八米以内）的才算在近处
+ON_US = True                # 打完以前先问有没有凭据说还有一只在打我们（_on_us）：有就不算完，接着找、接着打。填假就是老样子：只数够了、转一圈没看到就走
+LAGS, BITES, VEXED, VEXES = 1.5, 6., 20., 1       # 都倒了以后，技能栏过这么久还没变回来才算；掉血、伤着没倒的，这么久以内作数；为它从头到尾最多耗这么久、最多退开再找几圈
 STEER = False               # 先关着：模拟里不快，也没更稳（一千场里误伤差不多，每只还慢 0.2 秒），真游戏里锁定专挑正中的，也许不一样，填真试试。锁到单子外的小怪身上，眼前又看得到单子上的：解开以后不横着挪，马上转向单子上的那只走过去，走近了再锁。填假就是老样子：横着挪 0.7 秒再锁
 STRAY_S, AFTER_S, AFTER_WALK = 20., 8., 2.5     # 这么久以内还看到过，才往那边追；追着找一共最多花多久、头里走多久
 DASH_ON = 6.                # 打起来以后，离下一只这么远就闪着去。主人的手感大约是 3.5，会不会冲过头模拟量不出，实机第二轮再改
@@ -126,6 +142,7 @@ PLAIN, PEER = 20., 8.       # 血条上的圆标有这么大才认得清：十�
 
 SLOW = .11                  # 预警每一帧都看，其余的隔这么久看一次
 SCOUT = True                # 飞过来的路上一直看着小地图、没有特殊奇波的图标（百米外就亮）：早就站在这里的，名牌上看清三眼没写 SPECIAL 就打，不再等满 SETTLE。填假就是老样子：谁露面都等两秒
+STEADY_ELITE, BIG_PX, BIG_GAP_S, BIG_PX_OFF, HIGH_S, HIGH_HP = True, 30., .6, 200., 1.5, 40.     # 精英的长血条读数会乱跳（八成的一只读成 100、28、97、32、16），一只能数成好几只、每跳一回又从头等两秒。来路看清、左边的掉落也看得清的时候：圆标这么大的、读成精英的，不见不到 BIG_GAP_S 秒、挪不到 BIG_PX_OFF 像素又露出来还是它；血取最近 HIGH_S 秒里最高的；不见了、最近还剩 HIGH_HP 成血以上的不算倒，等掉落说话。填假就是老样子
 GAZE_S, OFF_DEG, LEAP_DEG = 2., 4., 20.          # 小地图上量出来的镜头方向：这么久没再量到就不信；和记着的差不到 OFF_DEG 度的不改（量的时候自己会跳一两度）；差 LEAP_DEG 度以上的，连着两眼一样才信
 ROUSE_S, SIC_S, SIC_M = 1., 6., 18.             # 带着奇波的时候，还没走到跟前就隔空挥一下，它才会去打锁着的那只：隔这么久再挥，奇波技隔这么久再放，离这么近以内才算。ROUSE_S 填 0 就是老样子：走到跟前才挥
 NEARER_M = 2.                                       # 打倒一只的时候，离挨着的那一群的刷新点比离自己的近这么多，就是那一群的
@@ -193,6 +210,7 @@ RANKS = 5.                  # 只打追着人咬的：知道队伍几级的，�
 EXTRA_S = 30.               # 只数够了以后，照样转一圈看旁边还有没有，看到的接着打。过了这么久就不再转头找，眼前看得到的照打，整处最多打多久由流程管（150 秒）。填 0 就是老样子：看一眼没有就走
 PEEL_S, PEELS = 1., 3       # 够得着、却因为有块名牌上面那一行让画面的边、图标挡着不许挥：等这么久就锁着往后退几步，让它露出来；一共退几回，挥过刀重新数
 BIG = 1.6                   # 名牌放大到这么多倍的，就在跟前几米
+RILED_S = 1.5                # 挨打了，单子上那一位等了这么久还没上来：不等了，用在场的打
 SORE = 15.                  # 单子外的精英追着打，血掉了这么多（百分之几），才还手
 STRAY = 5.                  # 单子外的精英甩不掉，这么久没看到单子上的就走，不留下来打它
 SPARES, SIDLE = 3, .7       # 锁上的不是要打的，解开过这么多次，就不再靠它找了；两倍这么多次还是，就不打了。每次往旁边挪这么久再试
@@ -275,18 +293,26 @@ class Fingers:
         self.last = {}          # 每个动作最近一次按下的时刻
         self.count, self.lags = 0, []           # count 是真做出来的几下：连点里游戏不理的那些不算
         self.idle = -math.inf   # 最近一次游戏不理的那一下是什么时候按的
+        self.trace = None
+
+    def _cancel(self, why):
+        pending, self.next = self.next, None
+        if self.trace and pending:
+            self.trace.cancel(pending[1].action, why)
 
     def take(self, intent, seen_at):
         """收下一个意图。已经有一个等着按了，普通的就不再收。"""
         now, urgent = self.port.now(), intent.hit is not None
         if intent.action in ("wait", "stop", "retreat"):
             if self.next and self.next[1].hit is None and (intent.action, self.next[1].action) != ("wait", "target"):       # 等下一刀的空当正好锁定
-                self.next = None
+                self._cancel(intent.action)
             return
         if urgent:
             if self.next and (self.next[1].action, self.next[1].hit) == (intent.action, intent.hit):
                 return
             self._let_go()
+            if self.trace and self.next:
+                self.trace.cancel(self.next[1].action, "urgent")  # 下面的新意图会直接盖掉它
         elif self.next or self.held and self.held[0] == "heavy_attack":
             return
         due = now if urgent else max(now, self.held[1] if self.held else now) + self.rnd.uniform(*self.hesitate)
@@ -330,7 +356,7 @@ class Fingers:
     def hush(self):
         """还没点下去的那一刀作废，正按着的照样按够。"""
         if self.next and self.next[1].action == "attack":
-            self.next = None
+            self._cancel("hush")
 
     def lift(self, name):
         """正按着的是它，就先松开。"""
@@ -340,14 +366,14 @@ class Fingers:
     def drop(self, *but):
         """按着的松开，还没按下去的作废。but 里的这几个动作留着：按着的到时候自己松，等着按的照样按。"""
         if self.next and self.next[1].action not in but:
-            self.next = None
+            self._cancel("drop")
         if self.held and self.held[0] not in but:
             self._let_go()
 
     def halt(self):
         """像有特殊奇波、旁边又冒出来一只：手上的全作废，只留躲招的那一下。约好了闪着赶路的那一下也作废，不然刚说站住，人又窜出去四米。"""
         if self.next and self.next[1].hit is None:
-            self.next = None
+            self._cancel("halt")
         self.drop("dodge")
 
     def _let_go(self):
@@ -356,26 +382,129 @@ class Fingers:
             self.port.up(name)
 
 
+class _FightTrace:
+    """只看已经读到的东西。一次只排一个动作，来源跟着它走，直到按下或作废。"""
+
+    def __init__(self, play):
+        self.play = play
+        self.order = self.corner = self.canceled = None
+        self.serial, self.pending = 0, {}
+        self.mode = self.last_reason = self.at = None
+        self.write(t=0., fight_trace=1)
+
+    def write(self, **row):
+        try:
+            self.play.diary.row(**row)
+        except Exception:
+            pass  # 额外的诊断写不出，也要照常松手
+
+    def cancel(self, name, why):
+        # 松手前不写记录。下一个动作、下一行原记录或退出时再写。
+        self.canceled = dict(t=round(self.play.port.now() - self.play.began, 3),
+                             cancel=name, cancel_by=why, **self.pending)
+        self.pending = {}
+
+    def flush(self):
+        if self.canceled:
+            self.write(**self.canceled)
+            self.canceled = None
+
+    def action(self, **row):
+        p = self.play
+        if "want" in row:
+            _, intent, seen, _ = p.fingers.next
+            self.serial += 1
+            defense = p.roused or intent.hit is not None or 0 <= seen - p.riled_at <= BITES
+            source = "companion" if intent is self.order else "defense" if defense else "normal"
+            self.pending = dict(action_id=self.serial, source=source, shot_t=round(seen - p.began, 3))
+            if intent.action == "attack":
+                bar = any(foe.locked for foe in p.foes or ())
+                locked = bar or p.star is not None
+                try:
+                    metres = p._metres() if locked else None
+                except (ArithmeticError, TypeError, ValueError):
+                    metres = None
+                by = ("bar" if bar else "plate") if metres is not None else None
+                self.pending.update(pet=p.pet, near=p.near, locked=locked, distance_by=by,
+                                    distance_m=round(metres, 2) if metres is not None else None)
+        if "press" in row:
+            row["down_t"] = round(p.fingers.last[row["press"]] - p.began, 3)
+        p._note(**row, **self.pending)
+        if "want" not in row:
+            self.pending = {}
+
+    def search(self, t, pressed, waits, enough):
+        # _on_us 会改状态，只用它这一次已经给出的答案。
+        if pressed:
+            self.mode = {"技能栏还是在打的样子": "engaged", "自己还在掉血": "bitten",
+                         "有一只伤着了没倒": "wounded"}.get(pressed, "under_attack")
+        elif waits:
+            self.mode = "spawn"
+        elif self.play.cut and not enough or self.play.short is not None:
+            self.mode = "loot"
+        elif t < self.play.turn_at and self.last_reason == "probe":
+            self.mode = "probe"
+        else:
+            self.mode = "sweep"
+
+    def report(self):
+        # 取这一拍原有的倒下或读屏时间。转镜头可能阻塞一阵，不能事后才算开始。
+        p, reason = self.play, self.mode
+        if p.says != NONE:
+            reason = "unclear"
+        elif not reason:
+            if p.holds:
+                reason = "unclear"
+            elif p.prey is not None and p.prey.high:
+                reason = "high"
+            elif p.leg:
+                reason = "move"
+            elif p.short is not None:
+                reason = "loot"
+            elif p.prey is not None or p.foes or p.star is not None or p.tally.rows:
+                reason = "confirm"
+            else:
+                reason = "unknown"
+        self.tail(reason, self.at)
+
+    def tail(self, reason, at=None):
+        p = self.play
+        if not p.tally.kills or reason == self.last_reason:
+            return
+        self.last_reason = reason
+        self.write(t=round(p.port.now() - p.began, 3) if at is None else at,
+                   tail_reason=reason, counted=p.tally.kills, foreign=p.foreign)
+
+
 # ---- 放哨：有没有特殊奇波 ----
+
+RIM_M = 43.                      # 小地图上图标钉在圆边，说明它离人至少这么多米（量过，kibo_marks.RIM_M 那里留了余地）
+
 
 class Lookout:
     """三个信号：小地图圆里的图标，主循环每一帧都看（约 4 毫秒）；画面上带米数的标记要 40 来毫秒，放在别的线程里看；头上写的字，由 Play 看到了来说（written）。
 
     看到一眼就说「像有」，手先停下，再安静一秒半才当是看花了。站着看满一秒还在、十秒里隔了一秒以上又看到，或者两个信号对上了，才说「有」，以后一直是有：
     「有」是要跑开的，而连着两帧几乎是同一瞬间，草木、花丛闪一下就会认错。反正「像有」的时候一下都不打。
-    打起来以后，图标和标记游戏都不显示，只剩头上的字；草木闪不出字来，看到两次就是有。
+    打起来以后，图标和标记游戏都不显示，只剩头上的字。隔 0.05 秒的两眼几乎是同一张画面，同一个错会错两次（12-30 玩家：精英怪叠在一起，白等十八分钟），所以要隔开 APART 秒、
+    又写在血条的同一个地方，才算准：真的那行字离血条多远是定死的，旁边另一条血条上的字会错开。还没算准的这一阵照样一下都不打；看到过不止一眼、或者有一眼看得清楚，后来又看不到了的，
+    也不当没有，照说「有」，只是记着没看清（faint）：真的不能因为差一眼就给打死。只瞟到一眼、又没看清的，和以前一样停一秒半再说没有。
     认不出小地图的那一眼说「看不清」，不能说成没有。keep 填假的不记仇：图标不见了一秒半，就又说没有，给抓完以后再看一眼用。
     left 是一个问法：有没有说好先不管、只在小地图边上露个方向的那几只。没有的给 None；有就再给一个问法：这几个图标（连同画面上的标记有多远，见 screen_marker.away）是不是都是它们。是的就当没看到。见 HuntPort._left_there。
+    floats 是刚问的那一张画面上，每个标记在哪、一百米以上的写着几米（screen_marker.where），认远处那只要用。
     """
     HOLD, STAY, AGAIN, BLUR = 1.5, 1., 10., 1.5
+    APART, SHIFT = .3, .06          # 头上的字，两眼隔开多久；离血条多远，两眼最多差几成血条宽。真图量过，准的最多差百分之五
     left = staticmethod(lambda: None)
+    floats = ()
 
     def __init__(self, told=lambda: False, keep=True):
         self.told, self.keep = told, keep           # told：定位线程自己也在认，它说有就是有
         self.template, self.scaled = special_kibo.load_template(), {}
         self.circle, self.tried = None, -math.inf
         self.icons, self.marked, self.words = (deque(maxlen=400) for _ in range(3))         # 看到小地图图标、画面上标记、头上写的字的时刻，够记满十秒
-        self.clue = None                                        # 最近一次看到的：(哪个信号, 几分像, 在画面上哪里, 哪一张)
+        self.lines = deque(maxlen=400)                          # 头上写的字，每一眼：(时刻, 写在血条的哪里，名字没有这一样是 None, 看清楚了没有)
+        self.clue = None                                        # 最近一次看到的：(哪个信号, 几分像, 在画面上哪里, 哪一张)，头上的字后面还跟着这一眼的 hud.Sign
         self.sure = False
         self.far_at = -math.inf                                 # 画面上的标记最近查到哪一张
         self.clean_at, self.quiet_from = -math.inf, None        # 最近一次看清没有；从什么时候起一直没有
@@ -391,7 +520,7 @@ class Lookout:
             self.icons.append(t)
         icons, marks, words = rows = [[at for at in tuple(seen) if t - at <= self.AGAIN] for seen in (self.icons, self.marked, self.words)]
         maybe = t - max((*icons, *marks, *words), default=-math.inf) <= self.HOLD
-        if (maybe or self.keep) and (sum(map(bool, rows)) > 1 or any(seen and seen[-1] - seen[0] > long for seen, long in zip(rows, (self.STAY - .01, self.STAY - .01, .05)))):
+        if (maybe or self.keep) and (sum(map(bool, rows)) > 1 or any(seen and seen[-1] - seen[0] > self.STAY - .01 for seen in (icons, marks)) or self._written_twice(t) or not maybe and self._half_seen(t)):
             self.sure = self.keep
             return FOUND
         if maybe or t - self.clean_at > self.BLUR:      # 好一阵没看清，或者中间根本没在看：安静了多久从头数
@@ -404,18 +533,38 @@ class Lookout:
 
     def far(self, frame, t):
         """在别的线程里做。没看到不说明什么：标记会被身子挡住。"""
-        judge = self.left()
-        seen = (screen_marker.find if judge is None else screen_marker.look)(frame, self.circle)
-        if seen and not (judge is not None and self.circle is not None and judge(self._icons(crop_roi(frame, roi_bounds(*self.circle)), [])[1], [screen_marker.away(one) for one in seen])):
+        judge, circle = self.left(), self.circle
+        seen = (screen_marker.find if judge is None else screen_marker.look)(frame, circle)
+        self.floats = screen_marker.where(frame, seen) if seen and judge is not None else ()
+        if self.floats and circle is None and far_sight.on() and all(read is not None and read >= far_sight.NUMBER_M for _, read, _ in self.floats):
+            return                                  # 新换的放哨，小地图还没找着，问不了：个个写着一百五十米以上的先不记，也不算看过了，等下一眼。有一个不是的照旧记
+        if seen and not (judge is not None and circle is not None and judge(self._icons(crop_roi(frame, roi_bounds(*circle)), [])[1], [screen_marker.away(one) for one in seen])):
             scale = frame.shape[0] / screen_marker.REFERENCE_H
             self.clue = "画面标记", seen[0].score, (round(seen[0].x * scale), round(seen[0].y * scale)), frame
             self.marked.append(t)
         self.far_at = t
 
-    def written(self, t, clue):
-        """它头上写着 SPECIAL，或者名字前面写着异色、闪光、星彩。clue 是凭什么说的，格式和 self.clue 一样。"""
+    def written(self, t, clue, place=None, clear=True):
+        """它头上写着 SPECIAL，或者名字前面写着异色、闪光、星彩。clue 是凭什么说的，格式和 self.clue 一样。place：写在血条、名牌的哪里；clear：这一眼看清楚了没有。"""
         self.clue = clue
         self.words.append(t)
+        self.lines.append((t, place, clear))
+
+    def _written_twice(self, t):
+        """头上的字算准了没有：隔开的两眼，写在血条的同一个地方；隔了一秒以上的，和图标一样，写在哪里都算。名字没有「哪里」；名牌换成了血条的，两边比不了，都不比。"""
+        lines = [line for line in tuple(self.lines) if t - line[0] <= self.AGAIN]
+        same = lambda a, b: a is None or b is None or a[0] != b[0] or math.dist(a[1:], b[1:]) <= self.SHIFT
+        return bool(lines) and lines[-1][0] - lines[0][0] > self.STAY or any(b[0] - a[0] >= self.APART - .01 and same(a[1], b[1]) for k, b in enumerate(lines) for a in lines[:k])
+
+    def _half_seen(self, t):
+        """头上的字没算准就看不到了，可是不能当没有：看到过不止一眼，或者有一眼看得清楚。名字照旧要认出两遍。"""
+        lines = [line for line in tuple(self.lines) if t - line[0] <= self.AGAIN]
+        return bool(lines) and (lines[-1][0] - lines[0][0] > .05 or any(place is not None and clear for _, place, clear in lines))
+
+    @property
+    def faint(self):
+        """说「有」只凭头上像写着 SPECIAL，一眼都没看清楚；小地图图标、画面上的标记、定位线程都没说过有。回去看了没有的，多半是看错了。"""
+        return bool(self.lines) and not any(clear for *_, clear in tuple(self.lines)) and not (self.icons or self.marked or self.told())
 
     def vouch(self, since):
         """别处替我们看着的：从那时候起一直没有。自己头几眼看到的照旧作数。"""
@@ -473,6 +622,40 @@ class Lookout:
         best = special_kibo.detect_location(part, self.template, scaled_templates=self.scaled, extra=more, circle=(cx - x, cy - y, radius))
         return best, [((x + u - cx) / radius, (y + v - cy) / radius) for u, v in (best[2], *(at for _, at in more or ()))] if best[0] else []
 
+    def away(self, frame):
+        """这一张里看到的特殊奇波，最近的一只离人至少几米。一只都没看到是无穷大，说不准是 0。
+        小地图上图标钉在圆边的，在 RIM_M 米开外；圆里头的一律当就在旁边。画面上的标记照它下面写的米数；读不出米数的，圆边上的图标够一只对一只才放心。
+        退回：去掉 marks 那一行里问 far 的。"""
+        part = None if self.circle is None else crop_roi(frame, roi_bounds(*self.circle))
+        if part is None or not minimap_visible(part):
+            return 0.
+        (x, y), (cx, cy, radius), more = roi_bounds(*self.circle)[:2], self.circle, []
+        found, _, spot = special_kibo.detect_location(part, self.template, scaled_templates=self.scaled, extra=more, circle=(cx - x, cy - y, radius))
+        icons = [spot, *(at for _, at in more)] if found else []
+        marks = [getattr(one, "far", None) if one.metres is None and far_sight.on() else one.metres for one in screen_marker.look(frame, self.circle)]          # 一百米以上的三位数也算读出来了：只有浮标、图标正好灭着的那一眼，不当它就在旁边
+        if not all(special_kibo.icon_to_map(0., 0., 1., at, part.shape[0])[2] for at in icons) or None in marks and len(marks) > len(icons):
+            return 0.
+        return min([RIM_M] * len(icons) + [float(one) for one in marks if one is not None], default=math.inf)
+
+
+def signal(says, clue):
+    """凭什么说像有、说有：在软件的日志里写一行，返回要记进这一趟记录的几样。clue 的格式见 Lookout.clue。"""
+    by, score, spot, _, *sign = clue
+    how = {name: getattr(sign[0], name) for name in ("red", "blue", "elite", "clear") if sign and hasattr(sign[0], name)}          # 头上的字：两头颜色差多少、像 ELITE 几分、看没看清楚
+    notice_log.info("特殊奇波：%s。信号是%s%s%s", says, "头上的字 SPECIAL" if by == "SPECIAL" else by, f"，像 {score:.2f} 分，在画面 {spot}" if score else "",
+                    "，右头比左头红 {red}、蓝 {blue}（真的都在 26 以上），像 ELITE {elite} 分，{0}".format("看清楚了" if how["clear"] else "没看清楚", **how) if how else "")
+    return dict(by=by, score=score and round(float(score), 2), at=spot, **how)
+
+
+def keep_signal(diary, clue, frame, ring):
+    """小地图那一圈，和看到的那一块，存成小图：认错了好找原因。"""
+    by, _, spot, seen, *_ = clue
+    k = frame.shape[1] / 1920
+    if ring is not None:
+        diary.clip(frame, [v / k for v in roi_bounds(*ring)], "小地图", "像特殊奇波")
+    if spot and by != "小地图图标":
+        diary.clip(seen, (spot[0] / k - 80, spot[1] / k - 80, spot[0] / k + 80, spot[1] / k + 80), "标记" if by == "画面标记" else "头上", "像特殊奇波")
+
 
 # ---- 数打倒了几只 ----
 
@@ -527,6 +710,7 @@ class _Bar:
     blind: float = 0.               # 到了跟前、头上那一行一直在画面外面，一共多久了
     part: int = 0                   # 离得近、圆标只对得上单子上的一半，几眼了；整个对得上过没有
     whole: bool = False
+    foreign: float = 0.             # 圆标认准了、单子上哪一种都没有，接连几眼了；有一眼对得上，以后都不算
     kin: int = 0                    # 精英的圆标和单子上的精英对得上，正的；对不上，负的。看一眼加减一
     alien: bool = False             # 只因为是单子外的精英才不打：碰着了没关系，真甩不掉也可以还手
     extra: bool = False             # 单子外的：打倒了也不算数
@@ -542,11 +726,24 @@ class _Bar:
     solo: bool = False              # 上一眼血条看不到，只看得到它身上的星
     trust: tuple | None = None      # 最近一回说得准是它的那一眼：(横, 竖, 几成血)。锁着它的星灭过，就不作数了
     doubt: bool = False             # 本来看够了，只因为两眼隔得久才从头看的
+    marks: frozenset = frozenset()  # 圆标认成过哪几种（只有精英用）；最近几眼读到的血；上一眼看到它的时候掉落有几行；最近一回靠 STEADY_ELITE 认回来是什么时候
+    highs: tuple = ()
+    coins: int = 0
+    kept: float = -math.inf
 
     @property
     def barred(self):
         """碰都不能碰的：说不准是谁的时候，宁可当成它。单子外的精英不用这么小心。"""
         return self.skip and not self.alien
+
+    @property
+    def large(self):
+        """精英：长血条，圆标比小怪贴着脸还大。偶尔有一眼会读成小怪。"""
+        return self.kind == "精英" or self.size >= BIG_PX
+
+    def high(self):
+        """最后看到它以前那一会儿，血最高读到过几成。"""
+        return max((hp for at, hp in self.highs if self.seen - at <= HIGH_S), default=0.)
 
     def rest(self):
         """不见了以后等多久才算打倒。残血的认不出血条（battle-hud.md），照刚才掉血的快慢，再留出一倍半的时间。"""
@@ -571,10 +768,12 @@ class Purse:
     KEEP, UP = .6, 12.          # 这么久没看到才当它淡掉了；往上挪不到这么多像素的，是认得有一点偏
 
     def __init__(self):
+        self.looks = deque(maxlen=60)           # 最近几眼：(什么时候, 看没看清)
         self.rows, self.count = [], 0           # 记着的每一行：[在第几行, 最近什么时候看到, 看清过几眼]，从上往下排；一共数出几行
 
     def take(self, rows, t):
         """这一眼看到的「尤尼」都在画面第几行。None 是没看清，不算。返回新添了几行。"""
+        self.looks.append((t, rows is not None))
         if rows is None:
             return 0
         olds, kept, before = [row for row in self.rows if t - row[1] <= self.KEEP], [], self.count
@@ -589,6 +788,28 @@ class Purse:
         self.rows = sorted([*kept, *(row for row in olds if row)])
         return self.count - before
 
+    def sees(self, t, seconds=DOWN_S):
+        """最近这么久一直在看、八成以上看得清：这时候说「没有新的掉落」才算数。"""
+        some = [seen for at, seen in tuple(self.looks) if t - at <= seconds]
+        return len(some) >= 5 and sum(some) >= .8 * len(some)
+
+
+class Drops:
+    """左边今天还出不出「尤尼」。一整趟共用一份（Play(drops=)）；没给的，每一场自己一份，也就从来不会当成拿满了。"""
+
+    def __init__(self):
+        self.kills = self.bouts = 0             # 从上一回看到「尤尼」以后，打倒了几只、打了几场
+        self.dry = False
+
+    def flows(self):
+        self.kills = self.bouts = 0
+        self.dry = False
+
+    def none(self, kills):
+        """一场打完，倒了几只，左边一直看得清、一行都没有。"""
+        self.kills, self.bouts = self.kills + kills, self.bouts + 1
+        self.dry = self.kills >= DRY_KILLS and self.bouts >= DRY_BOUTS
+
 
 class Tally:
     """头顶血条掉过血、又在画面中间不见了，算打倒一只；满着血不见了，正好刚挥过刀，也算：低档里一下就倒。是估的，被挡住的会数错。
@@ -599,6 +820,7 @@ class Tally:
         self.plates = plates        # 眼前那些名牌要是变成血条，会冒在哪里：(横, 竖, 是不是锁着挨了一刀、星刚灭了的那只的)
         self.rows, self.kills, self.hurt_at, self.last = [], 0, -math.inf, -math.inf
         self.drew = False           # 血低下去过没有，哪怕还没站住半秒：这一处动过手、它们没回满，别处要用
+        self.fallen_names = {}      # 当时真认出的名牌，给共栖的群落分账。只拿还在 gone 里的
         self.gone = []              # 数成打倒的：(什么时候, 那时候的血, 在画面上哪里横, 竖)
         self.own = 0.               # 上一眼以后自己转镜头，把画面上的往右挪了多少度
         self.strays = deque(maxlen=8)       # 要打的里面，走出画面、被挡住、没算打倒的：各是什么时候不见的
@@ -606,12 +828,17 @@ class Tally:
         self.lost = deque(maxlen=8)         # 不该打的里面，不见了的那几条
         self.alike = []             # 掉过血、不见了，只因为眼前有一条血一样多的才没算倒：各剩几成血。只留着记一笔，好和左边的掉落对
         self.shed = self.bite = 0.  # 上回打倒一只以后，一共打掉了百分之几的血，一口掉得最多的是多少。忽高忽低的不重复算
+        self.owing = -math.inf      # 掉过一大截血、没倒就看不到了的，最近一只是什么时候不见的；后来倒了一只就当是它
         self.away = -math.inf       # 星最近一次亮在别的、没有血条的一只身上，是什么时候
         self.ghost = None           # 说是锁着它、其实早看不到它的是哪一条
+        self.worn_at = -math.inf    # 要打的那只最近一次真掉血是什么时候。hurt_at 连单子外的也算
+        self.strange = lambda foe: False        # 这条血条上的圆标，是不是认准了单子上哪一种都没有（Play 填）
+        self.others = 0             # 单子外的打倒过没有：不算只数，收场那句话要说清楚。血条闪一下同一只会数两遍，只当有没有用
+        self.dry = False            # 左边今天不出「尤尼」了（Play.drops）：等不到掉落来补，精英不见了照血条的算
         self.helped = False         # 自己的奇波也在打：旁边冒出掉过血的，多半是它顺手打到的另一只
 
-    def take(self, foes, t, lit=False, blow=-math.inf, led=False, wary=False, lock=None, hands=math.inf, since=math.inf, star=None, dark=0., prey=None):
-        """lit：正闪着预警，光会盖住血条，这一会儿没看到不算不见了。blow 是最近一次出手的时刻。led：锁定可能正带着镜头转。wary：这里有不该打的种类。
+    def take(self, foes, t, lit=False, blow=-math.inf, led=False, wary=False, lock=None, hands=math.inf, since=math.inf, star=None, dark=0., prey=None, coins=None):
+        """coins：左边的掉落数出几行了，来路看清、掉落也看得清的才给（STEADY_ELITE），空的就是老样子。lit：正闪着预警，光会盖住血条，这一会儿没看到不算不见了。blow 是最近一次出手的时刻。led：锁定可能正带着镜头转。wary：这里有不该打的种类。
         lock：最近这一刀是锁着谁挥的，真；没锁着谁、我们自己解开的，空的；锁着的挨了刀，星灭了，假：多半倒了，锁定正换到下一只身上，镜头跟着转。since：从什么时候起一直锁着。
         锁着打的，满着血不见了的里面只有锁着的那只、正对着的那只算倒了，别的多半是镜头转开了；没锁着谁的，刀落在谁身上说不准，都算。
         hands：最近一次出手，什么招都算；自己的奇波放出来过，它会接着打，就当一直在出手。从露面起没挨过我们一下的，血读成多少都不算倒。
@@ -671,6 +898,9 @@ class Tally:
             for row in self.rows:
                 row.skip, row.alien = True, False
         moved_on = [row for i, row in enumerate(self.rows) if row.barred and i not in same and t - row.there <= BLINK]        # 刚才还在、这一眼没对上号的不该打的
+        if coins is not None and (pair := self._still_large(some, same, t, coins)):
+            same[pair[0]] = pair[1]
+            self.rows[pair[0]].kept = t
         for i, row in enumerate(self.rows):
             row.solo = row.solo or row.lone == t and i not in same
             if i in same or lit and (row.there >= last or t - row.there <= BLINK):
@@ -680,7 +910,7 @@ class Tally:
         for i, k in same.items():
             row = self.rows[i]
             alone_star, row.solo = row.solo and not some[k].locked, False
-            if alone_star or row.seen < last and row.lone < last and min(abs(bars[k][0] - x) for x in (row.x, row.turn, row.was)) > 120:         # 漏看了一眼，再露出来已经往旁边挪了一大截：可能是它倒了，另一只正好在旁边冒出来。上面写没写 SPECIAL 从头看。只看得到星的时候冒出来一条、星却不在它底下，也是另一只
+            if alone_star or row.kept < t and row.seen < last and row.lone < last and min(abs(bars[k][0] - x) for x in (row.x, row.turn, row.was)) > 120:         # 漏看了一眼，再露出来已经往旁边挪了一大截：可能是它倒了，另一只正好在旁边冒出来。上面写没写 SPECIAL 从头看。只看得到星的时候冒出来一条、星却不在它底下，也是另一只
                 row.clean, row.again = min(1, row.clean), 0
                 row.trust, row.doubt = None, False
             row.hit = None
@@ -692,6 +922,13 @@ class Tally:
             row.big, row.meek = min(9, row.big + 1) if row.kind == "精英" else max(0, row.big - 1), row.meek + (row.kind != "精英")
             row.was, row.turn, row.top, row.seen = row.x, row.x, row.y, t
             row.real = t
+            if coins is not None and row.large:
+                if coins > row.coins and row.coins and t - row.kept < 2.:          # 刚认回来的，掉落却多了一行：倒过一只，这一条是又冒出来的
+                    row.born, row.clean, row.again, row.trust, row.doubt = t, 0, 0, None, False
+                row.marks, row.coins = row.marks | frozenset(some[k].elements.value or ()), coins
+                if hp is not None:
+                    row.highs = (*(one for one in row.highs if t - one[0] <= HIGH_S), (t, hp))
+                    hp = max(one[1] for one in row.highs)
             if hp is None or t - hands >= 2. and some[k].hp.sure <= TRUST and hp < row.hp - 5:       # 看不到槽的尽头，血是照圆标大小推的。这两秒没出过手，血却少了一截：右边那截被自己的身子挡着，不作数
                 continue
             low, row.hp, row.prev = max(hp, row.hp), hp, row.hp         # 连着两眼都低才作数：读数允许差三点五
@@ -699,6 +936,7 @@ class Tally:
                 row.drop = None
             elif row.drop and t - row.drop[0] >= HOLDS:
                 self.hurt_at, row.drop = t, None
+                self.worn_at = self.worn_at if row.extra else t
             row.marked = max(row.marked, min(row.hp, row.prev))
             if low < row.marked - 1.5:          # 攒够了才算：血厚的一下只掉一点点。不该打的掉了血，不算打着了
                 if not row.skip and not HOLDS:
@@ -713,6 +951,8 @@ class Tally:
             hp = 100. if hp is None else hp
             back = next((one for one in reversed(self.gone) if t - one[0] < 8 and hp < 95 and hp <= one[1] + 3 and not (prey and one[0] < prey[0] and abs(x - prey[1]) < 160)), None)
             if self.helped and back is not None and back[1] >= 95 and (t - back[0] > HELPED[0] or math.dist(back[2:], (x, y)) > HELPED[1]):          # 不在原地冒出来的，不当成刚才那只没倒：蝴蝶打倒了，旁边的蛙被奇波打掉半管血，数就扣了回去，又找了十一秒、还多跑一趟（20261229_191356 第 6 场）
+                back = None
+            if back is not None and hp >= ALIEN_HP and self.strange(some[k]):          # 圆标都不一样，不会是刚倒的那只：四只蝴蝶都倒了，跳过来一只蛙，数就扣了一只，又找了四十秒、圈末还白跑一趟（20261231_122121 第 29 场）
                 back = None
             here = back is not None and t - back[0] < 1.5 and math.dist(back[2:], (x, y)) < 160         # 刚数成倒了的那只就在这里，顶着掉过血的血条：多半是它没倒
             twin = max((row for row in self.rows if row.there < last and row.kind == kind and hp <= row.hp + 10 and math.hypot(row.x - x, row.y - y) < 160),
@@ -734,6 +974,9 @@ class Tally:
             self.rows.append(_Bar(x, y, 100. if back else hp, hp, hp, t, edge, near, born, t, t, other, kind, head, was=x, turn=x, top=y,
                                   known=any(row.known for row in old), peered=peered))
             self.rows[-1].hold(some[k].locked, t, since)
+            if coins is not None:
+                own = self.rows[-1]
+                own.size, own.marks, own.highs, own.coins = where(some[k])[1], frozenset(some[k].elements.value or ()), ((t, hp),), coins
         for row in [row for row in self.rows if t - row.seen > row.rest()]:
             self.rows.remove(row)
             if row.skip:
@@ -745,10 +988,15 @@ class Tally:
             worn = row.first - max(row.hp, row.prev) >= 20 and hands >= row.born - .3           # 远处的小血条读数会乱跳，没挨过刀也会从一百跳到四十：露面以后真出过手、接连两眼都读得这么低才算
             worn |= self.helped and max(row.hp, row.prev) < 95 and row.held_at >= row.seen - .8          # 自己的奇波先隔空打掉一大截，血条才露出来：头一眼就只剩四成，再一刀倒了的，看不出掉了二十。锁着它、它掉过血、不见了，就是倒了（20261229_202422 第 14 场，两只都打倒了，数成零）
             if row.extra:
+                self.others += worn or bool(row.hit and row.mine)
+                continue
+            if coins is not None and not self.dry and row.large and row.high() >= HIGH_HP and coins <= row.coins and not (row.hit and row.mine):          # 刚才还剩四成以上、又没正挨着我们的刀的精英：多半只是读不出来，真倒了会多一行掉落（Play._loot 补上）。正挨着刀的照旧当场算：两只前后脚倒的，掉落那边常常只数得到一行
+                self.strays.append(t)
                 continue
             # 那一刀不是冲着它去的，剩的血还多，或者不见以前一秒里没出过手：转出了画面，不是倒了。眼前就有一条血一样多的，是同一条忽大忽小、记成了两条。自己的奇波在打的说不准，照数
             if worn and (hands < math.inf or self.helped) and not (row.hit and row.mine):
                 away = row.hp > 50 or row.hp > FAINT and hands < row.seen - 1.
+                self.owing = t if away and row.hp > FAINT else self.owing
                 if away or any(o.seen == t and o.born < row.seen and abs(o.hp - row.hp) < 2. for o in self.rows):
                     self.alike += [] if away else [round(row.hp)]
                     self.strays.append(t)
@@ -759,8 +1007,13 @@ class Tally:
                 if not row.hit or abs(row.x) >= 1e4 or row.edge and not row.mine:          # 刚挨过刀的，说不准是倒了还是走了：别处再冒出来的，不能当成是它。照镜头转了多少算已经甩出画面的，在画面边上、刀又不是冲着它去的，除外
                     self.strays.append(t)
                 continue
-            self.kills += 1
+            self.kills, self.owing = self.kills + 1, -math.inf
             self.gone.append((t, row.hp, row.x, row.y))
+            self.remember(row.head)
+
+    def remember(self, head):
+        if name := getattr(head, "named", None):
+            self.fallen_names[self.gone[-1]] = name
 
     def unsure(self, blow):
         """中间有一阵没在看。刚锁着挨过一刀、还满着血的那只，可能倒了、原地换了一只：说不准，不数，也不再记着它，回来看到的从头认。"""
@@ -785,9 +1038,23 @@ class Tally:
         for row in [row for row in gone if not row.extra]:
             self.kills += 1
             self.gone.append((t, 100., row.x, row.y))
+            self.remember(row.head)
         left = {i: n for n, i in enumerate(i for i, row in enumerate(self.rows) if not any(row is it for it in gone))}
         self.rows = [self.rows[i] for i in left]
         return {left[i]: k for i, k in same.items()}, {(left[i], k): far for (i, k), far in cost.items() if i in left}
+
+    def _still_large(self, some, same, t, coins):
+        """精英的血条断了一下、读数又高低乱跳，照老办法对不上号：眼前、账上都只有这么一条大的，前后隔得不久、挪得不远、圆标有两种一样、血刚才还多、掉落没多出一行，就还是它。返回 (第几行, 第几条)。
+        20261230_071853 第 87 场，一只剩八成血的精英一直没倒，三十秒里数到了八只。"""
+        big = [k for k, foe in enumerate(some) if foe.kind == "精英" or where(foe)[1] >= BIG_PX]
+        old = [i for i, row in enumerate(self.rows) if row.large]
+        if len(big) != 1 or len(old) != 1 or old[0] in same or big[0] in same.values():
+            return None
+        row, foe = self.rows[old[0]], some[big[0]]
+        if (row.skip or row.rare or row.extra or t - row.seen >= BIG_GAP_S or coins > row.coins or row.high() < HIGH_HP
+                or min(abs(_middle(foe) - x) for x in (row.x, row.turn, row.was)) >= BIG_PX_OFF or len(row.marks & frozenset(foe.elements.value or ())) < 2):
+            return None
+        return old[0], big[0]
 
     def _unclear(self, cost, same, slack):
         """要打的和不该打的对调一下也差不多说得通（镜头刚转过，一阵没在看，或者一只倒下、另一只凑了过来），就分不清谁是谁了：都不打。"""
@@ -896,6 +1163,7 @@ class Diary:
         """log 是文件名，name 是图片名的开头（可以带子文件夹），old() 是可以删掉的旧文件夹。"""
         self.folder, self.name, self.jobs, self.thread, self.clips = None, name, Queue(maxsize=601), None, Counter()
         self._sending, self._closed = Lock(), False
+        self._pictures, self._bytes = Counter(), 0
         try:
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             folder.mkdir(parents=True, exist_ok=True)
@@ -905,10 +1173,21 @@ class Diary:
             logger.warning("这一场的记录存不了，照样打", exc_info=True)
             return
         self.folder = folder
+        self._storage = run_pictures.share(folder)
         self.thread = Thread(target=self._write, args=(gone,), daemon=True, name="fight-diary")
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.thread = self.folder = None
+            self._finish_diary()
+            logger.warning("战斗记录线程没能启动，这一场照样打", exc_info=True)
 
     def row(self, **fields):
+        if self.folder is not None:
+            if "marked" in fields or fields.get("special"):
+                self._storage.note(marked=True)
+            elif "say" in fields or "end" in fields or "fell" in fields or "job" in fields:
+                self._storage.note()
         self._put(json.dumps(fields, ensure_ascii=False, default=str))
 
     def picture(self, frame, t):
@@ -917,44 +1196,90 @@ class Diary:
     def clip(self, frame, box, why, what="没打"):
         """把画面上这一块照原样存一张，以后对着改：没打的那一只头上那一块，像是特殊奇波的那一块。box 是 1920×1080 坐标。"""
         if self.clips[what] < CLIPS and getattr(frame, "ndim", 0) == 3:
-            self.clips[what] += 1
-            self._put(partial(self._cut, frame, box, f"{self.name}{what}_{self.clips[what]:02d}_{why}.png"))
+            name = f"{self.name}{what}_{self.clips[what] + 1:02d}_{why}.png"
+            if self._put(partial(self._cut, frame, box, name), clip=frame):
+                self.clips[what] += 1
 
     def _cut(self, frame, box, name):
         left, top, right, _ = frame_box(frame) or (0, 0, frame.shape[1], 0)
         k = (right - left) / 1920
         x0, y0, x1, y1 = (max(0, round(start + v * k)) for start, v in zip((left, top) * 2, box))
-        done, data = cv2.imencode(".png", frame[y0:y1, x0:x1])
+        part = frame[y0:y1, x0:x1].copy()
+        low, wide = round(top + .955 * 1080 * k) - y0, round(left + .3 * 1920 * k) - x0          # 左下角写着 UID：玩家打包日志时这些小块会带上，存的时候就涂黑
+        if low < y1 - y0 and wide > 0:
+            part[max(0, low):, :wide] = 0
+        done, data = cv2.imencode(".png", part)
         if done:
-            (self.folder / name).write_bytes(data.tobytes())
+            self._storage.write(self.folder / name, data.tobytes(), marked=True)
 
-    def _put(self, job):
+    def _put(self, job, *, clip=None):
         # 生产者与收工共用这把锁，写盘不拿锁。留最后一格给收工信号，队列满也能退出。
         with self._sending:
-            if self.thread is not None and not self._closed and self.jobs.qsize() < self.jobs.maxsize - 1:
-                self.jobs.put_nowait(job)
+            if self.thread is None or self._closed or self.jobs.qsize() >= self.jobs.maxsize - 1:
+                return False
+            # 一张画面可能又存整张又裁几块。任务本身拿着原图，最后一份写完以前编号不会被复用。
+            frame = job[0] if isinstance(job, tuple) else clip
+            if frame is not None and not self._storage.ready():
+                return False
+            key, size = None, getattr(frame, "nbytes", 0)
+            if size:
+                base = getattr(frame, "base", None)       # 只切了一小块的视图，也会留住整张底图
+                if getattr(base, "nbytes", 0) >= size:
+                    frame, size = base, base.nbytes
+                key = id(frame)
+                if not self._pictures[key]:
+                    if self._bytes + size > PICTURE_BYTES + (CLIP_RESERVE if clip is not None else 0):
+                        return False
+                    self._bytes += size
+                self._pictures[key] += 1
+            self.jobs.put_nowait((job, key, size))
+            return True
+
+    def _save(self, job):
+        if isinstance(job, str):
+            self.file.write(job + "\n")
+        elif callable(job):
+            job()
+        else:
+            frame, name = job
+            done, data = cv2.imencode(".jpg", cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if done:
+                self._storage.write(self.folder / f"{self.name}{name:06d}.jpg", data.tobytes())
 
     def _write(self, old):
+        try:
+            self._drain(old)
+        finally:
+            self._finish_diary()
+
+    def _finish_diary(self):
+        self._storage.release()
+        try:
+            self.file.close()
+        except OSError:
+            logger.warning("战斗记录最后几行可能没存上", exc_info=True)
+
+    def _drain(self, old):
         told = False
         for folder in old:
             shutil.rmtree(folder, ignore_errors=True)
-        while (job := self.jobs.get()) is not None:
+        while (item := self.jobs.get()) is not None:
+            job, key, size = item
             try:
-                if isinstance(job, str):
-                    self.file.write(job + "\n")
-                elif callable(job):
-                    job()
-                else:
-                    frame, name = job
-                    done, data = cv2.imencode(".jpg", cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 75])
-                    if done:
-                        (self.folder / f"{self.name}{name:06d}.jpg").write_bytes(data.tobytes())
+                self._save(job)
                 if self.jobs.empty():               # 闲下来就落盘：电脑蓝屏过，不能等到结束
                     self.file.flush()
-            except (OSError, cv2.error):
+            except (OSError, cv2.error, ValueError):
                 logger.log(logging.DEBUG if told else logging.WARNING, "战斗记录有一条没写上", exc_info=True)
                 told = True
-        self.file.close()
+            finally:
+                if size:
+                    with self._sending:
+                        self._pictures[key] -= 1
+                        if not self._pictures[key]:
+                            del self._pictures[key]
+                            self._bytes -= size
+                del item, job                 # 等下一条期间不留着刚写过的原图
 
     def close(self):
         if self.thread is not None:
@@ -997,6 +1322,12 @@ class _Prey:
     sky: float | None = None        # 星在画面高处、名牌一眼没见过，从什么时候起
     remote: tuple | None = None     # 锁上了、名牌一眼没见过，从什么时候开始朝它走的，那时候星在哪一行
     backing: float | None = None    # 名牌看不到，从什么时候开始往后退的
+    stood: tuple | None = None      # 那时候人站在哪（世界米）
+    drawn: bool = False             # 真退开过，名牌还是没露出来（_drew_back）
+    sounded: float | None = None    # 放手以前先弄清它是谁（KEEP_ON），从什么时候起、最晚到什么时候；那时候左边的掉落数出几行
+    sound_by: float = 0.
+    coins: int = 0
+    beside: bool = False            # 个子高的，认到它头上的那块名牌偏开太多：多半是旁边那只的（_its_own）
     left: float = math.inf          # 个子高的，还要走几米才到跟前：照名牌抬得最高的时候算，走多少减多少
     dark: float = 0.                # 上一次看到它的星以后，星灭了多久
     let: bool = False               # 名字没认清，照资料放行的
@@ -1119,9 +1450,11 @@ class Play:
 
     def __init__(self, port, team=(None, None, None), policy=None, *, minutes=3., level=None, lookout=None, reader=None, diary=None,
                  seed=None, hesitate=(.02, .06), names=None, alone=False, grand=False, sole=False, elements=(), telling=False, count=0, goals=(), tall=None, aloof=False,
-                 exact=False, clear=None, path=None, spot=None, unseen=None, scattered=True, post=None, homes=(), badges=None, arms=None, who=0, tell=lambda key, text: None, roused=False, scouted=False, lean=LEAN, gaze=None, pet=False, loyal=False, mine=0):
+                 exact=False, clear=None, path=None, spot=None, unseen=None, scattered=True, post=None, homes=(), badges=None, arms=None, who=0, tell=lambda key, text: None, roused=False, scouted=False, lean=LEAN, gaze=None, pet=False, loyal=False, mine=0, late_until=-math.inf, hatch_until=-math.inf, lulled=lambda seconds: None, drops=None):
         policy = replace(policy or preset("稳妥"), lag_ms=LAG_MS, max_s=1800)       # 打多久由这里管
         self.port, self.level, self.diary, self.policy, self.alone, self.grand, self.sole, self.count = port, level, diary, policy, alone, grand, sole, count
+        self.late_until, self.lulled, self.lull_at = late_until if FROM_FIRST and count > 0 else -math.inf, lulled, -math.inf          # 上一批最后倒下的那只，这一刻该重生了；站在跟前等它们等了几秒，报给流程
+        self.hatch_until = max(self.late_until, hatch_until if count > 0 else -math.inf)         # 到这一刻都还可能有新的冒出来（_late）。还没到重生的点就打起来的，只收紧，不为它们留下
         self.sicced = self.sicced_at = -math.inf                 # 正让奇波打着的是哪一只（锁上它的时刻）；从什么时候开始打它的
         self.kibo_lit, self.sic_at = False, -math.inf           # 奇波技的图标亮不亮；最近一回隔空挥一下、让奇波去打是什么时候
         self.reared = 0                         # 打倒第几只以后，为头顶上那只往后退过了
@@ -1133,9 +1466,12 @@ class Play:
         self.lookout, self.reader, self.brain = lookout or Lookout(), reader or BattleHud(), Controller([_plain(one) for one in team], policy)
         self.fingers = Fingers(port, self.brain, random.Random(seed), hesitate, log=self._note)
         self.heads = Heads(names, rare=self.lookout.written, level=lambda level: self.roused or self.levels.append(level))         # 只打顶着血条的：旁边没招惹过的几级不算数
+        if getattr(port, "asks", None) is not None:             # 日服打了汉化的：名字没读懂的那几只不打（_Quick.read_name）
+            self.heads.plain, self.heads.strange = lambda: port.plain, port.odd_name
         self.heads.high = {name for name, metres in self.tall.items() if metres >= TALL}
         self.tally, self.end, self.said = Tally(self._whose, lambda t: [(head.x, head.y + 20, self.jumping and self.prey is not None and head is self.prey.head)
                                                                        for head in self.heads.steady(t, .35)]), None, ""
+        self.tally.strange = self._strange
         self.scouted, self.pops = SCOUT and scouted and not roused, {}          # 来的路上看清了这里没有特殊奇波；(哪块名牌, 什么时候露面的) → 是不是刚在眼前冒出来的
         if self.scouted:
             self.lookout.vouch(port.now() - SETTLE)
@@ -1144,6 +1480,11 @@ class Play:
         self.empty = self.unread = False    # 只看不打时转满了一圈：一只也没有；有名牌，字一直认不出来
         self.counted = self.spares = 0      # 上次清零时打倒了几只；锁上了又解开过几次
         self.puzzled = 0.                   # 对着认不出的名字，前前后后一共花了多久
+        self.centred = {}                           # 为了先打近的那只，朝哪块名牌对正过几回
+        self.riled_at = -math.inf                   # 流程说挨打了，最近一回是什么时候
+        self.tries = 0                              # 放手以前先弄清是谁（_sounds），一处为几只这样过
+        self.vex_at, self.vexes = None, 0           # 从什么时候起有凭据说还有一只在打我们，为它退开又找过几圈
+        self.flown = False                  # 有没有飞着的：锁着量出来过太高、后来没看到它降下来，或者名牌在高处看清过
         self.beyond = self.shied = 0        # 怎么走都够不着、放过了几回；名字、圆标认不清，没敢打的有几回
         self.exact, self.clear, self.post, self.post_at = exact and count > 0, clear, post, -math.inf
         self.path = path                    # path(右边几度, 几米)：对着碰撞网格，走到那里先朝哪边迈。(右边几度, 到拐弯几米, 一共几米, 走到头还差几米)；走不近了头一样是 None；认不出自己在哪整个是 None
@@ -1154,6 +1495,7 @@ class Play:
         self.last_far = -math.inf, 3., 0.   # 最近一眼锁着的那只：(什么时候, 离人几米, 在镜头右边几度)
         self.fars = deque(maxlen=60)        # 上面那个的老账：(什么时候, 几米, 在哪个方向（照 heads.pan 算）)
         self.stood_at, self.felled_at, self.rechecks = [], [], 0          # 转完一圈时站在哪；打倒时站在哪；为没看过的刷新点多走过几回
+        self.nooks = None, False            # 够数以后问过的：那时候转完几圈、打倒几只，还有没有没看过的角落
         self.sicno = None                   # 这一眼为什么没让奇波隔空打，记一笔
         self.skirts, self.skirt_at = 0, -math.inf          # 有东西挡在中间、横着绕开过几回；什么时候才能再绕
         self.anchor, self.anchor_at, self.trod_at = None, -math.inf, -math.inf          # 按着走的时候最近一次真挪开的地方、时刻；最近一眼还按着
@@ -1166,6 +1508,7 @@ class Play:
         self.ready = self.free = False      # 这一眼许不许往前走、许不许出手
         self.swaps, self.freed_at = 0, -math.inf        # 锁着的飞得太高，换去打低的：倒下一只以前换过几回；最近一次特意解开是什么时候
         self.many, self.count_at, self.shown = 0, -math.inf, 0      # 一眼里同时看得到的加上打倒的，最多几只；最近数的是哪一张画面、数出几只
+        self.crowd = self.close = 0         # 同上，只数近处的（STAYS_SIZE）：最多几只；最近那一张数出几只
         self.gain_at = math.inf             # 最近一次有进展：倒了一只、血真的往下掉了。头一次碰上谁也从这里算起
         self.glimpse = -math.inf, 0.        # 最近一回看到还能打的，是什么时候、在哪个方向
         self.chase, self.chased_at = None, -math.inf    # 没打完、都看不到了，从什么时候起朝它们那边追着找；最近一次还在找是什么时候
@@ -1219,6 +1562,7 @@ class Play:
         self.outsider_at = -math.inf        # 最近一次看到一块认准了是单子外的名牌，是什么时候
         self.aloft_at = -math.inf, 0.       # 最近一回放过一只飞得太高、名牌一直没看到的，是什么时候、它在哪个方向。和上面那个分开：同一个方向低处的照打
         self.shun_at = -math.inf, 0.        # 最近一回解开别的群里的，是什么时候、它在哪个方向
+        self.bites = math.inf               # 跑开的时候挨了几口就不跑了（外面填，群落循环的「挨打就还手」）。不填就跑满
         self.pinned = "unsure"              # 上一回没跑开是哪一种：chased 真有谁追着打；unsure 说不准
         self.posts = tuple(goals)           # 要去看的站位。goals 是还没去的，heading 是正往头一个那里走
         self.goals, self.heading = list(goals), bool(goals)
@@ -1240,6 +1584,8 @@ class Play:
         self.calm, self.crowd_at = 0, -math.inf         # 接连几眼跟前的血条头上都没写 SPECIAL；最近一次围着一堆是什么时候
         self.peeks, self.holds = 0, []          # 为高处那只多看过几回；这一眼不许挥的缘故
         self.skied, self.rear = [], (0., 0.)            # 在高处看清过、还没打的那几块名牌；为了看它们，从什么时候到什么时候往后退
+        self.nipped = -math.inf             # 转着找、眼前没有谁，却挨了一口：最近一次是什么时候
+        self.cut, self.sums, self.alive_at, self.cut_from = 0, deque(maxlen=60), -math.inf, -math.inf         # 照掉落往下改了几只；最近几秒每一眼数的是几只；最近一次看到单子上的还剩三成血以上；改以前最后一只是什么时候倒的
         self.owed = self.even = 0           # 照掉落补数了几只；从血条数到几只的时候起，对着掉落数
         self.glanced = -math.inf, -1        # 走以前回头再看先放下的那只：什么时候看的、那时候打倒了几只
         self.askew = -math.inf              # 它就在跟前、偏到一边去了，停脚等镜头跟过来，等到什么时候
@@ -1258,14 +1604,20 @@ class Play:
         self.square_at = -math.inf          # 最近一次往前走满了 SQUARED_S、没转过弯：那时候人脸和镜头朝着一边
         self.forth_at = self.bent_at = -math.inf        # 最近一次按着往前走；最近一次转了大半个弯、横着走、往后退
         self.struck_at = None               # 第一次出手
+        self.reader.tallest = max((self.tall.get(name, 0.) for name in (getattr(names, "first", None) or getattr(names, "wanted", ()))), default=0.)
+        self.reader.tallest *= ON_US and self.reader.tallest >= TALL
         port.aside(.05, self.lookout.far)
         port.aside(.12, lambda frame, t: self.heads.take(frame, t, self.reader))
-        port.aside(.12, lambda frame, t: self.heads.read(self.reader, port.read))
+        port.aside(.12, lambda frame, t: self.heads.read(self.reader, getattr(port, "read_name", port.read)))
         port.aside(.7, self._words)
         self.hung_up, self.extra_at = False, -math.inf                  # 开打以前就挂在左边的掉落认过没有；最近一次看到单子外的血条
+        self.drops, self.drops_told = drops or Drops(), False           # 左边今天还出不出「尤尼」；这一场算过没有
         self.purse, self.coins, self.short = Purse(), 0, None           # 左边的掉落；从第几行起算；从什么时候起血条数的比掉落的少
         if LOOT and (spoils := getattr(self.reader, "spoils", None)):
             port.aside(.2, lambda frame, t: self._pocket(spoils(frame), t))
+        self._trace = _FightTrace(self) if TRACE_FIGHT and self.diary else None
+        if self._trace:
+            self.fingers.trace, self.fingers.log = self._trace, self._trace.action
 
     # ---- 对外 ----
 
@@ -1323,6 +1675,14 @@ class Play:
         """有没有不该打的正顶着血条在旁边：招惹过的，或者自己冲上来的精英怪。它贴着脸的时候血条常常认不出来，所以三秒内看到过就算。"""
         return self.seen_t - self.company_at < 3.
 
+    def rile(self):
+        """自己真的挨了咬（battle/blows.py）：单子外的精英也马上还手，不等血掉一成半。单子上那一位还没上来、已经等了一会儿的，不等了，用在场的打。
+        主人 2026-12-30：「挨打了就要还击不然会死，除了特殊奇波」。特殊的、说不清的照旧一下不打：那几道检查不归这里管。"""
+        self.riled_at = self.seen_t
+        self._turn_on()
+        if self.who and self._awaits() and self.stood + self.waited >= RILED_S:
+            self._pass_over("bitten", "正在挨打，等不及换她上来")
+
     def strike(self, seconds=.3):
         """打一小段，返回时手上没有攻击键；正走着的接着走，由下一段或者 cease() 来松。还没完返回 None；完了返回 End，以后一直是它，不会再出手。"""
         now = self.port.now()
@@ -1351,15 +1711,34 @@ class Play:
     def release(self):
         self.cease()
         self.port.release()
+        if self._trace:
+            self._trace.flush()
+            if self.end is None:
+                self._trace.write(t=round(self.port.now() - self.began, 3), trace_stop=True)
+        self._tell_drops()                      # 先松开键再记账
+
+    def _tell_drops(self):
+        """这一场收手了：倒了几只、左边一行「尤尼」都没有的，告诉一整趟共用的那一份。最后几秒没看清的不算。"""
+        if self.drops_told or not LOOT:
+            return
+        self.drops_told = True
+        looks = self.purse.looks
+        kills = self.tally.kills + self.cut         # 照掉落改少了、还没改回来的也算
+        if kills and not self.purse.count and looks and self.purse.sees(looks[-1][0]):
+            self.drops.none(kills)
+            if self.drops.dry:
+                self._note(dry=self.drops.kills)
 
     def retreat(self, seconds=25.):
         """往镜头这边跑，跑到三秒没有敌人跟着。成了返回 True。这期间只躲，不出手。
+        跑着挨了 bites 口的不接着跑：往后退着跑甩不掉它，二十几秒血能掉掉大半（20261231_040905 从满血跑到三成），pinned 说 bitten。
         没成的，pinned 说是哪一种。血条、预警、掉血、首领血条，看到过两样的才算真有谁追着打：没打起来的时候，路边的灯、别人在旁边打的那只，也会像其中一样（玩家 2026-12-24）。"""
         self.cease()
         self._say("正在跑开")
         self.brain.end, self.pinned = Intent("retreat", "先撤"), "unsure"
         began, calm, looks, signs, way = self.port.now(), None, 0, set(), None
         lit = dark = None                           # 预警从什么时候起一直没歇过；从什么时候起没亮
+        blows, bit = Blows(), set()
         until = began + seconds
         self.ui_at = self.got_at = began            # 以前那一阵没在看，不算看不到：不然一眼都没看就说跑不开
         try:
@@ -1379,6 +1758,11 @@ class Play:
                 way = "back" if gone % 5 < 3.5 else "left" if gone % 10 < 5 else "right"
                 self._go(way)
                 reading = self.reader.read(shot.frame, shot.t)
+                blows.take(shot.t, reading.active, reading.hp)
+                bit |= {tuple(blows.bites[-1][:1])} if blows.bit == shot.t else set()
+                if len(bit) >= self.bites:
+                    self.pinned = "bitten"
+                    return False
                 intent = self.brain.react(reading)
                 if intent is not None and intent.action == "dodge":
                     self.fingers.take(intent, shot.t)
@@ -1465,7 +1849,11 @@ class Play:
             self.fingers.tick()
         if t >= self.slow_at:
             self.slow_at = t + SLOW
+            if self._trace:
+                self._trace.mode = self._trace.at = None
             self._think(shot, free, ready)
+            if self._trace and self.end is None and self.tally.kills:
+                self._trace.report()
         elif self.fresh:
             self._peep(shot.frame, t)
 
@@ -1473,7 +1861,7 @@ class Play:
         """来的路上小地图一路看清了没有特殊奇波、刚落地这几秒：眼前的本来就在这里，不为「又多出来一只」从头等两秒。真是在眼前冒出来的、露面还不满两秒的，照旧等。
         12-29 实机（20261229_183808）十六场里十一场，锁上以后还白站一秒多，头一刀都在第 2.5 秒。"""
         return (SWIFT_AIM and HASTE and self.scouted and self.pet and t - self.began <= EASE_S and self.lookout.clean_at >= t - .3 and not self.heads.lurking(t)
-                and not any(self._popped(head, t) and not self._ripe(head, t) for head in self.heads.fresh(t)))
+                and not any((self._popped(head, t) or self._late(head.born)) and not self._ripe(head, t) for head in self.heads.fresh(t)))
 
     def _peep(self, frame, t):
         """有血条还没看够，两次细看中间的那一张也看看它头上有没有 SPECIAL：看够眼数只用一半的工夫。对得准是哪一条的才算看过一眼。"""
@@ -1489,6 +1877,8 @@ class Play:
             self.fingers.halt()
             self._stow(t)
             self._go(None)
+            if self._trace:
+                self._trace.tail("unclear")
 
     def _stow(self, t):
         """像有特殊奇波：先把自己的奇波收回来，它在外面会自己接着打，特殊的那只会被它打死。只按这一下，再按又出来了；虚惊一场的，下一处开打前再召。"""
@@ -1513,16 +1903,18 @@ class Play:
 
     def _tell(self, says, frame):
         """有没有特殊奇波，说法变了，记一笔。说像有、说有的，写上是哪个信号、几分像、在画面上哪里，再把小地图那一圈和看到的那一块存下来：认错了好找原因。"""
-        by, score, spot, seen = (getattr(self.lookout, "clue", None) if says in (MAYBE, FOUND) else None) or (None,) * 4
-        signs = {name: round(at - self.began, 2) for name, at in self.lookout.firsts().items()} if by else {}         # 图标、标记、头上的字各是第几秒头一次看到的；眼前那几块名牌露面多久了
-        self._note(special=says, **{} if by is None else dict(by=by, score=score and round(float(score), 2), at=spot, signs=signs,
-                                                              plates=[(round(head.x), round(head.born - self.began, 2)) for head in self.heads.fresh(self.seen_t)]))
-        if by and self.diary:
-            k, ring = frame.shape[1] / 1920, self.lookout.circle
-            if ring is not None:
-                self.diary.clip(frame, [v / k for v in roi_bounds(*ring)], "小地图", "像特殊奇波")
-            if spot and by != "小地图图标":
-                self.diary.clip(seen, (spot[0] / k - 80, spot[1] / k - 80, spot[0] / k + 80, spot[1] / k + 80), "标记" if by == "画面标记" else "头上", "像特殊奇波")
+        clue = getattr(self.lookout, "clue", None) if says in (MAYBE, FOUND) else None
+        signs = {name: round(at - self.began, 2) for name, at in self.lookout.firsts().items()} if clue else {}         # 图标、标记、头上的字各是第几秒头一次看到的；眼前那几块名牌露面多久了
+        self._note(special=says, **{} if clue is None else dict(**signal(says, clue), signs=signs, plates=[(round(head.x), round(head.born - self.began, 2)) for head in self.heads.fresh(self.seen_t)]))
+        if clue and self.diary:
+            keep_signal(self.diary, clue, frame, self.lookout.circle)
+
+    @property
+    def faint(self):
+        """这一场说「有」，只凭头上像写着 SPECIAL，一眼都没看清楚，从那一眼起也一刀没再挥过：回去看了没有，就不用叫他来。挥过的，说不准就是给打没了。"""
+        words = tuple(self.lookout.words) if self.lookout.faint else ()
+        first = next((t for t in words if words[-1] - t <= self.lookout.AGAIN), -math.inf)
+        return bool(words) and max(self.fingers.last.get(name, -math.inf) for name in HURTS) <= first + .3          # 看这一眼的工夫里，前一刀可能正好按下去
 
     def _halt_s(self):
         """多久没有新画面就站住。慢电脑两张画面本来就隔两三百毫秒，照 STALE 算就是走一步停一步：还没打起来、正往前走、放哨说没有的时候，放宽到平常间隔的一倍三，最多 STRIDE_BLIND。攻击键不放宽，照旧只认 STALE。
@@ -1537,10 +1929,22 @@ class Play:
             self.fingers.drop()
         if shot is not None or now - self.got_at > self._halt_s():
             self._go(None)
+        if self._trace and (shot is not None or now - self.got_at > STALE):
+            self._trace.tail("blind", round(now - self.began, 3))
         started = self.seen_t > -math.inf
         hidden = max((at + HIDES[name] for name, at in self.fingers.last.items() if name in HIDES), default=0.)
         if now > max(self.ui_at + (BLIND if started else 3 * BLIND), hidden) and not self.peace:
+            if shot is not None:
+                self._unread(shot.frame)
             self._finish("blind")
+
+    def _unread(self, frame):
+        """认不出战斗界面，这一场不打了：写下是哪一样没认出来、差多少，再把那两块存成小图。
+        12-30 玩家的璐璐卡就是这样，日志里只有一句看不清，猜了半天才知道是键边上多一圈环、没带奇波少一格。"""
+        self._note(blind=unread(frame))
+        if self.diary:
+            for name, box in UNREAD.items():
+                self.diary.clip(frame, box, name, "认不出")
 
     def gazing(self):
         """镜头朝哪边（度）：小地图上量出来的，加上量完以后自己转的。没量到过、好一阵没再量到的是 None。"""
@@ -1598,6 +2002,8 @@ class Play:
             self.fingers.halt()
             self._stow(t)
             self._go(None)
+            if self._trace:
+                self._trace.mode = "unclear"
             return
         close = [one for foe, one in said if where(foe)[1] >= BADGE / (SWEEP_M + BOOM_M)]
         self.calm += bool(close) and all(one is False for one in close)         # 那一行在画面外面的、跟前还一条血条都没有的，这一眼不算
@@ -1629,11 +2035,11 @@ class Play:
             self.heads.fallen = None
         self.heads.bars = (*(bar for bar in self.heads.bars if t - bar[3] < 1.), *((*foe.box[:2], foe.box[2] - foe.box[0], t, foe.kind) for foe in foes or ()))
         self.foes = foes and [replace(foe, locked=False) if self.star and foe.star == self.star else foe for foe in foes]       # 星在旁边那只身上，只是正好落在这条血条底下：这条没锁着
-        self.tally.helped = bool(HASTE and self.scouted and self.pet)
+        self.tally.helped, self.tally.dry = bool(HASTE and self.scouted and self.pet), self.drops.dry
         self.tally.take(self.foes, t, t - self.reader.flash_at < .2, blow, self.led or t - self._pressed() <= LIT + .1, wary,
                         not self.jumping if self.blow[1] and (ours or self.mark[1] == t) else None,
                         math.inf if "command_kibo" in self.fingers.last or self.pet and self.struck_at is not None else max((self.fingers.last[name] for name in HURTS if name in self.fingers.last), default=-math.inf), self.held, self.star and not (bare or self.hop) and self.star, self.dark,
-                        self.eyed[:2] if t - self.eyed[2] < WAKES else None)
+                        self.eyed[:2] if t - self.eyed[2] < WAKES else None, self.purse.count if STEADY_ELITE and LOOT and self.scouted and self.purse.sees(t) else None)
         if self.tally.alike:
             self._note(alike=self.tally.alike)
             self.tally.alike = []
@@ -1653,7 +2059,7 @@ class Play:
             same, caught = self._same_bar(row, foe), row.again >= min(GLANCES[0], row.clean)
             if t - row.shown > .55:
                 row.trust, row.doubt, same = None, False, False
-            if not same and t - row.shown > (.25 if row.edge and row.shown < self.thought or self.heads.free and foe.locked and self.unlit > BLOTTED else .55):          # 断开过：可能是另一只正好在它原来的地方冒出来，看过几眼的不能算在它头上。画面边上的进进出出，断开一小会儿就算，上一眼还看得到的不算（电脑慢，两眼本来就隔这么久）；星也跟着灭过的，多半是锁定换了一只，一样算
+            if not same and row.kept < t and t - row.shown > (.25 if row.edge and row.shown < self.thought or self.heads.free and foe.locked and self.unlit > BLOTTED else .55):          # 断开过：可能是另一只正好在它原来的地方冒出来，看过几眼的不能算在它头上。画面边上的进进出出，断开一小会儿就算，上一眼还看得到的不算（电脑慢，两眼本来就隔这么久）；星也跟着灭过的，多半是锁定换了一只，一样算
                 row.doubt = row.trust is not None and (row.doubt or caught)
                 row.again, row.clean = 0, row.clean or int(row.shown > -math.inf)
             elif same and row.doubt:            # 又看得出就是它：前面那几眼看的都是它，不用重来
@@ -1665,7 +2071,7 @@ class Play:
             if foe.locked and not row.doubt and foe.hp.value is not None:
                 row.trust = _middle(foe), foe.box[1], foe.hp.value
             new |= why("血条头上那行看不到", row.cut and not row.skip and row.near and self._blind(row))          # 血条看得到，头上那一行却在画面外面：等于还没看过。旁边的也算，刀会带到它
-            new |= why("五米内血条不满两秒", not row.skip and t - row.born < SETTLE and (row.hp >= HURT_HP or not self.scouted) and where(foe)[1] >= BADGE / (5. + BOOM_M) and not (self.scouted and (self._vetted(row.head) and self._ripe(row.head, t) or HASTE and row.clean >= GLANCES[2])))         # 五米以内、露面不满两秒的不挥，和 NEWLY 管名牌一样：十八眼一秒就看完了，头上那行字可能还没出来
+            new |= why("五米内血条不满两秒", not row.skip and t - row.born < SETTLE and (row.hp >= HURT_HP or not self.scouted) and where(foe)[1] >= BADGE / (5. + BOOM_M) and not (self.scouted and not self._late(row.born) and (self._vetted(row.head) and self._ripe(row.head, t) or HASTE and row.clean >= GLANCES[2])))         # 五米以内、露面不满两秒的不挥，和 NEWLY 管名牌一样：十八眼一秒就看完了，头上那行字可能还没出来
             if one is False and not self._legible(foe):         # 九米以外，头上本来就不写 SPECIAL：看了不算，走进来从零数起。正锁着一只看清了的、就在跟前的，它不挡刀；没有的，照旧看够这么多眼
                 row.dim += 1
                 new |= why("远处那条没看够", not row.skip and row.dim < GLANCES[0] and not self._steady(foe))
@@ -1694,6 +2100,7 @@ class Play:
             if self.badges is not None and said and foe.elements.sure >= TRUST and (one := self.tally.bar(foe)):         # 只认出一个的说不准
                 one.whole |= any(said >= own for own in self.badges)
                 one.part += any(said < own for own in self.badges) and where(foe)[1] >= PART_PX
+                one.foreign = -math.inf if any(said & own for own in self.badges) else one.foreign + 1
                 one.kin = max(-2, min(2, one.kin + (1 if any(said >= own for own in self.badges) else 0 if any(said & own for own in self.badges) else -1)))
         for row in self.tally.rows:         # 巡逻的精英怪会自己冲上来咬人，不打它。没有单子的，一开始眼前就有精英，才算「眼前这一群」里的
             anyone = self.heads.free
@@ -1718,6 +2125,7 @@ class Play:
                 row.skip, row.alien = True, False
             if row.rare:                        # 单子外的精英也一样：不许因为它咬人就还手
                 row.skip, row.alien = True, False
+            self.alive_at = t if row.seen == t and row.hp >= 30 and not (row.skip or row.extra) else self.alive_at
             if row.skip and row.seen == t:
                 self.company_at = self.other_at = t
                 self.wary_at = self.wary_at if row.alien else t
@@ -1755,7 +2163,7 @@ class Play:
         self._loot(t)
         if self.tally.kills != self.counted:
             self.nameless = max(0, self.nameless - max(0, self.tally.kills - self.counted))         # 没见过名牌就放过的，多半就是它降下来了：别算成两只
-            self._note(fell=self.tally.kills)
+            self._note(fell=self.tally.kills, coins=self.purse.count)          # coins：这时候左边的掉落一共数出几行，实机拿来对
             if self.spot is not None and self.tally.kills > self.counted and (here := self.spot()) is not None:
                 self.felled_at.append(self._fell_where(here, t))
             self.fell_at, self.toil, self.tally.shed, self.tally.bite = t, 0., 0., 0.
@@ -1777,6 +2185,7 @@ class Play:
         if self.arms:
             self._judge(foes, t, bare)
         if self.tally.hurt_at == t or self.tally.kills != self.counted:
+            self.vex_at, self.vexes = None, 0
             self.puzzled = self.puzzled if self.tally.kills == self.counted else 0.         # 打倒了一只，认字花的时间从头算
             self.swung, self.counted, self.tugs, self.sought, self.swaps, self.pursued, self.skirts = 0., self.tally.kills, 0, 0, 0, False, 0
         self.lapse, self.thought, self.kibo_lit = min(.5, t - self.thought), t, reading.kibo is True
@@ -1818,10 +2227,14 @@ class Play:
                 self._sluggish()
             self.held_up, self.peels = 0., 0
             self.fingers.take(self._click(intent, t), t)
+            if self._trace:
+                self._trace.mode = "combat"
             self._because("")
         elif not self.peace:                # 够得着，却还不许出手
             self.fingers.hush()             # 连点会提前约好下一刀：这一眼不许了，约好的也不算数
             self.held_up += self.lapse
+            if self._trace:
+                self._trace.mode = "unclear"
             if unclear:
                 self._lock(t, "边上有颗星，说不清锁没锁着谁，按一下就清楚了")
             self._because("还没看清两秒有没有特殊奇波，或者刚冒出来一只")
@@ -1844,10 +2257,16 @@ class Play:
         rows = self.purse.count
         self.extra_at = t if any(row.extra for row in self.tally.rows) else self.extra_at
         others = t - max(self.outsider_at, self.company_at, self.extra_at) < (10. if t - self.fell_at > 2. else 12.)            # 刚倒下的，掉落要晚半秒多才数得到
+        if rows:
+            self.drops.flows()
+        elif self.drops.dry:                        # 今天拿满了：左边一行都没有，不说明没倒
+            self.short = None
+            return
         base = self.coins
         if rows and others:                         # 从这以后再数
             self.coins, self.short = rows, None
             self.owed, self.even = 0, self.tally.kills
+            self.sums.clear()
             return
         won = self.tally.kills - self.even - self.owed         # 血条自己数的
         if self.owed and won + self.owed > rows - base:       # 补过的那只，血条那边也数出来了
@@ -1859,15 +2278,31 @@ class Play:
             self.short = t
         elif t - self.short >= OWED_S:
             more, self.short = rows - base - won - self.owed, None
-            self.owed, self.tally.kills = self.owed + more, self.tally.kills + more
+            self.owed, self.tally.kills, self.cut = self.owed + more, self.tally.kills + more, max(0, self.cut - more)
             self._note(loot=more)
+        self._loot_down(t, rows - base, others)
+
+    def _loot_down(self, t, rows, others):
+        """数够了、正要走，掉落却一直少几行：精英的长血条读数乱跳，一只能数成好几只（20261230_071853 第 87 场数了七只、掉落一行，跟前还站着两只）。照掉落改回没够，转圈时每一面按一下锁定。
+        掉落也会漏认，所以只换来多找一圈，见 _conclude。每一眼都少才算：刚倒下的，掉落晚半秒多才冒出来。"""
+        self.sums.append((t, self.tally.kills))
+        long = [kills for at, kills in self.sums if t - at <= DOWN_S + .3]
+        if not LOOT_DOWN or self.cut or others or self.peace or not self.exact or t - self.sums[0][0] < DOWN_S or not self.purse.sees(t):
+            return
+        over = min(long) - self.even - rows
+        if over <= 0 or not self._enough() or self.tally.kills - self.foreign - over + max(self._waived(), self.lofty) >= self.count:
+            return
+        self.cut, self.owed, self.tally.kills = over, max(0, self.owed - over), self.tally.kills - over
+        self.cut_from = self.fell_at            # 数一变，fell_at 就成了现在：最后一只真是这时候倒的
+        del self.tally.gone[-over:]             # 留着的话，等下冒出一条掉过血的，又要减一遍
+        self._note(loot=-over)
 
     def _sturdy(self):
         """锁着的这只再挨一刀肯定不倒：才连着点。游戏会记住提前按的那一下，它正好倒了，记着的那一刀就挥到锁定刚跳过去的那只身上，可能是一只没看过的特殊奇波。
         所以快倒的、还不知道一刀掉多少血的（没冒出血条的），照旧等看到挨了那一刀以后的画面再点，隔约 0.4 秒：游戏自己的普攻一段约 0.6 秒，这么点也接得上，不少打。"""
         foe = next((foe for foe in self.foes or () if foe.locked), None)
         row = foe and self.tally.bar(foe)
-        if self.scouted and self.free and (foe is not None or self.prey is not None and self.prey.held and self.prey.looked):           # 旁边的都看清过了：换到谁身上都打得，跟主人一样一路点
+        if self.scouted and self.free and not any(map(self.heads.vague, self.heads.fresh(self.seen_t))) and (foe is not None or self.prey is not None and self.prey.held and self.prey.looked):           # 旁边的都看清过了：换到谁身上都打得，跟主人一样一路点
             return True
         return bool(row and self.smash > 0. and foe.hp.value is not None and min(foe.hp.value, row.hp) > max(FAINT, 2. * self.smash) + 5.)
 
@@ -1886,7 +2321,9 @@ class Play:
         self.fit_at = t if low or len(ways) > len(some) else self.fit_at
         if self.heads.at > self.count_at:
             self.many = max(self.many, self.tally.kills + min(self.shown, len(ways)))
-            self.count_at, self.shown = self.heads.at, len(ways)
+            close = sum(head.size >= STAYS_SIZE for head in some) + len(ways) - len(some)
+            self.crowd = max(self.crowd, self.tally.kills + min(self.close, close))
+            self.count_at, self.shown, self.close = self.heads.at, len(ways), close
         for head in some:
             self.skied = [one for one in self.skied if one is not head][-7:] + [head] * (head.y < SKIED + self.sunk)
         if ways:
@@ -1897,7 +2334,16 @@ class Play:
         刷新要十分钟，一只里两千只才有一只特殊的：正好在我们到的这几秒里冒出来一只特殊的，算下来二十万处才有一处，冒在眼前的还照旧等满。"""
         if t - head.born >= SETTLE:
             return True
-        return self.scouted and head.clean >= GLANCES[1] and not head.rare and not self._popped(head, t)
+        return self.scouted and head.clean >= GLANCES[1] and not head.rare and not self._popped(head, t) and not self._late(head.born)
+
+    def _late(self, born):
+        """后面几只还没出来的这一阵里才露面的：最可能就是刚冒出来的，来路看清了的不管它。转身才看到的也分不出来，一样算。"""
+        return self.began + HERE_S < born < self.hatch_until + LATE_GAP_S
+
+    def _raw(self, prey, t):
+        """锁着的这只是不是那一阵里才露面、还不满两秒：别让自己的奇波隔空打它。看不到名牌的，照锁上它的时候算。"""
+        born = prey.since if prey.head is None else prey.head.born
+        return t - born < SETTLE and self._late(born)
 
     def _popped(self, head, t):
         """它是不是刚在眼前冒出来的：镜头没转、没在画面边上，一露面就已经在跟前。露面那一眼就定下来。"""
@@ -1939,6 +2385,20 @@ class Play:
     def _bystander(self, head):
         """只是站在旁边的单子外的：名字认准了，上面看清过几眼、没写着 SPECIAL，离得还远，刀碰不到。不为它让全场重新等两秒。它凑到跟前了就不算了，照它露面的时刻数满。"""
         return ASIDE and self.heads.extra(head) and self._vetted(head) and self.heads.mine(head) is True and not head.veiled and head.size < NEWLY
+
+    def _elsewise(self, foe):
+        """顶着血条的这只是别的种类，又还隔着六七米以上（FAR_KIN）。再近的顺手打掉：绕过去反而慢。"""
+        row = self.tally.bar(foe)
+        return not self.roused and self.exact and row is not None and row.foreign >= FAR_KIN and foe.kind == "小怪" and where(foe)[1] < FAR_PX
+
+    def _harried(self, t):
+        """正有谁在咬我们：自己刚掉过血、流程说挨打了（rile）、有凭据说还有一只在打（_on_us）。那就不分是不是单子上的，都打。"""
+        return self.reader.hurt or t - max(getattr(self.reader, "bitten_at", -math.inf), self.riled_at) <= BITES or self.vex_at is not None
+
+    def _strange(self, foe):
+        """这条血条的圆标认准了，可单子上哪一种都没有这一样：别的种类。认了两样、有一样对得上的，说不准，不算。"""
+        said = frozenset(foe.elements.value or ())
+        return bool(said) and bool(self.badges) and foe.elements.sure >= TRUST and not any(said & own for own in self.badges)
 
     def _left_aside(self, row, t):
         """只数够了以后，转一圈又看到一条说不出是谁的血条：刚才那个方向就有一条单子外的，多半还是它。打倒了不算数，照样去打：只数是估的，会数多，猜错了也不能把单子上的漏下。没够数的时候不这么猜。"""
@@ -2055,6 +2515,8 @@ class Play:
             fought = round(self.port.now() - self.struck_at, 1) if self.struck_at else 0.
             self.end = End(why, text or SAID[why], fought, self.tally.kills, tuple(sorted(self.downs)), self.fingers.count,
                            round(1000 * statistics.median(lags)) if lags else None, str(folder) if folder else "")
+            if self._trace and self._trace.last_reason is None and self.tally.kills:
+                self._trace.tail("confirm", self._trace.at)
             self._note(end=why, text=self.end.text, kills=self.end.kills, lag=self.end.lag_ms)
 
     def _lead(self, foes, t):
@@ -2125,11 +2587,13 @@ class Play:
         crowd = self._mixed(t)                      # 旁边有不该打的：没看到要打的那只身上锁着，就不出手
         star = self.star
         if self._snagged(t, foes):
+            if self._trace:
+                self._trace.mode = "blocked"
             self.near, self.step = False, None
             return False
         if star is not None or self.mark[1] == t or any(foe.locked for foe in foes or ()):          # 看得到锁着谁了：推不动是应该的。留着不清，打到一半会把正打着的这只解开
             self.nudge, self.yoked = None, 0
-        elif self._yoked(t) and self.north is not None and self.tally.kills > self.reared and not self._enough() and not self._mixed(t):          # 刚打倒一只、还没够数：它自己跳到的那只多半就在头顶上。锁着往后退几步，看清是谁接着打；退开了还看不到，下一回再解开
+        elif self._yoked(t) and self.north is not None and self.tally.kills > self.reared and (not self._enough() or self._on_us(t)) and not self._mixed(t):          # 刚打倒一只、还没够数：它自己跳到的那只多半就在头顶上。锁着往后退几步，看清是谁接着打；退开了还看不到，下一回再解开
             self.reared, self.yoked, self.rear, self.turn_at = self.tally.kills, 0, (t, t + BACK_OFF_S), max(self.turn_at, t + BACK_OFF_S)
         elif self._yoked(t) and self._lock(t, "镜头推不动，多半锁着谁、星没认出来，解开"):
             self.freed_at, self.turn_at = t, max(self.turn_at, t + LOOSE_S)
@@ -2187,6 +2651,14 @@ class Play:
             return False
         if self.forsaken:                   # 走不到、奇波也打不着的那几只：先不管，除非它自己上来
             ours = [foe for foe in ours if foe.locked or self.tally.bar(foe) not in self.forsaken]
+        if (away := [foe for foe in ours if self._elsewise(foe)]) and not self._harried(t):          # 别的种类，离得远、没在咬人：不去管它，眼前要是有单子上的名牌，先去打那只（20261230_025029 第 53 场，62 秒里一大半在打两只雷系小怪）
+            if any(foe.locked for foe in away) and self.loosed < LOOSED:
+                if self._lock(t, "单子外的，又没在咬人，放掉它"):
+                    self.loosed, self.freed_at = self.loosed + 1, t
+                    self._note(foreign=[_badge(foe) for foe in away if foe.locked], loosed=self.loosed)
+                self._go(None)
+                return False
+            ours = [foe for foe in ours if foe.locked or foe not in away]
         if ASIDE and not self.roused:
             far = next((foe for foe in ours if foe.locked and self._beyond(foe)), None)
             if far and self.loosed < LOOSED and self._listed_nearer(far, heads, ours) and self._lock(t, "单子外的，又离得远，解开，去找单子上的"):
@@ -2199,7 +2671,8 @@ class Play:
                 ours = []                       # 单子上的就在眼前：先去打它。单子外的挤到跟前、锁定挑中了它，才顺手打
         if not ours:
             if heads:
-                return self._greet(min(heads, key=lambda head: self._later(head, t)), t, ready)
+                one = min(heads, key=lambda head: self._later(head, t))
+                return self._greet(self._handier(one, heads, t), t, ready)
             if self._done(foes, t) or foes == () and not self.tally.rows and .3 <= t - self.fell_at < 3. and self.reader.hud.star is None and t - self.heads.at < .5 and self._recall(t) is not None:          # 刚倒了一只、眼前空了，别的方向还看清过一只：不等，转过去
                 return self._search(t, ready)
             if t - self.foe_at < LOST:              # 特效盖住一下，不算不见了
@@ -2343,6 +2816,26 @@ class Play:
         """先打谁，排在前面的先打：说得准能打的；没量出飞得太高的；离地低的；离镜头正中近的，少转一点。名牌走到跟前才变大，隔得远的都差不多，光看它说不出谁更近。"""
         return not self.heads.mine(head), t - head.soared < HANG, not (abs(_side(head.x)) <= 15 and self._hailed(head, t)), self._lift(head), abs(head.x - 960)          # 多半已经锁上的那只排前面：锁着的偏不出正中十五度：走近了名牌自己会升高，不能因为这个半路换成别的，又去按一下锁定
 
+    def _handier(self, one, heads, t):
+        """照老办法挑中了 one，可眼前还有一块单子上的名牌比它大三成以上：那只近得多，先打它。认准了名字、没说过太高的才算；已经朝 one 按过锁定的、照着它走的，不半路换。
+        20261230_025029 第 8、45 场（237 那处）：近的 1.35 到 1.6 倍，在画面右边，远的 0.9 倍靠正中；先打了远的，追出去十来米到石壁底下，回头再没找到近的。"""
+        prey = self.prey
+        if NEARBY == math.inf or not HASTE or self._hailed(one, t) or prey is not None and prey.head is one:
+            return one
+        near = [head for head in heads if head is not one and head.seen >= self.heads.at and head.named and self.heads.mine(head) and not self.heads.extra(head) and not (head.out or head.waived or head.rare)
+                and t - head.soared >= HANG and head.size >= NEARBY * one.size and EDGE_X <= head.x <= 1920 - EDGE_X]
+        return max(near, key=lambda head: head.size, default=one)
+
+    def _still_reading(self, head, t):
+        """眼前是不是还有一块比 head 大三成以上、刚露面、名字还没读出来的名牌。最多等它半秒。"""
+        return HASTE and NEARBY < math.inf and t - self.fell_at > 1. and any(
+            one is not head and one.seen >= self.heads.at and not one.named and self.heads.mine(one) is not False and t - one.born < .5 and one.size >= NEARBY * head.size and EDGE_X <= one.x <= 1920 - EDGE_X for one in self.heads.all)
+
+    def _off_centre(self, head, t):
+        """按锁定，游戏挑靠正中的：有一块比 head 小得多、却更靠正中的名牌，这就按多半锁到它。对正过 CENTRE_S 回还这样的，照按。"""
+        return HASTE and self.centred.get(id(head), 0) < CENTRE_S and any(
+            one is not head and one.seen >= self.heads.at and head.size >= NEARBY * one.size and abs(one.x - 960) < abs(head.x - 960) for one in self.heads.all)
+
     def _passing(self):
         """刚看到一两眼精英怪的血条，还说不准是不是真的精英（Tally 里 big）：多半是路过的，等它再露一眼。单子上本来就有精英的不等。"""
         return not self.grand and any(row.kind == "精英" and row.big < 2 and not row.skip for row in self.tally.rows)
@@ -2418,7 +2911,7 @@ class Play:
         if t - self._pressed() < gap:
             return False
         if self.fingers.next and self.fingers.next[1].action == "attack":
-            self.fingers.next = None            # 排着队的那一刀让一让，不然锁定老也轮不上
+            self.fingers._cancel("lock")        # 排着队的那一刀让一让，不然锁定老也轮不上
         self.fingers.take(Intent("target", why), t)
         done = bool(self.fingers.next and self.fingers.next[1].action == "target")
         if done:                                # 锁没锁着变了，以前推不推得动不作数了
@@ -2494,6 +2987,8 @@ class Play:
 
     def _blind(self, row):
         """不挑种类的时候，这条血条是谁的说不准：头上写没写 SPECIAL 那一行一直在画面外面（血条贴着最上边），名牌也没认过。"""
+        if ON_US and self.scouted and not row.rare and row.hp < HURT_HP and row.y < EAVES and (row.clean or not self.pet):          # 来路看清了、挨过我们的刀、血条顶着画面上边的：个子高的走到跟前就是这样，不为看不到那一行停手
+            return False
         half = (row.cut or row.lone == self.seen_t) and row.clean < GLANCES[0] and not self._vetted(row.head)          # 看过几眼、还没看够，那一行就出了画面，或者连血条都看不到了
         return self.heads.free and (half or not (row.again or not row.clean and self._vetted(row.head)))
 
@@ -2539,6 +3034,17 @@ class Play:
         still = t - self.mark[1] < 2 * DIZZY and self._pressed() < self.mark[1] - .15          # 星刚灭，又不是自己解开的：锁多半还在，只是挡住了，或者正换到下一只身上。真记录里灭了不到 0.6 秒就按的 12 回，10 回成了解开
         early = self._misfired(t)
         if ours and abs(aim) < (8 if head.amiss else 38 if early or SWIFT_AIM and HASTE and self.scouted and t - self.began < 1.6 and sum(one.seen >= self.heads.at for one in self.heads.all) == 1 else 25) and not (turned or locking or still) and t - self._pressed() >= (EARLY[1] if early else PRESS + .4 * self._freed()):          # 特意解开的多走两步再锁：离这只近了，才不会又锁回天上那只
+            if self._still_reading(head, t):           # 旁边还有一块大得多的，名字还没读出来：等半秒，别先锁了远的
+                self._go(None)
+                return False
+            if abs(aim) > 3 and self._off_centre(head, t):         # 锁定挑靠正中的：先转到它
+                if t >= self.turn_at:
+                    self.centred[id(head)] = self.centred.get(id(head), 0) + 1
+                    self._note(nearer=[round(head.x), round(head.y)], size=head.size)
+                    self._turn(aim)
+                    self.turn_at = t + .3
+                self._go("forward" if ready and abs(aim) < 25 and not self._strangers(t) else None)
+                return False
             head.asked += 1
             self._hide(aim)
             if self._lock(t, "锁定它，镜头会自己跟着", *((EARLY[1],) if early else ())):
@@ -2837,7 +3343,7 @@ class Play:
 
     def _wades(self, prey, t):
         """眼前三米直着走不过去，可手上有脚下的网格、绕得过去，又带着自己的奇波、来路看清了：头几秒接着绕着走、让它隔空打，不站着等（20261229_192440 第 3 场，锁上不到一秒就放下，重新找花了五秒）。"""
-        return self.path is not None and HASTE and self.scouted and bool(self.pet) and not self._enough() and t - prey.since < HOVER_SHORT
+        return self.path is not None and HASTE and (self.scouted or self._escorted()) and bool(self.pet) and not self._enough() and t - prey.since < HOVER_SHORT
 
     def _barred(self, prey, t):
         """还隔着老远、看着又高，前面却走不过去（有坎、有水）：多半飘在河面上，别跟着走进水里。眼前有低的就换；没有的，等 BARRED_S 秒先放下。返回这一眼办完了没有。"""
@@ -2906,39 +3412,49 @@ class Play:
         head = prey.head
         blind = (HASTE and self.scouted and t - prey.since >= BLIND_S and not self._wary()          # 名牌露着、字一直认不出来的也一样：上面看清几眼没写 SPECIAL 就行（同一圈第 10 场，锁了六秒，认不出名字，放过了）
                  and (head is None or not head.rare and head.clean >= GLANCES[1] and not head.out and not self.heads.extra(head)))
-        no = next((why for why, on in (('不许挥', not self.free), ('没锁', not prey.held), ('丢过', prey.lost), ('解开中', prey.over), ('到跟前', prey.near), ('刚换', not self._plain(t)), ('没看过', not blind and not prey.looked), ('不够几眼', not blind and head is not None and head.clean < GLANCES[1]), ('旁边', not blind and (self._mixed(t) or self._unseen(t)))) if on), '')
+        no = next((why for why, on in (('不许挥', not self.free), ('刚冒出来', self._raw(prey, t)), ('没锁', not prey.held), ('丢过', prey.lost), ('解开中', prey.over), ('到跟前', prey.near), ('刚换', not self._plain(t)), ('没看过', not blind and not prey.looked), ('不够几眼', not blind and head is not None and head.clean < GLANCES[1]), ('旁边', not blind and (self._mixed(t) or self._unseen(t)))) if on), '')
         if no != self.sicno:
             self.sicno = no
             self._note(sicno=no)
-        if (not ROUSE_S or not self.pet or not self.free or self.peace or not prey.held or prey.lost or prey.over or prey.near or not self._plain(t)
+        if (not ROUSE_S or not self.pet or not self.free or self.peace or self._raw(prey, t) or not prey.held or prey.lost or prey.over or prey.near or not self._plain(t)
                 or not blind and (not prey.looked or head is None or head.rare or head.clean < GLANCES[1] or self._mixed(t) or self._unseen(t))):
             return
-        if (far := self._guess(prey, t)) and far[1] > SIC_M:
+        if (far := self._guess(prey, t)) and far[1] > SIC_M or prey.beside and not self.scouted:          # 名牌说不准是不是它的，来路又没看清：不隔空打，走近了再认
             return
         if self._goad(t, prey.high or blind and prey.y < self._sky()) and self.sicced != prey.since:           # 奇波才开始打它：先前干等的不算
             self.sicced, self.sicced_at, prey.hung = prey.since, t, 0.
 
+    def _escorted(self, sure=True):
+        """在场的就是带着星云伊欧的那一位，它也在外面：人按一下左键它才打锁着的那只，不按就不动，三十米以内、头顶上都够得着。换了别人上来，跟着的就不是它了。
+        sure 填假：刚按过召出、还没看见出来没有的也算（20261231_122121 第 22 场，召出来不到三秒就换走了）。"""
+        return ESCORT and self.loyal and (bool(self.pet) or not sure and self.pet is None) and self.who > 0 and self.brain.active == self.who
+
     def _unnamed(self, prey, head, t):
         """来路看清了没有特殊奇波、名牌上面也看够几眼没写 SPECIAL 的：名字还没认完就动手，打错一只普通的不要紧。
         以前要等同一个名字认出两遍，人站在跟前白等一秒半，每一处都这样（20261229_185650，十三处里十一处第一刀在 2.3–2.7 秒）。"""
-        return (SWIFT_AIM and HASTE and self.scouted and self.pet and self.free and not self.peace and prey.held and not prey.lost and not prey.over and head is not None
-                and t - prey.since >= BLIND_S and not (head.rare or head.hinted or head.out) and head.clean >= GLANCES[1] and not self._wary())
+        return (SWIFT_AIM and HASTE and self.scouted and self.pet and self.free and not self.peace and prey.held and not prey.lost and not prey.over and head is not None and not self._raw(prey, t)
+                and t - prey.since >= BLIND_S and not (head.rare or head.hinted or head.out or self.heads.vague(head)) and head.clean >= GLANCES[1] and not self._wary())
 
     def _sic_bar(self, foe, t):
         """顶着血条、还隔着几米的：一边走过去一边隔空挥，让自己的奇波接着打它。和 _sic 一样，只在来路看清了没有特殊奇波的时候。"""
         row = self.tally.bar(foe)
-        if (ROUSE_S and self.pet and HASTE and self.scouted and self.free and not self.peace and row is not None and not (row.skip or row.rare) and foe.kind == "小怪"
-                and not self._wary() and t - self.heads.jumped_at >= HOPPED_S and where(foe)[1] >= BADGE / (SIC_M + BOOM_M)):
+        if (ROUSE_S and self.pet and HASTE and (self.scouted or self._escorted() and self._legible(foe) and row is not None and row.clean >= self._enough_looks(row)) and self.free and not self.peace and row is not None and not (row.skip or row.rare) and foe.kind == "小怪"
+                and not (t - row.born < SETTLE and self._late(row.born)) and not self._wary() and t - self.heads.jumped_at >= HOPPED_S and where(foe)[1] >= BADGE / (SIC_M + BOOM_M)):
             self._goad(t, self._up(foe) >= self._cap())
 
     def _goad(self, t, high):
-        """隔空挥一下（够不着、奇波技又亮着的放奇波技），隔 ROUSE_S 秒一次。返回这一下按了没有。"""
+        """隔空挥一下（够不着、奇波技又亮着的放奇波技），隔 ROUSE_S 秒一次。返回这一下按了没有。锁着的那只名字没读懂的，不让奇波去打。"""
+        if self.prey is not None and self.prey.held and self.prey.row is None and self.heads.vague(self.prey.head):
+            return False
         last = self.fingers.last
         blow = max(last.get("attack", -math.inf), last.get("command_kibo", -math.inf))
         what = "command_kibo" if self.kibo_lit and high and t - last.get("command_kibo", -math.inf) >= SIC_S else "attack"
         if t - blow < ROUSE_S:
             return False
-        self.fingers.take(Intent(what, "让自己的奇波去打它"), t)
+        order = Intent(what, "让自己的奇波去打它")
+        if self._trace:
+            self._trace.order = order
+        self.fingers.take(order, t)
         if self.fingers.next is None or self.fingers.next[1].action != what:
             return False
         self.struck_at, self.sic_at = self.struck_at or t, t
@@ -2963,7 +3479,7 @@ class Play:
             way, ahead = "forward", self.clear is None or self.clear(_side(prey.x), 3.)
         if not self.ready or ahead is False or way == "back" and not ahead:          # 说不准的照样跟着走，不往后退
             way = None
-        if self.arms and not (self.pet and (self.arms.reach(self.brain.active) != 0. or self.sicced == prey.since and t - max(self.sicced_at, self.tally.hurt_at) < PATIENT_S)):                       # 有够得着的，换她上来；在场的试过了够不着，还有没试过的，换上来试。带着奇波的先让它打：换了人，跟着的也换成那位的
+        if self.arms and not self._escorted(sure=False) and not (self.pet and (self.arms.reach(self.brain.active) != 0. or self.sicced == prey.since and t - max(self.sicced_at, self.tally.hurt_at) < PATIENT_S)):                       # 有够得着的，换她上来；在场的试过了够不着，还有没试过的，换上来试。带着奇波的先让它打：换了人，跟着的也换成那位的
             able = self._able()
             self._call(self.arms.best(able) or (self.arms.untried(able) if self.arms.reach(self.brain.active) == 0. else None), "它飞得太高，换个人试试", t)
         self._say("它飞得太高，等它降下来")
@@ -3023,6 +3539,8 @@ class Play:
         if self.search is not None:
             self.search.spun = self.rear[1]
         self._note(again=round(off))
+        if self._trace:
+            self._trace.mode = "high"
         return True
 
     def _left_high(self):
@@ -3123,7 +3641,7 @@ class Play:
             for one in self.heads.fresh(t):
                 one.clean = 0
             self._note(lost=[round(star[0]), round(star[1])], dark=round(self.unlit, 2))
-        elif prey.lost and held and ANEW_S < math.inf and t - prey.lost >= ANEW_S and SWIFT_AIM and HASTE and self.scouted and self.pet and self.free and not self.peace and not self._wary():
+        elif prey.lost and held and ANEW_S < math.inf and t - prey.lost >= ANEW_S and SWIFT_AIM and HASTE and self.scouted and self.free and not self.peace and not self._wary() and (self.pet or self._on_us(t)):
             old, prey = prey, _Prey(*star, t, t, held, since=t)
             prey.hung, prey.rounds, self.prey = old.hung, old.rounds, prey          # 来路看清了、旁边都是普通的：不管现在锁的是谁，当成刚锁上的一只接着打。以前要认回名字，看不到名牌就左右绕五秒、解开重找，山洞里对着墙站了二十秒（20261229_200547 第 7 场）
             prey.swings = self.fingers.count
@@ -3131,6 +3649,8 @@ class Play:
         named = prey.head is not None and prey.head.ours and not prey.lost
         gone = named and held and prey.head.name in self.heads.high and prey.head.seen < self.heads.at         # 名字早认清了，自己的名牌高出了画面：这时候星上方的名牌都是别人的
         under = [head] if head else [] if gone else self.heads.under(star, t, unread=not named)
+        if held and prey.head is None and prey.backing is not None and t - prey.backing <= BESIDE_S and not self.scouted:          # 往后退了才露出来的：旁边那只的别认到它头上
+            under = [one for one in under if self._its_own(one, star)]
         head = under[0] if under else None
         flash = self.heads.flagged[0]
         if flash > prey.asked:              # 看到过一眼 SPECIAL，后来又说没有：可能就是这一只，让什么挡住了
@@ -3150,12 +3670,17 @@ class Play:
             if not self._freed() or t - self._pressed() > PRESS + .3:          # 说是解开的那一下，星过了这么久还亮着：其实是锁上了（本来谁都没锁着），再按才是解开。以前就这么一直站着等，一场白站一分多钟
                 self._unlock(t, much=.5 if self.heads.extra(prey.head) else 1.)
             return False
-        if HASTE and self.exact and held and head is None and prey.head is None and not mine and not self.peace and t - prey.since > SHY_S and self._enough() and self._lock(t, "只数够了，锁着的这只看不清是谁，不去追"):          # 12-29 实机第 7 场：早打够了，锁定自己跳到坡下一只身上，左右绕着看了二十三秒
+        if HASTE and self.exact and held and head is None and prey.head is None and not mine and not self.peace and t - prey.since > SHY_S and self._enough() and not (self.scouted and self._looms(prey) or self._on_us(t)) and not self._sounds(prey, t) and self._lock(t, "只数够了，锁着的这只看不清是谁，不去追"):          # 12-29 实机第 7 场：早打够了，锁定自己跳到坡下一只身上，左右绕着看了二十三秒
             self.freed_at, prey.over = t, True
             self._go(None)
             return False
+        if prey.sounded is not None and t < prey.sound_by + PRESS and head is None and self.scouted and not self.led and not prey.over:           # 站着隔空打它，不跟着走：跟过去的那回左右绕了二十三秒。到了时候还没放（有凭据说它正在打我们）的，照平常打，不在原地干站
+            self.step, self.near, prey.near = None, False, False
+            self._sic(prey, t)
+            self._go(None)
+            return False
         if head is not None:
-            prey.head, prey.born, prey.capped = head, min(prey.born, head.born), t
+            prey.head, prey.born, prey.capped, prey.beside = head, min(prey.born, head.born), t, not self._its_own(head, star)
             gap = self._gap(star, head)
             prey.back = (prey.back or t) if gap < .95 * min(prey.gap, self._reach(prey)) and self._mixed(t) and prey.left == math.inf else None
             if gap > 1.06 * prey.gap:
@@ -3203,11 +3728,12 @@ class Play:
         prey.vague = prey.vague if told else None           # 这一眼没量它高不高（半路认出是单子外的）：上一眼说的不作数，别还朝它走
         was, high = prey.high, told and self._aloft(prey, t)
         prey.soar = (prey.soar or t) if high and self._surely(prey, t) else None
+        self.flown = bool(prey.soar and t - prey.soar >= .5) or self.flown and not (was and not high)
         if was and not high:                # 降下来了：重新走过去
             prey.near, prey.went, prey.rounds = False, None, 0
         if prey.soar and t - prey.soar >= SOARS and self._swap(prey, t):
             return False
-        prey.alien = prey.alien + 1 if held and not mine and self._outside(prey, t) else 0
+        prey.alien = prey.alien + 1 if held and not mine and self._outside(prey, t) and not (prey.head is None and self._on_us(t)) else 0
         if prey.alien > 2:
             return self._shun(prey, t)
         if held and (guess := self._guess(prey, t)):
@@ -3243,9 +3769,9 @@ class Play:
         clash = clash or (head if head is not None and prey.odd is head and self._strangers(t) else None)
         ours = None if clash else ours      # 两块名牌叠在一起，锁的是哪一只说不准
         # 字怎么都认不清，可照资料这附近只有要打的，也没认出过别的：和血条一样，算要打的。认出过「异」「闪」「彩」的多半是特殊奇波；后来又认清了是别的种类的，听后来的
-        only = self.alone and prey.looked and not clash and not self.heads.lurking(t) and not any(one.ours is False for one in self.heads.fresh(t)) and not (prey.head and prey.head.hinted)
+        only = self.alone and prey.looked and not clash and not self.heads.lurking(t) and not any(one.ours is False for one in self.heads.fresh(t)) and not (prey.head and prey.head.hinted) and not self.heads.vague(prey.head)
         prey.let = only and (prey.let or ours is None and held and self._baffled(prey.head or prey))
-        ours = True if ours is None and (prey.let or not clash and self._unnamed(prey, head, t)) else ours
+        ours = True if ours is None and (prey.let or not clash and (self._unnamed(prey, head, t) or self._at_us(prey, head, mine, t))) else ours
         mixed = self._mixed(t)
         rival = any(foe.locked and self.tally.skipped(foe) for foe in self.reader.hud.foes or ())       # 一只不该打的也顶着血条在这颗星上方：锁的可能是它
         one = prey if prey.lost else prey.head or prey
@@ -3262,8 +3788,10 @@ class Play:
             if head is None and not prey.lost and not mine and self._remote(prey, t):
                 self._go("forward" if ready and (self.clear is None or self.clear(_side(star[0]), 3.) is not False) else None)
                 return False
-            above = prey.lost and (tall >= TALL or mine and mine.y < EAVES)            # 个子高的、血条贴着画面上边的：看不到是因为站得太近
+            above = ((self.scouted or KEEP_ON and self._looms(prey)) and not (mine and mine.hp < HURT_HP) and head is None and (self._looms(prey) or bool(self._on_us(t))) and (self.clear is None or self.clear(180., 3.) is not False)
+                     or prey.lost and (tall >= TALL or mine and mine.y < EAVES))            # 个子高的、血条贴着画面上边的：看不到是因为站得太近
             if held and ready and (self.heads.high and not self.heads.free or star[1] < self._sky() or above) and (head is None or head.y < EAVES) and t - prey.since > .5 and t - (prey.backing or t) <= BACK_S:
+                prey.stood = prey.stood or self.spot and self.spot()
                 prey.backing, prey.near, prey.went = prey.backing or t, False, None         # 名牌可能在画面外面：锁着退几步，镜头照旧对着它，看得到的就多了。认清了再走回来
                 self._go("back")
                 return False
@@ -3312,7 +3840,7 @@ class Play:
             if t < prey.push or not prey.shoot and not prey.rounds and prey.gap < self._reach(prey) and far:
                 self._walk(prey, t)
                 return False
-            if (UPCLOSE < math.inf and held and not mine and tall < TALL and not prey.shoot and (guess := self._guess(prey, t)) and guess[1] > UPCLOSE + 1.
+            if (UPCLOSE < math.inf and held and not mine and tall < TALL and not prey.shoot and (guess := self._guess(prey, t)) and guess[1] > UPCLOSE + 1. and not (self._escorted() and guess[1] <= SIC_M)
                     and self.clear is not None and self.clear(_side(prey.x), 3.) is False):          # 前面有坎、有水，走不动了，量着还隔四米半以上：挥了也是空的
                 return self._put_off(prey, t)
             if risky is not None:           # 往离精英远的那边绕几步，再重新锁它一次：看得到锁着它，就不怕打到精英了
@@ -3496,6 +4024,8 @@ class Play:
                 self.near = False
                 self._go("back" if self.ready and (self.clear is None or self.clear(180., 3.)) else None)
                 return True
+            if self._pelts(prey, t):
+                return True
             if not (prey.shot and self._struck(prey)):          # 隔着远打过它、退开了还看不到星：倒了
                 self._waive(prey.head)
                 if REAR and self._lock(t, "它飞出了画面，锁还挂着，解开"):          # 不解开，镜头一直让它拽着转，往哪边走全是错的（12-28 实机第二圈第 2 场，来回转了八秒）
@@ -3523,11 +4053,29 @@ class Play:
             if not self.heads.extra(prey.head) and not guess:
                 self.tally.kills += 1
                 self.tally.gone.append((t, 100., prey.x, prey.y - prey.gap))        # 也可能只是被刀光盖住了：顶着掉过血的血条冒出来，就改回来
+                self.tally.remember(prey.head)
             self.heads.drop(prey.head, t)       # 它的名牌不能留着：旁边那只一挪过来，就顶着它的名字了
             for row in self.tally.rows:
                 if row.head is not None and row.head is prey.head:          # 刚才说了这一条不是它，那它的名字、什么时候露面的也不能跟着用
                     (row.head, row.skip), row.born = self._whose(row.x, row.y, t, row.kind, False), t
         return False
+
+    def _pelts(self, prey, t):
+        """它飞出了画面、锁还挂着：带着自己的奇波、来路看清了的，站着隔空打 TRY_S 秒再说放不放。返回还在不在打。奇波够得着头顶上三十米以内，人看不到它不要紧。
+        20261230_071853、20261230_025029 解开的 7 回里，4 回解开以后一秒就数到倒下一只：那时候奇波正打着它；另有一回解开以后再没找到，漏了。"""
+        if not (KEEP_ON and HASTE and self.scouted and self.pet and self.ready and self.free) or self.peace or self._wary() or self.chased():
+            return False
+        if prey.sounded is None:
+            if self.tries >= TRIES:
+                return False
+            self.tries, prey.sounded, prey.coins = self.tries + 1, t, self.purse.count
+            self._note(sounds=[round(prey.x), round(prey.y)], by="飞出画面，隔空打")
+        if t - prey.sounded > TRY_S or self.purse.count > prey.coins:          # 左边多了一行掉落：打下来了
+            return False
+        self.near = prey.near = False
+        self._sic(prey, t)
+        self._go(None)
+        return True
 
     def _struck(self, prey):
         """星不见以前，刚对着它挥过刀没有。锁上它以前挥的不算：它的血条忽闪一下认不出来，也会当成刚锁上的。"""
@@ -3627,6 +4175,64 @@ class Play:
         else:
             head.waived = True
 
+    def _on_us(self, t):
+        """有没有凭据说还有一只在打我们：返回是哪一样，没有是空的。只数是估的，刷新点旁边也常站着别处走过来的，打起来的都得打完（主人：「宁愿错杀也不要漏杀」）。
+        2026-12-31 实机（20261231_022308、20261231_023439）：叶冠驼倒了一只就算打完，旁边那只一直在喷人，血条、名牌都高出了画面。
+        技能栏少了一格的最准；带着奇波的一直五格，看自己掉没掉血、有没有伤着没倒的。说得准没在打的、是不该打的在追、飞得太高的、走不到放下了的，都不算。"""
+        self.flown |= any(head.name and head.name not in self.heads.high for head in self.skied)          # 名牌在高处看清过、不是个子高的：多半就是它在上面打
+        if not ON_US or self.peace or self.roused or self.struck_at is None or self.chased() or self.lofty or self.flown or self.beyond or self.forsaken or self.balked:
+            self.vex_at = None
+            return ""
+        engaged, bitten = getattr(self.reader, "engaged", None), getattr(self.reader, "bitten_at", -math.inf)
+        why = "" if engaged is False else "技能栏还是在打的样子" if engaged and t - self.fell_at >= LAGS else (
+            "自己还在掉血" if t - bitten <= BITES and bitten > self.fell_at + .5 else "有一只伤着了没倒" if t - self.tally.owing <= BITES else "")
+        if not why:
+            self.vex_at = None
+            return ""
+        if self.vex_at is None:
+            self.vex_at = t
+            self._note(on_us=why)
+        return why if t - self.vex_at <= VEXED else ""
+
+    def _sounds(self, prey, t):
+        """只数够了，锁着一只看不到名牌的：先别放，弄清楚了再说。只数是资料上写的、是估的，旁边常常还站着（20261231_091637：资料 1 只，真站着 3 只）。返回这一会儿还放不放得。
+        带着自己的奇波、来路看清了没有特殊奇波的：站着隔空打 TRY_S 秒，掉了血就接着打，没动静的再放。
+        来路没看清的只管个子高的：锁着往后退，名牌露出来就照名牌认，普通的打、特殊的照特殊的办；真退开了还没有名牌，那是远处的，放掉。一下都不挥。
+        别的（来路没看清、个子又不高）照旧马上放。"""
+        if not KEEP_ON or self._wary() or self.chased() or self.says != NONE:
+            return False
+        shoots = self.scouted and bool(self.pet)
+        if prey.sounded is None:
+            if self.tries >= TRIES or not (shoots or self._looms(prey)):
+                return False
+            self.tries, prey.sounded, prey.sound_by, prey.coins = self.tries + 1, t, t + (TRY_S if shoots else BACK_S), self.purse.count
+            self._note(sounds=[round(prey.x), round(prey.y)], by="隔空打" if shoots else "往后退")
+        if not shoots and prey.stood and not prey.drawn and self._drew_back(prey, t):
+            prey.sound_by = min(prey.sound_by, t + .6)          # 退够了：名牌要露早露了，再看几眼就放
+        return t < prey.sound_by
+
+    def _looms(self, prey):
+        """这一群个子高（TALL）、锁着的这只又一直看不到名牌：远处的站着就露名牌，看不到的多半就在跟前，高出了画面。"""
+        return ON_US and getattr(self.reader, "tallest", 0.) > 0. and prey.held and prey.head is None and prey.y >= self._sky()
+
+    def _at_us(self, prey, head, mine, t):
+        """锁着的这只看不到名牌，又有一只正在打我们：招惹过的只有血条，血条高出了画面，那就是它。
+        先锁着往后退（_drew_back）：站着没动的（可能是刚冒出来的，还没人看过它头上写没写 SPECIAL）一退开就露出名牌，还贴着的是在追我们。来的路上小地图一路看清了没有特殊奇波的才这么认，和隔空让奇波打（_sic）同一个道理。"""
+        return (head is None and self.scouted and self.free and not self.peace and prey.held and not prey.lost and not prey.over and (mine and mine.hp < HURT_HP or self._drew_back(prey, t))
+                and prey.y >= self._sky() and not self._wary() and not (prey.row and prey.row.skip) and not (prey.head and self.heads.vague(prey.head)) and bool(self._looms(prey) or self._on_us(t)))
+
+    def _its_own(self, head, star):
+        """锁着个子高的一只，认到它头上的这块名牌会不会真是它的。头伸在一边将近两米，偏开的不到名牌比星高出来的 ASIDE_TALL 倍；偏得更多的，多半是旁边那只的。
+        特殊的十米外不显示名牌，十米以内个子高的又高出画面：锁着它往后退，先露出来的是旁边那只普通的，照它让星云伊欧打，打的是特殊的。低着头喝水的也会偏这么多：走近了照旧打，只是不隔空打。"""
+        return head.name not in self.heads.high or abs(head.x - star[0]) <= max(75., ASIDE_TALL * (star[1] - head.y - HANGS * max(1., head.size)))
+
+    def _drew_back(self, prey, t):
+        """真的退开了没有：照人挪了几米算，不照按了几秒。锁着往后退，实机上一秒中位两米，六回里有一回背后顶着东西、几乎没动（12-27 到 12-31 的记录）。
+        要退到站着没动的那只名牌一定露得出来：名牌高出身子几米，照离人几米露在画面里反推，贴着的算隔八成米。认不出自己在哪的说不准，不算。"""
+        here = self.spot() if prey.stood and self.spot is not None else None
+        prey.drawn |= here is not None and t - prey.backing >= YIELD and math.dist(here[:2], prey.stood[:2]) >= max(2., 2.25 * getattr(self.reader, "tallest", 0.) - 4.8)
+        return prey.drawn               # 退开过一回就记住：走回去打它的时候又近了，不能再退一遍
+
     def _search(self, t, ready):
         """眼前没有：一次转七十二度，五面一圈，每一面都要真看清过有没有名牌、血条。五面都没有、只数又没够，才按一下锁定，让它帮忙找最近的：名牌十几米内才有，锁定到三十米。
         还是没有，去下一个站位；都看过了，才算没有。
@@ -3634,6 +4240,8 @@ class Play:
         够数、转完了都没有，也按一下锁定（主人 2026-12-25：「可以利用索敌」），整处只按这一下：亮了就照平常那样走过去认，没亮就收场。"""
         self.near, self.step = False, None
         if t < self.rear[1]:                # 走以前退几步，看高处的那只还在不在
+            if self._trace:
+                self._trace.mode = "back"
             self._go("back" if t >= self.rear[0] and self.ready and not self._mixed(t) and (self.clear is None or self.clear(180., 3.)) else None)
             return False
         enough = self._enough()
@@ -3641,16 +4249,32 @@ class Play:
         if self.settled:                    # 头一圈里又多数出来的，是最后那只数了两遍，不是又找到的
             self.full_kills = self.tally.kills
         self.full_at = None if not enough else t if self.full_at is None else self.full_at
-        if LEAVE_FULL and enough and self.exact and not self.peace and self.purse.count - self.coins >= self.count:
+        if LEAVE_FULL and enough and self._all_down(t):
+            self._note(left_full=self.tally.kills, coins=self.purse.count, after=round(t - self.fell_at, 2))
             self._conclude()
             return False
-        full = enough and (t - self.full_at >= EXTRA_S or self.chased())          # 找得够久了，或者有谁在追：看一眼没有就走
-        idle = t - max(self.fell_at, self.fit_at) if self.tally.kills and not enough and not self.peace and QUIT_S < math.inf else 0.          # 打倒过、没够数，这么久没看到够得着的了
+        pressed = self.count > 0 and self.tally.kills > 0 and self._on_us(t)         # 还有一只在打我们，够没够数都一样：每一面都按一下锁定找它
+        full = enough and not pressed and (t - self.full_at >= EXTRA_S or self.chased())          # 找得够久了，或者有谁在追：看一眼没有就走
+        hides = enough and not (pressed or full) and self._hides()
+        last = self.late_until + LATE_MORE_S
+        waits = not enough and not self.peace and t < last and not self.chased() and self.nipped <= self.fell_at          # 后面几只还没重生：没找到的不当成漏了，这一处不收场。有不该打的在追、看不到是谁却一直在挨咬的不等：站着只会一直掉血
+        last = last if waits or t >= last else -math.inf
+        if self._trace:
+            self._trace.search(t, pressed, waits, enough)
+        if waits:
+            self.lulled(t - self.lull_at if 0. < t - self.lull_at < BLIND else 0.)
+            self.lull_at = t
+        idle = 0. if waits else t - max(self.fell_at, self.fit_at, last) if self.tally.kills and not enough and not self.peace and QUIT_S < math.inf else 0.          # 打倒过、没够数，这么久没看到够得着的了
         if self.search is None and self.heading and self.goals and (not enough or self.homing) and t >= self.again_at and self._toward(t, ready):
+            if self._trace:
+                corner = self.goals and self.goals[0] is self._trace.corner
+                self._trace.mode = "corner" if corner else "return" if self.returned else "post"
             return False
         stale = min(idle, t - self.came_at) > QUIT_S and self.round_at > self.fell_at         # 正往下一个站位走着的，让它走到、看一圈；最后一只倒下以后还没转过一圈的，也先转完
         self.chase, self.chased_at = self.chase if t - self.chased_at < BLIND else None, t         # 找到过又丢了的，下回照样从头找一圈
         if self.search is None and self.chase is not None and self._after(t, ready):
+            if self._trace:
+                self._trace.mode = "chase"
             return False
         if self._stop() and self._mixed(t) or t < max(self.turn_at, self.again_at) or self._passing():
             return False
@@ -3667,8 +4291,9 @@ class Play:
                 self._turn(way)
                 self.search.spun, self.search.base = self.port.now(), self.heads.pan
                 return False
-        now, weary = self.search, self.sought > SOUGHT or stale          # 镜头一转，同一只就像换了一只：找到又丢、丢了又找，来回这么多次都没打着，当转完了
+        now, weary = self.search, not waits and (self.sought > SOUGHT or stale and not pressed)          # 镜头一转，同一只就像换了一只：找到又丢、丢了又找，来回这么多次都没打着，当转完了
         now.bitten |= self.reader.hurt and not self.chased() and t - now.began > 2         # 头两秒的是最后那只临死前打的；不该打的就在旁边，是它在咬
+        self.nipped = t if now.bitten else self.nipped
         if now.turns and self.slip_at > now.spun:
             return self._gripped(t)
         if t <= self.doubt and t - now.spun < GLANCE:           # 像是没转过去，再看一眼才说得准
@@ -3686,9 +4311,9 @@ class Play:
         left = [face for face in range(FACES) if face not in now.seen]      # 等了那么久也没看成的那一面，转完别的再回来看
         once = self.struck_at or self.peace or self.count         # 人走到跟前点的「打眼前这一群」：头一圈没有，再转一圈，每一面都让锁定找一下，再说没有。知道该有几只的只按一下：五趟记录里后面那四下从没找到过
         late = self.chase is not None and t - self.chase > AFTER_S
-        if left and not (weary or late or full and now.seen or now.turns >= (FACES if enough else 3 * FACES)):
+        if left and not (hides or weary or late or full and now.seen or now.turns >= (FACES if enough else 3 * FACES)):
             self._spin(min(left, key=lambda face: (face - now.face - 1) % FACES))
-        elif not self.roused and now.asked < (1 if once and not self._sweeps() else FACES) and self.spares < SPARES and not self.shunned and not (weary or late or enough and (full or not self._may_probe(t))):
+        elif not self.roused and now.asked < (1 if once and not (pressed or hides or self._sweeps()) else FACES) and self.spares < SPARES and not self.shunned and not (weary or late or enough and not (pressed or hides) and (full or not self._may_probe(t))):
             if now.asked or now.face:
                 self._spin(now.face + 1 if now.asked else 0)        # 先转回开始那一面：落地就是对着它们转的，远处的多半也在那边
             now.asked += 1
@@ -3699,12 +4324,21 @@ class Play:
                 return False
             if self._lock(t, "让锁定帮忙找最近的", LIT):        # 上一面按过、星没亮，就是那一面没有
                 self.probed |= enough
-            self.turn_at = self.port.now() + (PROBE_S if enough else LIT + .1)
+            self.turn_at = self.port.now() + (PROBE_S if enough and not hides else LIT + .1)
+            if self._trace and not pressed:
+                self._trace.mode = "probe"
         else:
             self.round_at = t
+            if pressed and not weary and self.vexes < VEXES:          # 转完了、按过了还没找到：多半贴得太近，它把镜头都挡住了。退几步从头再找
+                self.vexes, self.search, self.rear = self.vexes + 1, None, (t, t + REAR)
+                self._note(vexed=self.vexes, why=pressed)
+                return False
             looked, self.sought = weary or not left, 0         # 有没有名牌都看不出来的，不能说成没有
             while self.goals and idle and (stale or (way := self.goals[0]()) is not None and way[0] < NEXT_M):
                 self.goals.pop(0)
+            if waits and not self.goals:
+                self.search, self.again_at = None, min(t + LATE_LOOK_S, last)
+                return False
             if (enough or not self.goals) and self._corner():
                 return False
             if self.goals and not enough:
@@ -3765,10 +4399,14 @@ class Play:
         way = goal and goal()
         return way[1] if way and way[1] is not None and abs(way[1]) > 30. else None
 
+    def _corners(self):
+        """走以前要不要一个个核对刷新点。"""
+        return HASTE and self.exact and self.scouted and self.unseen is not None and self.spot is not None and not (self.peace or self.roused) and self.rechecks < RECHECKS and (self.scattered or not (self._enough() or self.cut))
+
     def _corner(self):
         """要走以前核对每个刷新点：在旁边打倒过，或者站近了、中间没东西挡着转过一圈，才算看过。没看过的走过去再转一圈。返回去没去。
         只数是估的，会多数：洞里那一处四个刷新点散在二十多米里、中间立着石柱，数够四只就走了，角落里那只没看见（主人 12-29：「刚刚洞里角落漏了一只」，20261229_182142 第 5 场）。"""
-        if not (HASTE and self.exact and self.scouted) or self.unseen is None or self.spot is None or self.peace or self.roused or self.rechecks >= RECHECKS or self._enough() and not self.scattered:
+        if not self._corners():
             return False
         if (here := self.spot()) is not None:
             self.stood_at.append(here)
@@ -3779,6 +4417,8 @@ class Play:
         self.goals, self.heading, self.homing, self.search, self.way = [goal], True, True, None, None
         way = goal()
         self._note(corner=way and round(way[0], 1))
+        if self._trace:
+            self._trace.mode, self._trace.corner = "corner", goal
         return True
 
     def _gripped(self, t):
@@ -3789,13 +4429,41 @@ class Play:
         now.face, now.spun = now.came, self.port.now()          # 转了几回照数：一直推不动的，到了上限就收场，不在原地推到超时
         return False
 
+    def _all_down(self, t):
+        """够数以后，凭据齐了没有：齐了马上走，不转那一圈（LEAVE_FULL）。只数是估的，有一样说不准就照旧转满一圈；转着的时候还一眼一眼地问，半路齐了也走。
+        不许马上走的：个子高的一群（名牌高出画面，资料也常写少，叶冠驼写 1 真站 3）；技能栏还是在打的样子、自己刚掉过血、有伤着没倒的、有不该打的在追；飞得太高、够不着、放下过的；
+        放哨说像有特殊的、看不清；看到过一只没倒的，就在近处；散得开的一群还有没看过的角落；左边的掉落和数出来的只数对不上，或者看不清；刚倒下，掉落还来不及冒出来。"""
+        if not self.exact or self.peace or self.roused or max((self.tall.get(name, 0.) for name in (getattr(self.heads.names, "first", None) or getattr(self.heads.names, "wanted", ()))), default=0.) >= TALL:
+            return False
+        if self.chased() or getattr(self.reader, "engaged", None) or max(getattr(self.reader, "bitten_at", -math.inf), self.riled_at) >= self.fell_at or self.vex_at is not None or t - self.tally.owing <= BITES or self.lofty or self.beyond or self.forsaken or self.balked or self.later:
+            return False
+        if self.says != NONE or self._wary():           # 特殊奇波的图标要看满一秒才说「有」：这一秒里走了，就当打完了，把它丢在那里
+            return False
+        rows = self.purse.count - self.coins
+        return rows >= self.count and rows == self.tally.kills - self.even and self.purse.sees(t, 1.5) and t - self.fell_at >= DROPS_S and not self._still_there() and not self._nook()
+
+    def _nook(self):
+        """刷新点散得开的（山洞）：还有没看过的角落，照旧转满一圈、走过去看（_corner）。认不出自己在哪的，说不准，也算有。打倒了谁、转完了一圈才会变，不一眼一眼地重新算路。"""
+        if not self._corners():
+            return False
+        looked = len(self.stood_at), len(self.felled_at)
+        if self.nooks[0] != looked and self.spot() is not None:
+            self.nooks = looked, self.unseen(tuple(self.stood_at), tuple(self.felled_at)) is not None
+        return self.nooks[0] != looked or self.nooks[1]
+
+    def _still_there(self):
+        """看到过、还没倒，就在近处的：同一眼里看到的加上那时候倒下的，比现在倒下的多；最后一只倒下以后又看到的；还顶着血条的。单子外的、不该打的不算。
+        只比同一眼里看到的：镜头一转，记着的同一只会变成两只，照记着的数，倒光了也走不了。"""
+        return self.crowd > self.tally.kills or any(not row.skip and not row.extra for row in self.tally.rows) or any(
+            head.seen > self.fell_at and self.heads.mine(head) is not False and not (self.heads.extra(head) or head.out or head.waived) and head.size >= STAYS_SIZE for head in self.heads.all)
+
     def _may_probe(self, t):
         """够数以后还能不能按那一下锁定。放过了飞得高的、够不着的，按了多半又锁回它；不该打的刚露过面，多半挑到它；星刚灭，锁也许还在，再按是解开。"""
         return not (HASTE and self.exact or self.probed or self.lofty or self.beyond) and t - self.company_at >= SHADY and t - self.mark[1] >= 2 * DIZZY
 
     def _astray(self):
         """没打完，是它们跑开了：照同一张画面上数的还差两只以上；只差一只的，要最后一只倒下以后还看到过它，不然多半是倒了没数上。"""
-        left = self.many - self.tally.kills - max(self._waived(), self.lofty) - self.beyond - self.shunned - self.balked
+        left = self.many - self.tally.kills - self.cut - max(self._waived(), self.lofty) - self.beyond - self.shunned - self.balked
         return left > 1 or left > 0 and self.glimpse[0] > self.fell_at + .5
 
     def _after(self, t, ready):
@@ -3815,6 +4483,12 @@ class Play:
         """只数没够、眼前一块名牌也看不到：每一面都按一下锁定。名牌十几米外就不显示了，锁定够得着三十米，自己的奇波也打得着；山洞里的蝙蝠飞得散，常常就这么漏一只（20261229_210147）。
         打倒一只以前只这么找一遍：一遍要四秒。以前只按一下，是因为那时候只有近战，锁到了也走不到。"""
         return SWEEP_LOCK and SWIFT_AIM and HASTE and self.scouted and bool(self.pet) and self.exact and not self.peace and not self.goals and not self._enough() and self.swept != self.tally.kills
+
+    def _hides(self):
+        """这一群个子高（TALL）、刷新点有几个就是几只：够数了，转一圈光看也不算看过，每一面都要按一下锁定。
+        叶冠驼的名牌挂得比身子高四米，离人十米以内就在画面上边外面，好端端站在眼前也读不到（20261231_091637 第 94.3 秒，画面右边站着一只，软件说没有）。一圈多花四秒上下，只有个子高的才这样。
+        来路看清了的不这么找：那时候看不到名牌的也打（_looms、_at_us），模拟里本来就一只不漏，多按只会多锁到一只刚冒出来、没看清的。"""
+        return KEEP_ON and self.exact and HASTE and not (self.peace or self.scouted) and getattr(self.reader, "tallest", 0.) > 0.
 
     def _spin(self, face):
         """转过去看第几面，抄近的那边转。"""
@@ -3843,14 +4517,18 @@ class Play:
     def _conclude(self, hidden=False, astray=False):
         """都看过了，眼前没有还能打的。hidden：看不到是谁，却一直在挨打。astray：还有几只跑开了，追过去也没找到。一只都没倒的，不能说打完了。"""
         murky = self.dim or not self.heads.free and self.shied
+        if self.cut and not self._enough() and (self.alive_at <= self.cut_from or self.seen_t - self.alive_at > ALIVE_S):          # 照掉落改少了，又找了一圈还是没有：多半是掉落漏认了一行，改回来。最后一只倒下以前看到的「还剩三成血」就是倒了的那几只，不算：以前也算，打得快的一场回回改不回来，圈末白跑一趟
+            self.tally.kills, self.cut = self.tally.kills + self.cut, 0
         if hidden:
             self._finish("hidden")
         elif astray and self.tally.kills:
             self._finish("fled")
+        elif self.tally.kills and self.count and (self._on_us(self.seen_t) or self.vex_at is not None):
+            self._finish(*("won", "这一群该有的都打倒了，可还有一只在打我们，转了几圈没找到。") if self._enough() else ("fled", "没打完，还有一只在打我们，转了几圈没找到。"))
         elif self.tally.kills:
             self._finish("won", "够得着的都打完了，还有够不着的，没有管它。" if self.beyond or self._waived() or self.lofty > 0 and self.tally.kills < self.count else "别的都打完了，还有旁边站着精英的，怕打到精英，没敢打。" if self.balked else f"认得准的都打完了，{f'至少还有 {self.dim} 只' if self.dim else '还有'}认不准的，没敢打。" if murky else "")
         else:
-            gone = "动过手，可是没看到有哪只倒下，它就不见了。" if self.struck_at else f"看到过 {self.most} 只，还没打着就不见了。" if self.most else ""
+            gone = "打倒的是旁边别种的，单子上的没看到。" if self.tally.others else "动过手，可是没看到有哪只倒下，它就不见了。" if self.struck_at else f"看到过 {self.most} 只，还没打着就不见了。" if self.most else ""
             self._finish("high" if self.lofty else "miss" if self.beyond else "mixed" if self.balked else "unread" if murky else "none", "" if self.lofty or self.beyond or self.balked or murky else gone)
 
     def _snagged(self, t, foes):
@@ -3866,7 +4544,7 @@ class Play:
                 self._go(None)
                 return True
             if not way:
-                if not held or not (self.free and not self.peace and not self._wary() and self._plain(t)):
+                if not held or not (self.free and not self.peace and not self._wary() and self._plain(t)) or not self.scouted and not self._read_bar():
                     self.bide = -math.inf, "", since
                     return False
                 self._goad(t, False)
@@ -3903,11 +4581,24 @@ class Play:
                 if prey.head is not None:
                     prey.head.wait = t + PUT_OFF
             self.freed_at, self.bide = t, (t + .9, back, t)
+        elif not held and not self.scouted and self._escorted() and (near := self._foe_here()) is not None and self._perch(near, t):          # 来路没看清、带着星云伊欧：顶着沟走不过去，几米外的那只还在咬人，锁定它站着打，别左右来回顶
+            self.bide = t + BIDE_S, "", t
         else:
             sides = [side for side, turn in (("left", -90.), ("right", 90.)) if self.clear is None or self.clear(turn, 2.) is not False] or [back]
             self.bide = t + .8, sides[self.snags % len(sides)], t
         self._go(self.bide[1] or None)
         return True
+
+    def _read_bar(self):
+        """锁着的那条血条，头上那一行在看得清的远近、看够几眼了、没写 SPECIAL。来路没看清的，隔空打以前都要这样。"""
+        foe = next((foe for foe in self.foes or () if foe.locked), None)
+        row = foe and self.tally.bar(foe)
+        return bool(row) and self._legible(foe) and row.clean >= self._enough_looks(row) and not (row.skip or row.rare)
+
+    def _foe_here(self):
+        """顶着血条、能打、头上那一行看得清的里面最近的一条。"""
+        some = [foe for foe in self.foes or () if foe.kind == "小怪" and self._legible(foe) and not self.tally.skipped(foe) and self.tally.bar(foe) not in self.forsaken]
+        return max(some, key=lambda foe: where(foe)[1], default=None)
 
     def _fold(self):
         if self.wing:
@@ -3953,7 +4644,7 @@ class Play:
     def _perch(self, one, t):
         """有血条、可是走不到它跟前（网格上没有路，或者顶住了）：锁定它，站在这里让自己的奇波去打；锁过几回还不行的，先不管这一只，接着打别的。返回照这样办了没有。
         以前卡住一回整处就不打了，四只都在也传送走，来回白花一分多钟（20261229_165959 第 5 场）。"""
-        if not (HASTE and self.scouted):
+        if not (HASTE and (self.scouted or self._escorted())):
             return False
         row = self.tally.bar(one)
         if self.pet and one.locked and (t - self.tally.hurt_at < PATIENT_S or self.prey is not None and t - self.prey.since < BIDE_MOST_S):          # 锁上没多久、刚掉过血：站着让奇波接着打，别才打一两秒就放下
@@ -4049,4 +4740,9 @@ class Play:
 
     def _note(self, **row):
         if self.diary:
-            self.diary.row(t=round(self.port.now() - self.began, 3), **row)
+            at = round(self.port.now() - self.began, 3)
+            if self._trace:
+                self._trace.flush()
+                if self._trace.at is None and ("fell" in row or "hp" in row):
+                    self._trace.at = at
+            self.diary.row(t=at, **row)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -330,7 +331,24 @@ class Book:
     def today(self):
         """今天（凌晨 4 点换日）用掉的，一张一条。没等到结果的也算用掉，没碰到、退回来的不算。
         读不出来抛 OSError：不知道用了几张，就不能当一张没用。"""
-        since, found, recent = f"{game_day(self._now())} {RESET_HOUR_BEIJING:02d}:00:00", {}, True
+        since = f"{game_day(self._now())} {RESET_HOUR_BEIJING:02d}:00:00"
+        return self._cards(lambda row, recent: row["at"] >= since)
+
+    def nod(self, id):
+        """给一张挂机单子点的头（list_cards.Nod）：(点头时写下的条件, 为什么作废了, 在它名下用掉的那几张)。没有这一个，条件是 None。照 today() 那样数，不分哪一天。"""
+        given, over = None, ""
+
+        def within(row, recent):
+            nonlocal given, over
+            if row["event"] == "over" and row.get("nod") == id:
+                given, over = row.get("terms") or given, over or row.get("why", "")
+            return given is not None
+        cards = self._cards(within, lambda row: row.get("nod") == id, False)
+        return given, over, cards
+
+    def _cards(self, within, mine=lambda row: True, recent=True):
+        """用掉的卡，一张一条，没碰到的不算。within(这一行, 上一行算不算) 说这一行在不在要数的那一段里，mine 说这张卡算不算它的，recent 是头一行以前算不算。"""
+        found = {}
         try:
             lines = self.path.read_bytes().split(b"\n")
         except FileNotFoundError:
@@ -340,7 +358,7 @@ class Book:
                 continue
             try:
                 row = json.loads(line)
-                recent = row["at"] >= since
+                recent = within(row, recent)
                 if row["event"] == "over":
                     found = {id: {**one, "target": ""} if _is_it(one.get("target"), row["target"]) else one for id, one in found.items()}
                 elif row["event"] == "result":
@@ -348,7 +366,7 @@ class Book:
                         found.pop(row["id"], None)
                     elif row["id"] in found:
                         found[row["id"]] = {**found[row["id"]], "result": _how(row["result"], row.get("wrong"))}
-                elif recent:
+                elif recent and mine(row):
                     found[row["id"]] = row
             except (ValueError, LookupError, TypeError):            # 断电写坏的半行：那一张多半已经投了，算在上一行那天
                 if recent:
@@ -372,6 +390,13 @@ class Book:
 
     def over(self, target):
         self._add(target=target, at=self._now(), event="over")
+
+    def agreed(self, nod, terms):
+        """给一张挂机单子点了头。借「处理完了」那种行来记：老版本读到，只当有一处没用过卡的处理完了，不会多算一张。"""
+        self._add(target=f"list:{nod}", at=self._now(), event="over", nod=nod, terms=terms)
+
+    def ended(self, nod, why):
+        self._add(target=f"list:{nod}", at=self._now(), event="over", nod=nod, why=why)
 
     def _add(self, **row):
         with self._lock:
@@ -413,6 +438,9 @@ class Offer:
     minutes: float = 30.        # 点了头以后，过这么久没开始就作废
     skips: Skips = Skips()      # 点头时看到的不抓的名单
     picks: Picks = Picks()      # 点头时看到的、指定用哪种卡的那几条。不并进 cards：那样别的奇波也能用上他只肯给这一种的好卡
+    mimics: bool = False        # who 里写没写宝箱里开出来的特殊宝箱怪。没写的，跑到一半才选「特殊的就抓」也不许抓它
+    account: str = ""           # 给哪个游戏号列的（account.at().tag），还没认出过号的是空的。两个号的张数正好一样，也不是同一张清单
+    nod: object = None          # 照挂机单子上点的那一次头来的（list_cards.Nod）：每投一张都再问它还算不算。当面点的是 None
 
     @property
     def listed(self):
@@ -441,9 +469,9 @@ def _recognisable():
         raise Refused("本机没有星结卡的图样，分不清哪张是幻彩卡，软件投不了，出了特殊奇波只能叫你来抓。")
 
 
-def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30., skips=None, picks=None):
+def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30., skips=None, picks=None, mimics=False):
     """列清单。stocks 填 None 是还没看过手上有什么卡。没有能用的卡、今天的用完了、分不清幻彩卡、两张单子有一张读不出来，抛 Refused，写着为什么。
-    skips 是不抓的名单，picks 是指定用哪种卡的单子，不给就现读。"""
+    skips 是不抓的名单，picks 是指定用哪种卡的单子，不给就现读。mimics：who 里写了开出来的特殊宝箱怪。"""
     _recognisable()
     if (skips := catch_skips.load() if skips is None else skips).broken:
         raise Refused(catch_skips.UNREAD)
@@ -458,7 +486,7 @@ def offer(who, stocks, rules, book, *, codes=(), kibos=1, minutes=30., skips=Non
     most = min(rules.each * kibos, left, sum(s.count for s in usable))
     if most <= 0:
         raise Refused(_spent(rules) if left <= 0 else "设置里每只最多用 0 张，等于不用。")
-    return Offer(who, tuple(codes), tuple(s.key for s in usable), min(rules.each, most), most, tuple(s.odds for s in usable), minutes, skips, picks)
+    return Offer(who, tuple(codes), tuple(s.key for s in usable), min(rules.each, most), most, tuple(s.odds for s in usable), minutes, skips, picks, mimics, account.at().tag)
 
 
 def _today(book):
@@ -476,13 +504,12 @@ def _how(result, wrong):
 
 def _on(target, rows, whole=False):
     """在它身上用掉几张。rows 照先后排好，一张一个 (用在谁身上, 结果, (几级, 哪一种特殊的))。抓到了、跑没了以后再出来的是另一只，从头数。
-    同一处能有两只，编号一样：等级、种类对不上的那几张是用在另一只身上的，不跟着清。whole 是这条标记名下的几种都加起来。"""
-    if whole:
-        return sum(_on(who, rows) for who in {who for who, *_ in rows if _is_it(who, target)})
-    count = defaultdict(int)
+    同一处能有两只，编号一样：等级、种类对不上的那几张是用在另一只身上的，不跟着清。whole 是这条标记名下的几种都加起来。
+    还没看清是哪一种就投了的（离得远，照标记投），账上只写着标记的编号：后来看清了是谁，那几张也是用在它身上的。"""
+    bare, count = str(target).split("/")[0], defaultdict(int)
     for who, result, which in rows:
-        if who == target:
-            count[which] = 0 if result in ("caught", "fled") else count[which] + 1
+        if who in (target, bare) or whole and _is_it(who, target):
+            count[who, which] = 0 if result in ("caught", "fled") else count[who, which] + 1
     return sum(count.values())
 
 
@@ -499,15 +526,15 @@ _tickets, _guard = {}, threading.Lock()             # 凭证 → (清单, 到什
 
 
 def agree(offer, clock=time.time):
-    """本人在界面上看过清单、点了同意。返回一张只能用一次的凭证。"""
+    """本人在界面上看过清单、点了同意。返回一张只能用一次的凭证。凭证是看清单的那个号的：点头的时候已经换了号，用的时候照样不认。"""
     _only_the_interface()
     ticket = token_hex(8)
     with _guard:
-        _tickets[ticket] = offer, clock() + 60 * offer.minutes, account.at().tag
+        _tickets[ticket] = offer, clock() + 60 * offer.minutes, offer.account or account.at().tag
     return ticket
 
 
-def _good(ticket, clock):
+def _good(ticket, clock, book=None):
     if ticket not in _tickets:
         raise Refused("你还没看过这一回的用卡清单，先不投。")
     offer, until, who = _tickets[ticket]
@@ -517,6 +544,8 @@ def _good(ticket, clock):
         raise Refused("清单是太久以前点的头，情况可能变了，请重新看一遍。")
     if who and account.at().tag != who:                 # 点头时还没认出过号的，不算换过
         raise Refused("清单是另一个游戏号的，先不投。请重新看一遍。")
+    if offer.nod and (why := offer.nod.look(book, clock)[1]):
+        raise Refused(why)
     return offer
 
 
@@ -525,6 +554,12 @@ def peek(ticket, clock=time.time):
     _recognisable()
     with _guard:
         return _good(ticket, clock)
+
+
+def on_list(ticket) -> bool:
+    """这张凭证是不是照挂机单子上点的那一次头换来的。用掉了、收回了的说不出来，当不是。"""
+    with _guard:
+        return bool((_tickets.get(ticket) or (None,))[0] and _tickets[ticket][0].nod)
 
 
 def withdraw(ticket):
@@ -546,26 +581,36 @@ class Purse:
     def __init__(self, ticket, rules, book=None, clock=time.time, skips=catch_skips.load, picks=catch_cards.load):
         """rules 是个函数，每投一张都重新问：用户中途调低了，马上算数；调高了，也不超过清单上写的。
         skips 也是，读不抓的名单：中途多点一种马上算数；去掉的，点头时在名单上的这一回照样不抓。
-        picks 也是，读指定用哪种卡的单子，见 named()。"""
+        picks 也是，读指定用哪种卡的单子，见 named()。
+        照挂机单子上那一次头来的，最高用到哪种、一只几张照点头时写的，见 list_cards.Nod.rules()。"""
         with _guard:
-            self.offer = _good(ticket, clock)
+            self.offer = _good(ticket, clock, book)
             _tickets[ticket] = None, 0., ""
-        self.rules, self.skips, self.picks, self.book, self.spent = rules, skips, picks, book or Book(), {}       # spent：这一回用掉的，编号 → (用在谁身上, 结果, (几级, 哪一种特殊的))
+        self.nod, self.clock = self.offer.nod, clock
+        self.rules = (lambda: self.nod.rules(rules())) if self.nod else rules
+        self.skips, self.picks, self.book, self.spent = skips, picks, book or Book(), {}       # spent：这一回用掉的，编号 → (用在谁身上, 结果, (几级, 哪一种特殊的))
         self.held = None                            # 上次在星结界面里亲眼看到手上有哪几种卡，还没看过是 None
         self.counts = {}                            # 那时候各有几张；没点过头的只记个有
+
+    def off(self) -> str:
+        """挂机单子上点的那一次头作废了没有，写为什么。不翻账本，瞄着的时候一眼问一次也行。当面点的总是空串。"""
+        return self.nod.off(self.clock) if self.nod else ""
 
     def left(self, target, whole=False):
         """在这一只身上还能用几张。返回 (张数, 用完了是因为哪一条)。今天的、它身上的都照账数，重开过也不会忘。
         whole：还没飞过去、不知道它是哪一种的，这条标记名下的都算。
         账到凌晨 4 点换日，它身上用过几张却不能清零，所以和这一回自己记的比，取多的。"""
-        rules = self.rules()
+        rules, listed, gone, under = self.rules(), math.inf, "", []
         each = min(self.offer.each, rules.each)
+        if self.nod:                                # 一张单子前后换过好几个卡包，别处用掉的、软件重开以前用掉的都在账上
+            listed, gone, under = self.nod.look(self.book, self.clock)
         try:
             today = _today(self.book)
         except Refused as error:
             return 0, str(error)
-        on_it = max(_on(target, [(row.get("target"), row.get("result"), (row.get("level"), row.get("special"))) for row in today], whole), _on(target, self.spent.values(), whole))
-        n, why = min((rules.per_day - len(today), _spent(rules)), (each - on_it, f"{ALL_USED} {on_it} 张，每只最多 {each} 张。"),
+        booked = lambda rows: _on(target, [(row.get("target"), row.get("result"), (row.get("level"), row.get("special"))) for row in rows], whole)
+        on_it = max(booked(today), booked(under), _on(target, self.spent.values(), whole))
+        n, why = min((listed, gone), (rules.per_day - len(today), _spent(rules)), (each - on_it, f"{ALL_USED} {on_it} 张，每只最多 {each} 张。"),
                      (self.offer.most - len(self.spent), f"这一回说好最多 {self.offer.most} 张，用完了。"), key=lambda limit: limit[0])
         return max(0, n), "" if n > 0 else why
 
@@ -619,12 +664,17 @@ class Purse:
             why = f"设置里最高只让用到{TINTS[rules.cap]}，不投。"
         elif type(shown) not in (int, float) or not 0 <= shown <= 1:
             why = "没看清成功率，不投。"
+        elif self.nod and not target.special:
+            why = "单子上点的头只管特殊奇波，普通的不投。"
         if not target.special and self.picks().broken:          # 界面上说的是「一张都不投」，普通的也算
             why = catch_cards.UNREAD
-        if why := why or self.left(target.id)[1] or target.special and self.spared(target.code, kinds) or vague:
+        whole = not target.code                     # 离得远、照标记投的，不知道是哪一种：头一回看清名字投过的那几张，多半也是它（2026-12-30 审查：每只 3 张，一只身上用了 5 张）
+        if why := why or self.left(target.id, whole)[1] or target.special and self.spared(target.code, kinds) or vague:
             raise Refused(why)
         if kinds:
             facts["kinds"] = list(kinds)
+        if self.nod:
+            facts["nod"] = self.nod.id
         try:
             id = self.book.begin(key, target=target.id, code=target.code, kibo=target.name, special=target.special, shown=shown, **facts)
         except OSError as error:

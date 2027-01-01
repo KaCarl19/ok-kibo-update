@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 
@@ -14,8 +15,10 @@ from ok import Icon
 from ok.ui.qt.kit.theme import theme
 from ok.ui.qt.widget.CustomTab import CustomTab
 
+from src.kibo import kicked
 from src.kibo.plain_words import plain
-from src.ui import actions
+from src.kibo.run_summary import BACK, UNCLEAR
+from src.ui import actions, hotkeys, ui_state
 from src.ui.floating import main_window
 
 RISK = "我已了解键鼠模拟的封号风险"
@@ -30,6 +33,19 @@ CHOICES = ((BOTH, "两张图都跑", "推荐。先估 60 分钟"),
 REGION_NAMES = {"xysg": "新芽山谷", "fls": "弗利斯城邦"}
 LOST_HINT_S = 30.
 NOTE_S = 20.          # 点了按钮以后说的话留这么久，不被每秒一次的刷新盖掉
+STILL = "就停在这里"
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Held:
+    """只管点停止时暂停的那一趟。任务对象会复用，换一趟以后总结会换。"""
+    task: object
+    summary: object
+    paused_at: float | None
+    stopped: float | None
+    until: float
+    detail: str
 
 
 @dataclass(frozen=True)
@@ -114,6 +130,10 @@ class HomeTab(CustomTab):
 
     def __init__(self) -> None:
         super().__init__()
+        self._leave: _Held | None = None
+        self.stop_timer = QTimer(self, singleShot=True)
+        self.stop_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.stop_timer.timeout.connect(self._timeout)   # 翻到别的页只停刷新，这个照常到点
         self._asked = self._note = None           # 已经问过「要不要换成整张图」的那个来源；留着让人看的话
         self.settled = actions.Settled()          # 大按钮刚从「开始」变成「停止」的那一会儿，点击不算
         box = QVBoxLayout()
@@ -181,6 +201,13 @@ class HomeTab(CustomTab):
         self.go.setAccessibleName("开始或停止跑图")
         self.go.clicked.connect(self._toggle)
         box.addWidget(self.go)
+        self.resume = QPushButton("接着跑")                # 停止留在原位，连点两下也不会点到继续
+        self.resume.setObjectName("link")
+        self.resume.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.resume.setMinimumHeight(38)
+        self.resume.clicked.connect(self._resume)
+        self.resume.hide()
+        box.addWidget(self.resume)
 
         found = self._found = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self.found = QLabel("今天还没发现特殊奇波")
@@ -291,18 +318,20 @@ class HomeTab(CustomTab):
                 layout.setDirection(way)
 
     def refresh(self) -> None:
+        asking = self._waiting()
+        waiting = asking is not None and not ui_state.Reader._stood(asking.task)
         state = self.snapshot()
         note = getattr(self, "_note", None)
         if note and (state.running or time.monotonic() >= note[2]):
             note = self._note = None
-        self.headline.setText(note[0] if note else state.headline)
-        self.detail.setText(note[1] if note else state.detail)
-        key = self._stop_key()
+        self.headline.setText("正在暂停，等角色停稳" if waiting else "已暂停，还没跑完" if asking else note[0] if note else state.headline)
+        self.detail.setText("" if waiting else asking.detail if asking else note[1] if note else state.detail)
+        key, pause = self._stop_key(), hotkeys.usable(getattr(main_window(self), "run_bar", None), hotkeys.PAUSE)
         mode = getattr(main_window(self), "_kibo_mode", None)
         simple = mode is not None and mode.switch is not None and not mode.advanced
         self.tip.setText(("想看更多功能，点主窗口右上角的「进阶」，左边会多出几页。不看也能用。" if simple else
                           "左边其他页面是进阶功能，不看也能用。") +
-                         "跑图中想停：点「停止」" + (f"，按 {key} 也能停。" if key else "。") +
+                         "跑图中想停：点「停止」" + (f"，按 {key} 也能停。" if key else "。") + (f"想歇一会儿按 {pause}，再按一下接着跑。" if pause else "") +
                          "随包路线是骑蝴蝶飞行坐骑录的，请骑同一种坐骑，别的坐骑效果没测过。")
         self.game.set(*state.game)
         self.place.set(*state.place)
@@ -321,8 +350,9 @@ class HomeTab(CustomTab):
         self.later.setVisible(chosen is not None and first != 1 and not state.running)
         self.later_text.setText(f"这次从第 {first} 段开始跑，前面的不跑。")
         self.agree.setEnabled(not state.running)
-        self.settled.show(state.button)
-        self.go.setText(state.button)
+        self.go.setText(STILL if asking and not waiting else state.button)
+        self.resume.setVisible(asking is not None and not waiting)
+        self.settled.show(self.go.text())
         self.go.setProperty("running", state.running)
         self.go.style().unpolish(self.go)
         self.go.style().polish(self.go)
@@ -331,6 +361,94 @@ class HomeTab(CustomTab):
         self.found.setText(f"今天已发现特殊奇波 {count} 只" if count else "今天还没发现特殊奇波")
 
     # ---- 操作 ----
+    def _blocked(self, task) -> bool:
+        """不替正在等人、等游戏或已经掉线的任务按继续。"""
+        from ok import og
+        status = str((getattr(task, "info", None) or {}).get("跑图状态") or "")
+        return bool(self._pending(task) or getattr(task, "asks", "") or kicked.held() is not None
+                    or not actions.game_open(getattr(og, "device_manager", None))
+                    or "正在重开游戏" in status or "停在原地等它接上" in status)
+
+    def _would_miss(self) -> str:
+        """跑整张图还没跑完，现在停会少看什么。空的是没什么可丢的，点停止就停：没在跑、暂停着、在捡东西、只剩补漏、停着等他、掉线了正在重开。"""
+        task = self.task()
+        info, config = getattr(task, "info", None) or {}, getattr(task, "config", None) or {}
+        doing = str(info.get("进度") or "")
+        if (not getattr(task, "enabled", False) or getattr(task, "paused", False) or config.get(SOURCE) != FULL_MAP
+                or self._blocked(task) or getattr(self.executor, "paused", False)
+                or not (UNCLEAR in doing if doing.startswith(BACK) else "段" in doing)):
+            return ""
+        return doing
+
+    @staticmethod
+    def _remaining(doing: str, summary) -> str:
+        """只在暂停后数一次。只知道正在飞的这张图时，不把它当成整趟的段数。"""
+        if doing.startswith(BACK):
+            n = 0
+            if summary is not None:
+                try:
+                    from src.kibo.map_service import MapService
+                    service = MapService.running()
+                    if service is not None:
+                        n = sum(mark["region"] in summary.maps and mark["id"] not in summary.looked for mark in service.kibo_marks.likely())
+                except Exception:                        # 地图刚关掉或正在换一趟，数不出来就不说几只
+                    logger.debug("没看清的奇波没数出来", exc_info=True)
+            return f"还有 {n} 只特殊奇波没看清，现在停就不会再去看了。" if n else "正在回头看没看清的特殊奇波，现在停就不会再去看了。"
+        left = ""
+        if match := ui_state.PLACE.search(doing):
+            now, total = int(match[2]), int(match[3])
+            if 1 <= now <= total:
+                left = f"这张图还有 {total - now + 1} 段（含当前这段）。"
+        return f"路线还没飞完。{left}现在停就会漏掉后面的地方。"
+
+    def _clear_stop(self) -> None:
+        self.stop_timer.stop()
+        self._leave = None
+
+    def _same_run(self, ask: _Held) -> bool:
+        task = self.task()
+        return (task is ask.task and task.enabled and getattr(task, "_run_summary", None) is ask.summary
+                and actions.stopped_at() == ask.stopped)
+
+    def _waiting(self) -> _Held | None:
+        """按钮、到点、翻回这一页都先对一遍。别处已停过或已继续，这里不再替人做决定。"""
+        ask = self._leave
+        if ask is None:
+            return None
+        if (not self._same_run(ask) or getattr(ask.task, "_paused_at", None) != ask.paused_at
+                or not actions.on_hold() or actions.counting()):
+            self._clear_stop()
+        elif time.monotonic() >= ask.until or ask.task.config.get(RISK) is not True or self._blocked(ask.task):
+            self._clear_stop()
+            actions.stop_all()
+        return self._leave
+
+    def _timeout(self) -> None:
+        if self._waiting() is None and self.isVisible():
+            self.refresh()
+
+    def _pause_or_stop(self, task) -> None:
+        doing = self._would_miss()
+        if doing:
+            try:
+                actions.pause_run()
+                if actions.on_hold():
+                    summary = getattr(task, "_run_summary", None)
+                    until = time.monotonic() + ui_state.STAY_S
+                    self.stop_timer.start(round(ui_state.STAY_S * 1000))
+                    detail = self._remaining(doing, summary) + "3 分钟内不选就结束这趟。"
+                    self._leave = _Held(task, summary, getattr(task, "_paused_at", None), actions.stopped_at(), until, detail)
+                    return
+            except Exception:
+                logger.exception("没能暂停，直接停止跑图")
+                self._clear_stop()
+        actions.stop_all()
+
+    def _resume(self) -> None:
+        if (ask := self._waiting()) and ui_state.Reader._stood(ask.task) and not actions.resume_run():
+            self._clear_stop()
+        self.refresh()
+
     def _agree(self, checked: bool) -> None:
         task = self.task()
         if task is not None:
@@ -357,9 +475,16 @@ class HomeTab(CustomTab):
         if task is None:
             return
         from ok.ui.qt.tasks.tasks_page import start_task
-        if task.enabled or self._pending(task):
-            if self.go.text() == "停止" and self.settled:
+        if self._leave is not None or self.go.text() == STILL:
+            ask = self._leave
+            self._clear_stop()
+            if ask is not None and self._same_run(ask):   # 还是点在停止上，连点、刚从别处继续也算
                 actions.stop_all()
+        elif task.enabled or self._pending(task):
+            if self.go.text() == "停止" and self.settled:
+                self._pause_or_stop(task)
+        elif self.go.text() == "停止":                     # 点下去时正好结束，不能顺手开下一趟
+            pass
         elif task.config.get(RISK) is not True:
             self._say("先勾上第 3 条", "看一眼下面第 3 条的风险说明，同意就打勾，然后再点开始。")
             self.agree.setFocus()

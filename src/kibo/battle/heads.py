@@ -21,6 +21,7 @@ ANEW = True                 # 漏看过一眼又露出来的名牌，要是刚�
 WATCH_S = 1.5               # 露面以前往回看这么久：那边是不是一直对着、又一直没有它
 STRUCK_S = .4               # 挥刀以后这么久以内最后一次看到的，算挨了那一刀：按下去约 0.2 秒才打到
 HAZE = .3                   # 血条不见了这么久，那里还有一块像名牌的字：多半还是血条上的，也可能是刚冒出来的一只。不当成名牌记，可是先不挥。填很大的数就是老样子：不记，也照样挥
+ODD, DIM = 2, 8             # 一块名牌的名字读到这么多遍日文、认了这么多遍还没读懂，就算看不懂（Heads.plain）：一遍可能是认错
 CHECK = 2.5                 # 认清了的，隔这么久再对一眼：走着走着，两块名牌可能认混
 
 
@@ -103,6 +104,8 @@ class Head:
     glimpsed: int = 0               # 上一遍读到的是几级
     clean: int = 0                  # 上面看过几眼、都没写着 SPECIAL。那一行在画面外面的那一眼不算
     veiled: bool = False            # 最近一眼，那一行在画面外面，或者压在界面底下
+    odd: int = 0                    # 名字读到过几遍日文（Heads.plain）
+    counted: bool = False           # 名字看不懂，已经报过数了（Heads.strange）
     size: float = 1.                # 名牌放大到几倍：走到跟前的才大于 1
 
     @property
@@ -153,7 +156,7 @@ def _apart(a, b):
 
 
 class Heads:
-    def __init__(self, names=None, rare=lambda t, clue: None, level=lambda level: None):
+    def __init__(self, names=None, rare=lambda t, clue, place=None, clear=True: None, level=lambda level: None):
         self.names, self.rare, self.level = names, rare, level      # names 是空的：不挑，是谁都行。rare(t, 凭什么)：头上写着是特殊奇波，格式照 Lookout.clue；level(几级)：要打的那几只几级
         self.all, self.at, self.lock = [], -math.inf, Lock()        # 记着的每一只；看到哪一张画面了
         self.looks = deque(maxlen=60)                   # 最近每一眼：(什么时候, 镜头对着哪边)
@@ -168,6 +171,7 @@ class Heads:
         self.pan, self.turns, self.began = 0., deque(maxlen=8), None        # 镜头一共转过多少度；最近几次转：(开始, 转完, 转之前, 转之后)；正转着的这次从什么时候开始
         self.high = ()                                  # 要打的里面个子高的是哪几种：名牌高高挂在头上，头又伸在身子前面
         self.limit = math.inf                           # 这么多级以上的不打
+        self.plain, self.strange = None, lambda odd: None          # 日服打了汉化的才有：plain() 是刚认的那块名牌读懂没有（懂、是日文、说不准 None），strange(是不是日文) 报一只看不懂的。有它的时候，名字没读懂过的一律不打
         self.stirred_at = -math.inf                     # 最近一次挥刀、倒下一只是什么时候：那以后冒出来的都当新来的
         self.flagged = -math.inf, 0., 0.                # 最近一次看到 SPECIAL：哪一刻，写着它的血条、名牌在画面上哪里
 
@@ -221,6 +225,10 @@ class Heads:
         """谁都行：不挑种类。"""
         return self.names is None or getattr(self.names, "anyone", False)
 
+    def vague(self, head):
+        """名字没读懂过：汉化没翻到的、认不出的，都可能是特殊奇波（「异色」「星彩」也读不出来）。平常的服没有这一样。"""
+        return self.plain is not None and not (head and head.told)
+
     def extra(self, head):
         """单子外的。普通的都打，是说碰着了没关系：不专门去找它，也不算在打倒的只数里。名字还没认准的不算。"""
         return bool(head and head.named and self.free and self.names.first and head.named not in self.names.first)
@@ -231,7 +239,7 @@ class Heads:
             return False
         if head and max(head.level, head.glimpsed) >= self.limit:
             return False if head.level >= self.limit else None          # 只读到过一遍的，等再读一遍
-        return self.free and not (head and head.hinted) or (head.ours if head else None)
+        return self.free and not (head and (head.hinted or self.vague(head))) or (head.ours if head else None)
 
     def unread(self, t, near=0.):
         """眼前还有没有名字没认清的。认过几次都不行的不算。不挑种类的，每一块认出过一遍就行：是哪种都打，可得先看过上面没写着异色、闪光、星彩；认出过其中一个字的，等它说清楚。"""
@@ -314,8 +322,10 @@ class Heads:
     def look(self, frame, one, t, reader):
         """这条血条、这块名牌上面写没写着 SPECIAL。写着就说出去，返回真；没有是假；那一行在画面外面、看不到的是 None。只看到这一眼、马上又让树枝挡住的也要记着：一分钟里新冒出来、说不准是谁的血条，都可能是它。"""
         if got := (seen := reader.special(frame, one)):
-            self.rare(t, ("SPECIAL", *got, frame))
-            x, y = ((one.box[0] + one.box[2]) / 2, one.box[1]) if hasattr(one, "box") else (one.x + 22 * one.size, one.y)
+            bar = hasattr(one, "box")
+            x, y, wide = ((one.box[0] + one.box[2]) / 2, one.box[1], one.box[2] - one.box[0]) if bar else (one.x + 22 * one.size, one.y, 125 * one.size)
+            score, at, *_ = got
+            self.rare(t, ("SPECIAL", score, at, frame, got), (bar, (at[0] - x) / wide, (at[1] - y) / wide), getattr(got, "clear", False))
             with self.lock:
                 self.flagged = t, x, y
                 self._other(Head(self.pan + _side(x), x, y, t, t, self.pan, hinted=True, rare=True), t)
@@ -367,6 +377,7 @@ class Heads:
         head, tag = min(unread, key=lambda pair: (self.free and pair[0].told and pair[0].reads > 0,          # 认出过的让一让；刚说了从头再认的不让，不然锁着的那只排在旁边几块怎么都认不出的后面，一等好几秒
                                                   pair[0].ours is not None, abs(pair[0].x - 960)))
         level, text = reader.label(frame, tag, ocr)
+        plain = self.plain is None or self.plain()
         head.tries += 1
         head.level, head.glimpsed = level if level and level == head.glimpsed else head.level, level or head.glimpsed
         if self.names and self.names.hinted(text):
@@ -375,11 +386,16 @@ class Heads:
         if any(word in text for word in RARE):
             head.read_at = t
             return self.rare(t, ("名字", None, (round(head.x), round(head.y)), frame))        # 不算认清了：过一会儿再认一遍，两遍都是才下结论
-        says = self.names(text) if self.names and text else 0
+        says = self.names(text) if self.names and text and plain else 0         # 没读懂的，换字换出来像哪一种也不算
         with self.lock:
             if t < self.again_at:
                 return                              # 认的这一会儿里说了要从头再认：这是那以前的画面，不算数
             head.reads, head.read_at, head.told = head.reads + 1, t, head.told or says != 0
+            head.odd += plain is False
+            lost = self.vague(head) and not head.counted and (head.odd >= ODD or head.reads >= DIM)
+            if lost:
+                head.counted = True
+                head.hinted |= head.odd >= ODD          # 真是日文的，和「异」「闪」只认出一半的一样待：旁边说不准是谁的血条也不碰
             if head.ours is not None and says and (says > 0) != head.ours:
                 head.yes = head.no = 0              # 和原来认的不一样：多半换了一只，从头再认
             head.yes, head.no = head.yes + max(0, says), head.no + max(0, -says)
@@ -387,8 +403,10 @@ class Heads:
             if says > 0:
                 name = self.names.which(text)
                 head.named, head.name = name if says > 1 or name == head.name else head.named, name
-        if head.ours is False or head.level >= self.limit:
+        if head.ours is False or head.level >= self.limit or lost and head.hinted:
             self._other(head, t)
+        if lost:
+            self.strange(head.odd >= ODD)
         if level and (head.ours or self.free):
             self.level(level)
 
@@ -435,7 +453,7 @@ class Heads:
                 if t - head.seen > .5 or head.seen < self.at and math.dist((head.x, head.y), (x, tag.y)) > 160:         # 不见了一阵，或者漏看一眼、再露出来已经挪了一大截：可能是另一只正好在这里冒出来，上面写没写 SPECIAL 从头看
                     head.clean = 0
                 if ANEW and head.seen < self.at and (head is self.fallen or (head is self.struck or max(head.size, tag.size) >= 1.) and head.seen < self.stirred_at + STRUCK_S or math.hypot(17. * _apart(head.way, way), head.y - tag.y) > 160):          # 漏看过一眼的里面，刚挨了刀、多半倒了的那块（一刀会带到旁边的，就在刀口边上的都算），一下挪出去老远的（照方向比，一度十七像素：镜头转过去的不算它自己挪）：露面时刻、名字也从现在算。特殊的正好冒出来，顶替了它，等的两秒就算在别人头上了
-                    head.born, head.told, head.clean = t, False, 0
+                    head.born, head.told, head.clean, head.odd, head.counted = t, False, 0, 0, False
                     head.yes = head.no = head.reads = 0
                     head.read_at = -math.inf
                 head.way, head.x, head.y, head.seen, head.pan, head.size = way, x, tag.y, t, pan, tag.size

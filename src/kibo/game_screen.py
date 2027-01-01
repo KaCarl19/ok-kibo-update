@@ -15,6 +15,8 @@ import re
 from threading import Lock
 import time
 
+from src.kibo.json_file import replace_json
+
 logger = logging.getLogger("ok.kibo.game_screen")
 KEY = r"Software\manjuu\AzurPromilia"
 FILE = Path(__file__).resolve().parents[2] / "user_data" / "game_screen.json"          # 换以前是什么样：{注册表里的名字: 值}
@@ -50,16 +52,38 @@ def _change(how, what) -> bool:
             if game_open():
                 return False
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-                names = {}
-                for i in range(winreg.QueryInfoKey(key)[1]):
-                    name, value, kind = winreg.EnumValue(key, i)
-                    if kind == winreg.REG_DWORD and (plain := re.sub(r"_h\d+$", "", name)) in (MODE, NATIVE, *SIZES):
-                        names[plain] = name, value
-                return how(lambda name, value: winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value), names)
+                return how(lambda name, value: winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value), _names(winreg, key))
     except FileNotFoundError:                   # 这台电脑还没开过国服的游戏，头一次开出来就是全屏
         return False
     except Exception:
         logger.warning(what, exc_info=True)
+        return False
+
+
+def _names(winreg, key):
+    names = {}
+    for i in range(winreg.QueryInfoKey(key)[1]):
+        name, value, kind = winreg.EnumValue(key, i)
+        if kind == winreg.REG_DWORD and (plain := re.sub(r"_h\d+$", "", name)) in (MODE, NATIVE, *SIZES):
+            names[plain] = name, value
+    return names
+
+
+def mind() -> bool:
+    """游戏开着的时候隔一阵看一眼，只读。显示模式每个号还各存一份：存着窗口的，一登录游戏自己又换回窗口去。那就不用还了，记着的作废：
+    他后来在游戏里换成全屏的，关了照他的，不再改回窗口（2026-12-30 实机）。"""
+    if not ON or not FILE.exists():
+        return False
+    import winreg
+    try:
+        with _lock, winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY, 0, winreg.KEY_READ) as key:
+            if _names(winreg, key).get(MODE, ("", FULL))[1] not in WINDOWS:
+                return False
+            FILE.unlink(missing_ok=True)
+        logger.info("游戏登录以后自己换回了窗口：这个号存的就是窗口")
+        return True
+    except Exception:
+        logger.warning("没看成现在的显示模式，下回再看", exc_info=True)
         return False
 
 
@@ -69,7 +93,7 @@ def fill() -> bool:
         if names.get(MODE, ("", FULL))[1] not in WINDOWS:
             return False
         FILE.parent.mkdir(parents=True, exist_ok=True)
-        FILE.write_text(json.dumps(dict(names.values()), ensure_ascii=False), encoding="utf-8")          # 记不下来的就不换，免得还不回去
+        replace_json(FILE, dict(names.values()))          # 记不下来的就不换，免得还不回去
         if NATIVE in names:                 # 跟着桌面的大小走。先写这一样：写到一半断了，下回看到的还是窗口，会再来一遍
             write(names[NATIVE][0], 1)
         write(names[MODE][0], FULL)

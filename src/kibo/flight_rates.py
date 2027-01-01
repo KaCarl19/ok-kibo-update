@@ -33,6 +33,7 @@ NEVER_MOVED_S = 1.2      # 按了这么久画面一直没动过：本来就顶�
 IDLE_CM = 100            # 读数不到这么多：游戏没让人动（卡在枝叶里、按键没生效）
 IDLE_S, IDLE_COUNT = 1.2, 5   # 按了这么久、连着这么多次都是这样才算。实飞 441 次按键：正常的 0.66 秒内都涨到 200 以上
 MOVED_S = 1.             # 读数是按了这么久以后才掉下去的：不是没起作用，是到限高、落地站住了。按下之前平飞剩下的读数半秒就没了
+BLIND_S = .45            # 隔了这么久才又读到数，中间升降过没有就不知道了
 EVEN_S, EVEN_SHARE = .75, .025  # 升的时候，读数要有这么久没变过（差不到这个比例），画面停住才说明头顶有东西。
                                 # 刚落地就升：人先掉头，镜头又正好停稳，画面会静一下。2026-12-22 三趟里十次当成了到顶，高度少算 10–17 米
 
@@ -224,7 +225,7 @@ class HoldWatch:
         self.steady = deque(maxlen=3)
         self.reading, self.log = None, []        # log：一眼一行 (按下多久, 读数, 画面停住多久, 挪了几像素)，叫它的那边记
         self.blocked = self.idle = self._ended = False
-        self.still, self._low, self._low_t = 0., 0, 0.
+        self.still, self._low, self._low_t, self._read_t = 0., 0, 0., 0.
         self.lost = 0.                   # 其中游戏卡住、不算数的秒数
         self.last = self._level = None   # 最后看到的读数；读数现在稳在多少
         self.moved = None
@@ -250,6 +251,9 @@ class HoldWatch:
         if self.looks and rising and still is not None and still >= (NEVER_MOVED_S if not moved else SLOW_CONFIRM_S if slowing else self.confirm_s):
             self.blocked, self.still = True, still
         if type(reading) is int:
+            if t - self._read_t > BLIND_S and self.moved is not False:       # 中间一段没读到数，前面那几个 0 不能和现在的接在一起算。画面看得出一直没动的，照样是按了没用
+                self._low = 0
+            self._read_t = t
             self._low, self._low_t = (self._low + 1, self._low_t if self._low else t) if reading < IDLE_CM else (0, 0.)
             if t >= IDLE_S and self._low >= IDLE_COUNT:
                 if self._low_t < MOVED_S:

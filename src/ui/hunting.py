@@ -10,6 +10,7 @@ from math import isfinite
 from src.ui.texts import t
 
 
+answers = set()                        # 挂机单子正替他答着的是哪几问（chain_run.ANSWERS）：不算在等他，也不弹「等你选一个」
 passed = set()                         # 今天标出过的那几只里，他说过「都抓完了」的。单子那一页和「再打一次」问的是同一句，答过一次就不再问
 
 
@@ -34,6 +35,7 @@ class Hunting:
     found: int = 0                     # 流程自己数着出过几只。地图上的标记一过凌晨 4 点就清了
     alarm: str = ""                    # 停着等他答的时候，他的角色出了什么事：倒下了、掉线了、血快没了
     lap: str = ""                      # 一圈几处、几只、忙多久、在不在十分钟以内，带不进去的是哪几处
+    owes: bool = False                 # 这一趟不碰世界等级，可上回换低的账上还欠着：tier 空着不等于调回去了，提醒别收掉
 
 
 def on(facts) -> bool:
@@ -52,7 +54,7 @@ def asks(loop):
     那一两秒算进去的话，人走开以后平白收到一条「停下来了，等你选一个」。"""
     from src.tasks.hunt_hands import ANYWAY
     question = loop.question
-    if question is None or loop._answer is not None or question.key in ANYWAY and getattr(getattr(loop.port, "order", None), "anyway", False):
+    if question is None or loop._answer is not None or question.key in answers or question.key in ANYWAY and getattr(getattr(loop.port, "order", None), "anyway", False):
         return ()
     return question.key, question.text, tuple(question.options)
 
@@ -72,7 +74,8 @@ def read(loop) -> Hunting:
     from src.kibo.hunt_loop import TIERS
     from src.kibo.hunt_plan import group, span
     ask, meter, ahead, run, said, rows = asks(loop), loop.meter, loop.forecast, loop.run, loop.message, loop.lines()
-    restore = loop.ledger["restore"].get(loop.plan.region)
+    owed, leaves = loop.ledger["restore"].get(loop.plan.region), getattr(loop, "leaves", False) is True
+    restore = None if leaves else owed                 # 这一趟不碰世界等级的，不说没调回去：没看过，不知道
     can = isfinite(ahead.mean_s)
     return Hunting(called(loop.plan.lines or group(loop.plan.want.codes)), loop.at, _phase(loop), meter.kills, round(meter.seconds / 60),
                    round(100 * meter.so_far), span(ahead.mean_s) if can else "", span(ahead.p90_s) if can else "",
@@ -81,7 +84,7 @@ def read(loop) -> Hunting:
                    loop.phase != "done" and winding(loop), TIERS[restore["original"] - 1] if restore else "", said,
                    bool(run["special"]) and loop.phase != "done",
                    _each(rows, loop.found, loop.strays) if len(rows) > 1 else (), loop.plan.region, loop.found,
-                   loop.alarm if ask else "", loop.lap_text())
+                   loop.alarm if ask or loop.phase == "paused" else "", loop.lap_text(), leaves and owed is not None)
 
 
 def _each(rows, found, strays=0) -> tuple:

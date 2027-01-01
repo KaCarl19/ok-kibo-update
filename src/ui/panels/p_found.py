@@ -20,10 +20,10 @@ from ok.ui.qt.kit.inputs import ComboBox
 from ok.ui.qt.kit.layout import FlowLayout
 
 from src.kibo import place_text, snap, stats_cloud
-from src.kibo.kibo_marks import CROSSED, OVER, is_confirmed, outcome
+from src.kibo.kibo_marks import CROSSED, OVER, SCREEN_SEEN, is_confirmed, is_over, outcome
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import HELP
-from src.kibo.records import BEIJING, RESET_HOUR_BEIJING, game_day
+from src.kibo.records import BEIJING, MIMIC, RESET_HOUR_BEIJING, game_day
 from src.kibo.run_index import ASIDE, TIME, day_of
 from src.kibo.run_recorder import KEEP_RUNS, pictures_of
 from src.ui import look
@@ -50,13 +50,13 @@ class Find:
     how: str = ""                      # 位置怎么来的
     raw: str = ""                      # 认出来的原始位置，进阶里核对用
     shot: str = ""                     # 截图在哪
-    mark: bool = False                 # 今天地图上有它的标记，能说「看错了」，也能找回来
+    mark: bool = False                 # 今天地图上有它的标记，能说「抓到了」「看错了」，也能找回来
     wrong: str = ""                    # 不算数的原因：you 你说看错了、auto 软件后来没再看到、old 以前哪天标的
     said: str = ""                     # 列表里那一行念出来是什么
     caught: str = ""                   # 怎么样了，kibo_marks.outcome：他点过的、软件去抓过的；以前的照记录
     told: str = ""                     # 那时候说的那一整句
     last: datetime | None = None       # 最后一次在近处看到，到分钟。以前的没记这一项
-    maybe: bool = False                # 没飞近看清过、但像真的。不算进只数，也不能标
+    maybe: bool = False                # 没飞近看清过、但像真的。不算进只数；照样能标（玩家 2026-12-30：抓到了却去不掉）
 
     @property
     def over(self) -> bool:
@@ -85,7 +85,7 @@ def _how(source: str, off, got) -> str:
     if not off:
         return t("found.how_plain")
     source = str(source or "")
-    way = "edge" if "边缘" in source else "cross" if CROSSED in source else "icon"
+    way = "edge" if "边缘" in source else "cross" if CROSSED in source else "float" if source == SCREEN_SEEN else "icon"
     return t(f"found.how_{way}", n=max(1, round(off)))
 
 
@@ -112,14 +112,20 @@ def today_words(finds, now: datetime) -> str:
     return ("，".join(some) + "。" if today else "") + t("found.renew", left=renew_left(now))
 
 
+def _mimic(find: Find) -> Find:
+    """开出来的宝箱怪：它不住在刷新点上，那些「可能是谁」的话都不对。"""
+    return replace(find, guess=t("found.mimic"), kinds=t("found.mimic_line"), how=t("found.mimic_at"), said=f"{find.said}，{t('found.mimic')}")
+
+
 def _from_mark(mark: dict, wrong: str = "") -> Find:
     got, (x, y), caught = mark.get("snap") or {}, spot(mark), outcome(mark)
     off = mark.get("radius", 55 if mark.get("edge") else 8)
     told = t(f"found.you_{caught}") if caught and (mark.get("mine") or {}).get("how") == caught else (mark.get("catch") or {}).get("text") if caught else ""
     last = max(mark.get("near_at") or mark.get("last") or 0, mark.get("first") or 0)            # 只在边上闪过的不算看到它：那可能是同一个方向上的另一只
-    return _find(mark["id"], mark["region"], x, y, datetime.fromtimestamp(mark.get("first") or 0, BEIJING), got, how=_how(mark.get("source"), off, got),
+    find = _find(mark["id"], mark["region"], x, y, datetime.fromtimestamp(mark.get("first") or 0, BEIJING), got, how=_how(mark.get("source"), off, got),
                  raw=t("found_adv.spot", x=round(mark["x"]), y=round(mark["y"])), mark=True, wrong=wrong, caught=caught, told=str(told or ""),
                  last=datetime.fromtimestamp(last, BEIJING).replace(second=0, microsecond=0))
+    return _mimic(find) if mark.get("mimic") else find
 
 
 def today_of(store) -> tuple:
@@ -140,8 +146,10 @@ def today_of(store) -> tuple:
 
 
 def maybes_of(store) -> tuple:
-    """今天没看清、但像真的那几只，和地图上的问号是同样几只。和 today_of 分开放：别处数今天几只，不能把它们数进去。"""
-    return tuple(replace(_from_mark(mark), mark=False, maybe=True, how=t("found.how_maybe", n=max(25, round(mark.get("radius") or 0)))) for mark in store.likely())
+    """今天没看清、但像真的那几只，和地图上的问号是同样几只；加上没看清、他去了没有的（收到后面，还能改回来）。
+    他说抓到了的就算认准了，在 today_of 里。和 today_of 分开放：别处数今天几只，不能把它们数进去。"""
+    gone = [mark for mark in store.marks(include_suspect=True) if is_over(mark) and not is_confirmed(mark)]
+    return tuple(replace(_from_mark(mark), maybe=True, how=t("found.how_maybe", n=max(25, round(mark.get("radius") or 0)))) for mark in (*store.likely(), *gone))
 
 
 def twins_of(store) -> frozenset:
@@ -161,9 +169,10 @@ def old_of(records) -> tuple:
         except ValueError:
             continue
         x, y = snap.where(record.x, record.y, record.snap)
-        finds.append(_find(record.mark_id or f"r{number}", record.region, x, y, at, record.snap, how=_how(record.note, record.accuracy_m, record.snap),
-                           raw=t("found_adv.spot", x=round(record.x), y=round(record.y)), kind=record.kind, shot=record.screenshot or "",
-                           wrong="old" if record.wrong else "", caught=record.over or ""))
+        find = _find(record.mark_id or f"r{number}", record.region, x, y, at, record.snap, how=_how(record.note, record.accuracy_m, record.snap),
+                     raw=t("found_adv.spot", x=round(record.x), y=round(record.y)), kind=record.kind, shot=record.screenshot or "",
+                     wrong="old" if record.wrong else "", caught=record.over or "")
+        finds.append(_mimic(find) if record.source == MIMIC else find)
     return tuple(finds)
 
 
@@ -420,7 +429,7 @@ class FindPaint(_Paint):
         painter.drawPixmap(rect.left() + 8, rect.center().y() - side // 2,
                            _star(look.color("text3" if one.wrong or one.over or one.maybe else "found"), side, painter.device().devicePixelRatioF()))
         body = rect.adjusted(self.LEFT + 4, 7, -8, -7)
-        word, ink = (t("found.wrong"), "text3") if one.wrong else (t("found.unclear"), "text2") if one.maybe else (t(CAUGHT[one.caught]), "good" if one.caught == "caught" else "text2") if one.caught in CAUGHT else \
+        word, ink = (t("found.wrong"), "text3") if one.wrong else (t("found.unclear"), "text2") if one.maybe and not one.over else (t(CAUGHT[one.caught]), "good" if one.caught == "caught" else "text2") if one.caught in CAUGHT else \
             (t("today.new"), "warn") if one.id in self.fresh else ("", "")
         if word:
             body.setRight(body.right() - self.tag(painter, body, word, "text2" if lit and ink == "text3" else ink))
@@ -433,7 +442,7 @@ class FindPaint(_Paint):
 
 def find_list(name: str) -> List:
     paint = FindPaint()
-    tag = lambda one: "found.wrong" if one.wrong else "found.unclear" if one.maybe else CAUGHT.get(one.caught)
+    tag = lambda one: "found.wrong" if one.wrong else "found.unclear" if one.maybe and not one.over else CAUGHT.get(one.caught)
     made = List(paint, lambda one: f"{one[0]}，{one[1]}" if isinstance(one, tuple) else one.said + (f"，{t(tag(one))}" if tag(one) else ""), name)
     paint.setParent(made)
     return made
@@ -449,6 +458,8 @@ class HistoryPanel(Body):
         super().__init__()
         self.finds, self.today, self.picked = None, "", ""
         self.total, self.now = Text("", "body", "text"), Text("", "small", "text2")
+        self.farm_chart = Link(t("farm.chart"))
+        self.farm_chart.clicked.connect(lambda: self.ask(Press("", "see_farm")))
         self.chart = Link(t("found.chart"))
         self.chart.clicked.connect(lambda: self.ask(Press("", "see_chart")))
         self.maps, self.days, self.still = ComboBox(), ComboBox(), QCheckBox(t("found.only_here"))
@@ -463,6 +474,9 @@ class HistoryPanel(Body):
         self.list.pressed_row.connect(lambda one: self.ask(Press("", "pick_find", one.id)))
         self.list.selectionModel().currentChanged.connect(self._walked)
         self.empty = Text("", "small", "text2")
+        self.first = Text(t("found.empty"), "body")
+        self.home = Link(t("found.home"))
+        self.home.clicked.connect(lambda: self.ask(Press("", "go_home")))
         picks = QWidget()
         row = FlowLayout(picks, spacing=8)
         for box in (self.maps, self.days, self.still):
@@ -470,10 +484,16 @@ class HistoryPanel(Body):
         column = QVBoxLayout(self)
         column.setContentsMargins(*look.PANEL_PAD)
         column.setSpacing(look.ROW_GAP)
+        column.addWidget(self.first)
+        column.addWidget(self.home, 0, Qt.AlignmentFlag.AlignLeft)
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addWidget(self.total, 1)
-        top.addWidget(self.chart, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        links = QVBoxLayout()
+        links.setSpacing(2)
+        for link in (self.chart, self.farm_chart):
+            links.addWidget(link, 0, Qt.AlignmentFlag.AlignRight)
+        top.addLayout(links)
         column.addLayout(top)
         for widget in (self.now, picks, self.empty):
             column.addWidget(widget)
@@ -495,6 +515,7 @@ class HistoryPanel(Body):
     def fill(self, feed: Feed) -> None:
         before, self.today = self.today, day_of(feed.facts.now)
         self.picked = getattr(feed.find, "id", "")
+        self.farm_chart.setVisible(stats_cloud.opened())
         self.chart.setVisible(stats_cloud.opened())             # 没参加的也能看
         self.list.itemDelegate().fresh = frozenset(one.id for one in feed.facts.fresh)
         if feed.finds is not self.finds or before != self.today:
@@ -544,7 +565,11 @@ class HistoryPanel(Body):
         self.picks.setVisible(bool(self.finds))
         self.list.setVisible(bool(rows))
         self.gap.setVisible(not rows)
-        self.empty.say("" if rows else t("found.reading") if self.finds is None else t("found.empty") if not self.finds else
+        # 还没记录过才带去首页。只是筛到空结果时，留在筛选框下面解释。
+        new = self.finds is not None and not self.finds
+        self.first.setVisible(new)
+        self.home.setVisible(new)
+        self.empty.say("" if rows or new else t("found.reading") if self.finds is None else
                        t("found.none_here" if self.still.isChecked() else "found.no_match"))
 
     def _walked(self, now, _before) -> None:
@@ -664,7 +689,7 @@ def run_why(run) -> str:
 def run_title(run) -> str:
     """「新芽山谷，跑完了，2 只」。飞自己的线，它的第几段和整张图对不上，不写段号。"""
     how = (t("found_adv.run_done" if run.ended == "done" else "found_adv.run_part") if run.whole else
-           t(f"found_adv.run_{run.route if run.route in ASIDE else 'own'}"))
+           t(f"found_adv.run_{run.route if run.route in (*ASIDE, 'auto') else 'own'}"))
     parts = [t("found_adv.run_title", map=run_maps(run), how=how) if run.regions else how]
     if run.found is not None:
         parts.append(new_words(run.found))

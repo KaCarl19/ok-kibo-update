@@ -632,7 +632,8 @@
     ]
    ],
    "margin_m": 25,
-   "field_obstacle": true
+   "field_obstacle": true,
+   "with_land": null
   },
   {
    "name": "实跑岩壁（3028，6280）",
