@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import re
 from collections import namedtuple
 from dataclasses import dataclass, replace
 
@@ -103,6 +104,47 @@ TIPS = ("闪亮的硬币可以在栗栗花或呱呱处换到好东西，快去�
 # 左上角的标题（客户端 ui_top_bar 表），没有单独一行的页面都归「别的页面」。付费的在 PAID_TITLES
 ACTIVITY = ("日常活跃", "周常活跃")            # 活跃页上边的两个页签
 ACTIVITY_JA = ("日常活跃", "ウィークリー")      # 日服写「デイリー」「ウィークリー」。后一个别处也当「每周」用，不放进词表，只在这里对
+
+
+LOGIN_TASKS = ("每日登录", "累计登录", "连续登录", "七日登录", "首日登录", "初次登录")
+DAYS = r"[0-9一二三四五六七八九十两]+天"
+
+
+def intro_reward(text):
+    """两种画面叠在一起时，不能照月卡奖励去点底下。"""
+    if ("获得" in text and any(w in text for w in CLOSE_HINT) or "月卡" in text or any(w in text for w in CLAIM_PAGE)):
+        return next((w for w in ("一键放生", "选择小屋", "奇波图鉴已解锁", "查看详情") if w in text), "")
+    return ""
+
+
+def _login_task(name):
+    # 只在已有签到凭据时用。任务名常有一个错字，或尾巴多读出一个键名。
+    label = re.sub(r"[a-zA-Z0-9]$", "", name)
+    return len(label) == 4 and label.endswith(("登录", "登陆")) and any(
+        sum(a != b for a, b in zip(label, task)) <= 1 for task in LOGIN_TASKS)
+
+
+def login_button(name, *, suffix=True):
+    # 登录框的提示和按钮可能被认成同一个框，如「登录已过期，请重新登录」。
+    button = r"(?:请|先|点击|游客|快速|一键|立即|去|授权|短信|重新|再次|继续|微信|QQ|其他方式|前往|手机|邮箱|哔哩哔哩)登[录陆]"
+    if re.search(button if suffix else button + r"(?:[a-zA-Z0-9]|[（(]推荐[）)])?$", name):
+        # 认得出是哪一页的，长句子是邮件、滚动公告，如「请提前下线并于维护后重新登录」，不是按钮
+        if suffix or len(re.sub(r"登录已(?:过期|失效)|\W", "", name)) <= 10:
+            return True
+    if re.fullmatch(r"[a-zA-Z0-9]?登[录陆][a-zA-Z0-9]?", name):
+        return True
+    return bool(suffix and len(name) <= 10 and re.search(r"登[录陆][a-zA-Z0-9]?$", name) and not _login_task(name))
+
+
+def free_login(names, text: str) -> str:
+    """只略过签到任务里的登录条件，不给别的按钮放行。"""
+    if (any(word in text for word in LOGIN_HARD) or any(login_button(name) for name in names)
+            or not (any(word in text for word in ("签到", "已领取", "可领取", "活动时间", "奖励"))
+                    or re.search("第" + DAYS, text))):
+        return text
+    # 「游客登录」旁边写着「第 3 天」不能被拼成签到任务。只消去同一个框里的活动条件。
+    task = re.compile("^(?:" + "|".join(LOGIN_TASKS) + r"|登录即可|登录第?" + DAYS + ")")
+    return "".join(task.sub("", name) for name in names if not _login_task(name))
 
 
 def activity(names):

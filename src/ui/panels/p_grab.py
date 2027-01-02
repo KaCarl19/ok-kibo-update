@@ -112,7 +112,19 @@ class GrabPanel(Setting):
     def _yes(self) -> None:
         if self._stale():                                      # 离上一拍的这一会儿也可能变了，变了的先给他看
             return
-        self.agreed, self.listed, self.refused = (self.listed, account.at().tag), None, ""
+        from src.kibo import guard11
+        from src.ui.guard11_ui import permit
+        offered = self.listed, account.at().tag
+        allowed = permit(self, "catch")
+        if not isValid(self):
+            return
+        if not allowed:
+            self.refused = guard11.waiting("catch") or t("guard11.wait")
+            return
+        # 确认版本的窗口开着时，界面照样会刷新，不能替换过的清单点头。
+        if offered != (self.listed, account.at().tag) or self._stale():
+            return
+        self.agreed, self.listed, self.refused = offered, None, ""
         actions.when_ready(self._begin)                        # 在后台马上动；用自己的桌面，先数 5 秒让人把手拿开
 
     def _begin(self) -> None:
@@ -120,7 +132,10 @@ class GrabPanel(Setting):
         (offer, who), self.agreed = self.agreed or (None, ""), None
         if offer is None or not isValid(self):
             return
-        if account.at().tag != who:
+        from src.kibo import guard11
+        if not guard11.allowed("catch"):
+            self.refused = guard11.waiting("catch") or t("guard11.wait")
+        elif account.at().tag != who:
             self.refused = t("grab.account")
         elif not (why := self._cannot()):
             now, self.refused = self._offer()

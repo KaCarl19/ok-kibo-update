@@ -14,7 +14,7 @@ from math import ceil, isfinite
 import time
 import uuid
 
-from src.kibo import account, capture_plan, chain, kicked, list_cards, plain_words, power
+from src.kibo import account, capture_plan, chain, guard11, kicked, list_cards, pause_notice, plain_words, power
 from src.kibo.chain import CATCH, CHEST, DONE, EGG, FAILED, HALTED, HUNT, NEXT, PART, RUN, SKIPPED, WAIT, Done, Report
 from src.kibo.chain_laps import LEAST_S, Laps, met_once
 from src.kibo.records import BEIJING
@@ -77,7 +77,7 @@ NOT_WENT = "不捡了", "没有去捡", "中途停下了", "第一次要你点�
 ACCOUNT, SPECIAL = "account", "special"          # 也是全停，存盘里 halted 写的就是它们：换了游戏号，等他；眼前有一只特殊奇波，他说好了自己来
 WHO = "who"                            # 认不出现在开着的是哪个号。不算全停：隔着时间再认
 Cut = namedtuple("Cut", "how why then at")             # 我们叫停的：算做成什么样、为什么、停好以后（next 下一样，later 下一样、走到头再补一回，again 再来，early 歇一阵接着打，day 先去做新一天的、回头接着打，halt 停下来等他）、几时叫的
-WAITS = *USED, *HALT, "out", "taken", "risk", "paid", ACCOUNT          # 停着非要他来不可的：勾了「没做完也关」也不关机
+WAITS = *USED, *HALT, "guard11", "title", "out", "taken", "risk", "paid", ACCOUNT          # 停着非要他来不可的：勾了「没做完也关」也不关机
 
 
 def touched_s() -> float:
@@ -119,6 +119,8 @@ class Part:
     lap: int = 0                       # 头一次开始是第几遍：打到一半放着、过了 4:05 才接着打完的，还是原来那一遍
     met: dict = field(default_factory=dict)              # 碰到的特殊奇波：标记的编号 → (怎样了, 像是哪种, 在哪, 哪个游戏日)
     cards: int = 0                     # 停下来以前，前面用掉几张星结卡
+
+    mark_only: str = ""           # 版本更新后没再点头，不发用卡凭证，小结里也写清
 
     def row(self) -> dict:
         return {**asdict(self), "marks": [list(mark) for mark in self.marks]}
@@ -190,6 +192,7 @@ class Runner:
         self.id = ""                           # 这一张单子的编号，存着的那份认它
         self.began = ""                        # 几时开始的，北京时间，写进小结
         self.who = ""                          # 给哪个号定的，几位编号（account.proven）。空的是还没认出来：先认准的是谁就是谁
+        self.sight = kicked.Sight()
         self.opening = False                   # 正在叫手上这一样开始，state 还没改过来
         self.shown = ""                        # 「现在开着的是另一个号」那句话里写的是哪个。他看过它再点「接着做」，才改成给它做
         self.waived = False                    # 认不出是哪个号，他看过那句话、说就照现在这个做。认出来了就不算了
@@ -269,6 +272,8 @@ class Runner:
         listed：选了自动抓的，他刚看过、点了同意的那份清单（kinds.cards_list）。没有它的，选了也只记位置：不替他点头。"""
         if self.on:
             return ()
+        if pause_notice.blocked("lists"):
+            return kinds.Trouble("guard11", t("guard11.paused")),
         if short := (*kinds.troubles(plan, f, bool(plan.at)), *kinds.unset(plan, self.now())):
             return short
         nod = None
@@ -303,6 +308,7 @@ class Runner:
 
     def cancel(self) -> None:
         """不做了。正在做的停下来，等它停好。"""
+        self.sight.finish()
         if self.state == "armed":
             self._over("stopped", "", quiet=True)
         elif self.state == "rest":
@@ -340,6 +346,7 @@ class Runner:
             elif self.key == WHO and not now and not self.back:           # 刚重新打开、正倒数的，眼前写的不是那句话
                 self.waived = True
             self._go_on()
+            self.sight.lost = self.sight.waiting = False
             self.state, self.ready, self.him = "gap", self.clock(), True
 
     def _go_on(self) -> None:
@@ -459,6 +466,19 @@ class Runner:
         return "、".join(KINDS[one.kind].name for one in self.plan.items)
 
     # ---- 一样接一样 ----
+    def _notice_wait(self):
+        # 提醒会到期，也可以撤回。沿用原来的截止时间，不消耗自救次数，不叫重开。
+        self.state, self.key, self.why = "retry", "guard11", t("guard11.paused")
+        self.ready, self.soon, self.clean, self.back = min(self.clock() + 60, self.limit), None, False, False
+
+    def _guard_skip(self, why):
+        if self.item.kind == HUNT and not self.part.spent and kinds.owes(self.item):
+            # 可能上次就欠了，这一次还没打过一分钟。只还不打，保留原来跳过的缘故。
+            self.part.kept = asdict(self._row(SKIPPED, why))
+            self.tries, self.state, self.ready = 0, "gap", self.clock() + GAP_S
+            return
+        self._done(SKIPPED, why, untouched=True, paused=True)
+
     def _gap(self, f) -> None:
         if self.clock() < self.ready:
             return
@@ -492,6 +512,13 @@ class Runner:
                 return self._stuck(one.words, one.key) if one.key in NEVER else self._rescue(one.words, "lacks")
             return self._done(FAILED, one.words.rstrip("。"))
         kind, part = KINDS[self.item.kind], self.part
+        if not gives and pause_notice.blocked("lists"):
+            return self._notice_wait()
+        job = {RUN: "run", HUNT: "farm", EGG: "eggs", CHEST: "chests"}.get(kind.id, "")
+        if not gives and pause_notice.blocked(job):
+            return self._guard_skip(t("guard11.paused"))
+        if not gives and kind.id == HUNT and not guard11.allowed("farm"):
+            return self._guard_skip(t("guard11.skipped"))
         self.at, self.seen, self.cut, self.held, self.left, self.last, self.kills = self.clock(), False, None, None, False, None, None
         self.eyed = self.moved = self.at
         part.lap_day, part.at, self.since, self.looked, self.used = chain.day_at(self.now()), part.at or self._stamp(), self.now(), self.clock(), 0
@@ -510,6 +537,10 @@ class Runner:
                 raise
             logger.exception("挂机单子第 %d 样没开起来", self.i + 1)
             return self._rescue(t("chain.odd"), "odd")
+        if why == "guard11":
+            if gives:
+                return self._done(SKIPPED, "", untouched=True)
+            return self._notice_wait()
         if why in ("nothing", "far"):                          # 没有要做的了，不算没做成
             return self._done(DONE, t("toast.egg_far" if why == "far" else "chain.nothing").rstrip("。"))
         if why in ("soon", *SOON):
@@ -527,12 +558,17 @@ class Runner:
 
     def _call(self, kind, rest) -> str:
         """叫开始，返回没开始成的缘故。会去抓特殊奇波的带上一张凭证；没开始成的当场收回，不留给别处。"""
+        kicked.sight = self.sight
         item, why = self.item, None
         if self.laps is not None and item.kind == HUNT:        # 剩下的时间比单子上写的短：就打那么久，让它自己收工
             item = replace(item, hours=min(item.hours, max(0., self.time_up - self.clock()) / 3600 + rest.minutes / 60))
-        ticket = kinds.lend(self.nod, self.id, self._wall) if self.nod is not None and not self._blind() and not rest.give and kinds.catching(kind.id) else ""
+        wants = self.nod is not None and not self._blind() and not rest.give and kinds.catching(kind.id)
+        if wants and not guard11.allowed("catch"):
+            self.part.mark_only = "pause" if pause_notice.blocked("catch") else "version"
+            wants = False
+        ticket = kinds.lend(self.nod, self.id, self._wall) if wants else ""
         try:
-            with actions.lending(kinds.also(self.plan, kind.id) if ticket else kinds.also(self.plan), auto=not self.him):
+            with actions.lending(kinds.also(self.plan, kind.id) if ticket else kinds.also(self.plan), auto=not self.him, restore=rest.give):
                 why = kind.start(item, self.plan, rest, self.host.window, **({"ticket": ticket} if ticket else {}))
             return why
         finally:
@@ -556,8 +592,22 @@ class Runner:
         return "renew" if key == "update" else key if key in (*SOON, "soon", "hung", WHO) else "lacks"
 
     def _doing(self, f) -> None:
+        if f.where == "desk":
+            if f.live == "covered":
+                self.sight.away()
+            elif f.phase == "run" and f.located:
+                self.sight.world = True
+            if self.sight.waiting and f.phase == "idle" and not self.quitting and not self._shut():
+                self.sight.waiting = False
+                self.sight.finish()
+                self._hold(f)
+                return self._stuck(t("steady.title_wait"), "title")
         if f.phase == "count":                                 # 数着秒，这一趟还没有：状态机手里的还是上一样怎么结束的，不能拿来算
             return None
+        if self.nod and not self.part.mark_only and (self.seen or f.phase != "idle") and KINDS[self.item.kind].catches:
+            # 已经借出凭证，启动器打开游戏后才认出更新，任务改成了只记位置。
+            if (why := getattr(actions._task(), "guard_mark", "")) in ("version", "pause"):
+                self.part.mark_only = why
         if f.phase != "idle":
             self.seen, self.last = True, f
             if self.kills is None and f.hunt is not None:
@@ -574,6 +624,7 @@ class Runner:
                 return self._cut(DONE, "", t("chain.new_day"), "day", soft=True)
             return self._watch(f, gap) if TRIES and not self.quitting else None
         if self.seen:
+            self.sight.finish()
             return self._judge(f)
         if self.clock() - self.at >= BEGIN_S:
             self._rescue(t("chain.not_begun"), "unbegun") if TRIES else self._done(FAILED, t("chain.not_begun").rstrip("。"))
@@ -856,12 +907,15 @@ class Runner:
         whole = part.killed + self._fell(f)
         why = "，".join(filter(None, (why.rstrip("。") if part.stops else why, t("chain.hunt_total", n=whole) if part.stops and whole else "",
                                     t("chain.halts", n=len(part.stops), why="、".join(dict.fromkeys(part.stops))) if part.stops else "")))
+        if part.mark_only:
+            why = "，".join(filter(None, (why.rstrip("。"), t("guard11.pause_mark" if part.mark_only == "pause" else "guard11.mark"))))
         return Done(item.kind, kinds.called(item), how, why, spent, part.got + (f.found if f is not None else 0), part.lap or (self.laps.lap if self.laps is not None else 1), part.at,
                     tuple((*one[:3], id, *one[3:]) for id, one in part.met.items()), part.cards + (self.used if now else 0))
 
-    def _done(self, how: str, why: str, f=None, untouched: bool = False, again: bool = False) -> None:
+    def _done(self, how: str, why: str, f=None, untouched: bool = False, again: bool = False, paused: bool = False) -> None:
         """这一样到这里，接下一样。untouched：碰都没碰就过去的，看不出游戏跑不跑得了，连着几样没做成照原来的数。again：没做成，走到头再回来补。"""
-        self._mark_day(again and TRIES)
+        if not paused:
+            self._mark_day(again and TRIES)
         self._note(how, why, f)
         if again and TRIES:
             if f is not None:
@@ -991,6 +1045,10 @@ class Runner:
                 self._cut(self._so_far(self.item), t("chain.time_up"), t("chain.time_up"), soft=True)
             elif self.cut.then not in ("next", "halt"):
                 self.cut = self.cut._replace(how=self._so_far(self.item), why=t("chain.time_up"), then="next")
+            return
+        if self.item is not None and self.part.kept is not None:
+            self._set_down(1)                      # 已经排好的归还不能因到点丢了，尤其是还没打过的旧账
+            self.state, self.ready = "gap", self.clock()
             return
         if self.item is not None and (self.part.spent or self.part.stops):
             self._note(FAILED if self.state == "retry" else self._so_far(self.item), t("chain.time_up"))
@@ -1151,6 +1209,8 @@ class Runner:
                 self._note(self._so_far(self.item), t("chain.time_up"))
                 self.i += 1
             return self._finish()
+        if self.key == "guard11":
+            return self._stuck(t("guard11.list_end"), "time")
         self._stuck(t("chain.used_up", n=len(self.rescues), why=self.why), self.key)
 
     # ---- 反复打奇波：替没人在的时候答话 ----
@@ -1324,6 +1384,7 @@ class Runner:
         """不往下做了：留着小结等他看。quiet：还没开始就取消的，没什么可看。tell：做完了弹不弹一句，他就在跟前的不弹。"""
         power.stay_up(False)
         hunting.answers.clear()
+        self.sight.finish()
         self.stay = ""
         self._save(end, why, quiet)
         if quiet:
@@ -1342,6 +1403,7 @@ class Runner:
 
     def _leave(self, end: str) -> None:
         """先把小结存好，再倒数。"""
+        self.sight.finish()
         self._save(end, self.why if end == "stuck" else "")
         self.host.chain_save()
         self.state, self.until, self.told = "count", self.clock() + COUNT_S, False
@@ -1405,6 +1467,23 @@ class Runner:
         end = begin + timedelta(minutes=first + more)
         return t("chain.ends_but" if unknown else "chain.ends", time=f"{end.hour}:{end:%M}", names="、".join(unknown))
 
+    def can_confirm(self):
+        return self.state == "armed" or (self.state in (*WORKING, "rest") and (self.laps is None or not self.laps.over))
+
+    def version_jobs(self):
+        """后面还要他确认的项目。已经跳过，只回去还等级的那一趟不算。"""
+        repeated = self.state == "armed" or self.laps is not None
+        items = self.whole if repeated else self.plan.items
+        first = 0 if repeated else self.i + int(self.state == "doing")
+        kept = self.part.no if repeated else self.i
+        for n, item in enumerate(items):
+            if n < first or n == kept and self.part.kept is not None:
+                continue
+            if item.kind == HUNT:
+                yield n, "farm"
+            elif self.nod and kinds.catching(item.kind):
+                yield n, "catch"
+
     def look(self, f) -> Now:
         """这一刻怎样了。f 只拿来估几点做完，没有就不写。"""
         if self.state == "idle":
@@ -1419,6 +1498,21 @@ class Runner:
         if self.state in (*WAITING, *WORKING, "stuck"):
             line = "\n".join(filter(None, (line, self._cards_words())))
             presses = (*presses, Press(t("chain.no_cards"), "chain_no_cards", None, "plain")) if self.nod is not None else presses
+        if self.can_confirm():
+            lang, number = version = guard11.current()
+            upcoming = (self.state == "armed" and lang == guard11.game_version.CN
+                        and self.now().timestamp() < guard11.UPDATED_AT <= self.alarm.at.timestamp())
+            missing = not guard11.agreed(version)
+            risks = set()
+            if upcoming or missing:
+                for n, job in self.version_jobs():
+                    if self.state == "armed" and n < len(rows):
+                        rows[n] = replace(rows[n], note=t(f"guard11.arm_{job}"))
+                    risks.add(job)
+            if risks and missing:
+                if self.state not in ("armed", "retry"):
+                    line = "\n".join(filter(None, (line, *(t(f"guard11.arm_{job}") for job in sorted(risks)))))
+                presses += (Press(t("guard11.confirm"), "chain_confirm_version", tuple(sorted(risks)), "primary"),)
         return Now(self.state, title, line, tuple(rows), presses, tone)
 
     def _rows_done(self, now: datetime) -> list:
@@ -1492,8 +1586,12 @@ class Runner:
             return (t("chain.back", n=max(1, ceil(self.ready - clock))), t("chain.back_line", n=min(self.i + 1, len(self.plan.items)), all=len(self.plan.items)) + self._then_off(),
                     (Press(t("chain.back_no"), "chain_cancel", None, "plain"), Press(t("chain.back_go"), "chain_go_on", None, "plain")), "text")
         until += timedelta(seconds=min(self.limit - clock, 10 * 86400))
-        line = t("chain.retry_clean", why=self.why) if self.clean else t("chain.retry_line", why=self.why, left=left_words(self.ready - clock), until=when_words(until, self.now()))
-        return (t("chain.retry", n=min(self.i + 1, len(self.plan.items))), line + self._then_off(),
+        if self.key == "guard11":
+            title, line = t("guard11.list_title"), t("guard11.list_wait", until=when_words(until, self.now()))
+        else:
+            title = t("chain.retry", n=min(self.i + 1, len(self.plan.items)))
+            line = t("chain.retry_clean", why=self.why) if self.clean else t("chain.retry_line", why=self.why, left=left_words(self.ready - clock), until=when_words(until, self.now()))
+        return (title, line + self._then_off(),
                 (Press(t("chain.retry_now"), "chain_go_on", None, "plain"), Press(t("chain.skip"), "chain_skip", None, "plain", self.item is not None), Press(t("chain.cancel"), "chain_cancel", None, "plain")), "text")
 
     def _says_stuck(self, f) -> tuple:
@@ -1566,7 +1664,7 @@ class Runner:
 
     def mark(self) -> tuple:
         """走到哪一步了。它一变就该重新存一份，平时隔一阵存一份。叫停了、停好以后怎么办也算：他刚点了跳过软件就没了的，不能又从它做起。"""
-        return self.id, self.state, self.i, len(self.rescues), len(self.cleans), self.tries, self.paid, self.halted(), self.cut.then if self.cut is not None else "", self.laps.lap if self.laps is not None else 1, self.nod is not None, self.who, self.unseen          # 收回了用卡的，马上存：重开以后也不能又抓
+        return self.id, self.state, self.i, self.sight.world, self.sight.lost, len(self.rescues), len(self.cleans), self.tries, self.paid, self.halted(), self.cut.then if self.cut is not None else "", self.laps.lap if self.laps is not None else 1, self.nod is not None, self.who, self.unseen          # 收回了用卡的，马上存：重开以后也不能又抓
 
     def snapshot(self) -> dict:
         """现在的样子，能直接存成 JSON。没有可接着的（没开始、做完了、他停的、正要关机）是空的：存着的那份要删掉。halted 有字的是全停了，不许自己接着做。
@@ -1595,8 +1693,10 @@ class Runner:
         return {"v": 1, "id": self.id, "state": state, "list": self.plan.row(), "index": i, "progress": {"parts": parts, "rows": rows}, "began": self.began,
                 "at": self.alarm.at.isoformat() if self.state == "armed" else "", "ready": when(self.ready) if self.state == "rest" or self.state == "retry" and not self.clean else "",
                 "deadline": now.timestamp() + left if left is not None else None, "left": left, "hours_left": max(0, item.hours - spent / 60) if item is not None and item.kind == HUNT else None,
+                "world_seen": self.sight.world, "check_title": self.sight.lost,
                 "rescues": len(self.rescues), "restarts": len(self.cleans), "tried": list(self.rescues), "cleans": [at.isoformat() for at in self.cleans],
                 "halted": self.halted(), "why": self.why, "key": self.key, "clean": self.clean,
+                "pending_version": guard11.pending() if self.clean and state == "retry" and (self.nod or any(one.kind == HUNT for one in self.whole)) else None,
                 "tries": self.tries, "failed": self.failed, "paid": self.paid, "on_way": self.on_way, "unseen": self.unseen, "stay": self.stay,
                 "whole": [asdict(one) for one in self.whole], "laps": laps, "nod": self.nod.row() if self.nod is not None else None, "nod_id": self.nod_id, "nod_why": self.nod_why,
                 "since": since.isoformat() if since is not None else ""}
@@ -1619,6 +1719,7 @@ class Runner:
             if not len(made.plan.items) == len(made.parts) == len(saved["list"]["items"]) or not len(made.rows) == made.i <= len(made.parts):
                 return None                                    # 有一样现在认不得了：对不上号，不猜
             made.began, made.why, made.key, made.on_way = str(saved["began"]), str(saved["why"]), str(saved["key"]), saved["on_way"] is True
+            made.sight = kicked.Sight(saved.get("world_seen") is True, saved.get("check_title") is True)
             made.unseen, made.stay = saved.get("unseen") is True, str(saved.get("stay") or "")
             made.rescues, made.cleans = [str(one) for one in saved["tried"]], [datetime.fromisoformat(one) for one in saved["cleans"]]
             left = saved.get("left")                           # 存的那一刻还剩几秒。电脑的钟会倒退、跳走，光看几点不行
@@ -1647,6 +1748,9 @@ class Runner:
         except (KeyError, TypeError, ValueError, AttributeError):
             logger.warning("上回的单子没读出来，不接着做", exc_info=True)
             return None
+        if (made.state == saved["state"] == "retry" and saved.get("clean") is True
+                and (made.nod or any(one.kind == HUNT for one in made.whole))):
+            guard11.resume_pending(saved.get("pending_version"))
         made._claim_task()
         if made.state != "stuck":
             power.stay_up(True)

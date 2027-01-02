@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QFrame, QHBoxLayout, QLab
 from ok.ui.qt.kit.layout import FlowLayout
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import chain, chain_save, consent, side_way
+from src.kibo import chain, chain_save, consent, maintenance, side_way
 from src.kibo.capture_cards import TINTS
 from src.kibo.capture_plan import Refused
 from src.kibo.records import BEIJING
@@ -601,7 +601,7 @@ class ChainPanel(Setting):
         clock = datetime.now(BEIJING)
         lacks = () if busy else (*kinds.troubles(plan, f, bool(plan.at)), *kinds.unset(plan, clock))
         alarm = chain.set_alarm(plan.at, clock, 0.) if plan.at else None
-        drawn = now, plan, asking, lacks, self.held, self.refused, f.where, left_words(alarm.due) if alarm else "", str(self.hunt_order()), look.color("text"), self.devicePixelRatioF(), kinds.can_catch(), kinds.card_rules().per_day, self.past_open, str((self._past() or {}).get("ended", "")), clock.date(), chain.day_at(clock)          # 过了 4 点，上回留着的那几只就换掉了
+        drawn = now, plan, asking, lacks, self.held, self.refused, clock.hour, clock.minute, f.where, left_words(alarm.due) if alarm else "", str(self.hunt_order()), look.color("text"), self.devicePixelRatioF(), kinds.can_catch(), kinds.card_rules().per_day, self.past_open, str((self._past() or {}).get("ended", "")), clock.date(), chain.day_at(clock)          # 过了 4 点，上回留着的那几只就换掉了
         if drawn == self._drawn:
             return
         self._drawn = drawn
@@ -689,8 +689,20 @@ class ChainPanel(Setting):
         self.go.show_press(Press(text, "chain_set", None, "primary", ready))
         self.settled.show((text, ready))
         ahead = t("chain.laps_foot") if plan.until else self._ahead(plan, f, alarm, clock) + t("chain.once")
-        self.foot.say(self.refused or ahead + (t("chain.once_back") if chain_run.TRIES else "") + (t("chain.once_desk") if f.where == "desk" else ""))
-        self.foot.dress(ink="bad" if self.refused else "text2")
+        warning = self._warning(plan, f, alarm, clock)
+        note = self.refused or ahead + (t("chain.once_back") if chain_run.TRIES else "") + (t("chain.once_desk") if f.where == "desk" else "")
+        self.foot.say("\n".join(filter(None, (warning, note))))
+        self.foot.dress(ink="bad" if self.refused else "warn" if warning else "text2")
+
+    @staticmethod
+    def _warning(plan, f, alarm, clock):
+        if not plan.items:
+            return ""
+        begin = alarm.at if alarm else clock
+        if plan.ends is not None:
+            return maintenance.warn(begin, plan.ends)
+        minutes, unknown = kinds.total(plan, f, clock, begin)
+        return maintenance.warn(begin, begin + timedelta(minutes=minutes), bool(unknown))
 
     @staticmethod
     def _ahead(plan, f, alarm, clock) -> str:

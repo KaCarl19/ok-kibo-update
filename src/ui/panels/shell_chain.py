@@ -155,6 +155,12 @@ class Chained:
         arg 是单子；选了自动抓、看过清单点了同意的是 (单子, 那份清单)。只差资料还没看完的先记着，看完自己定（_mind_due）：以前那一下就白点了。"""
         plan, listed = arg if isinstance(arg, tuple) else (arg, None)
         self._chain_due = None
+        from src.ui.guard11_ui import permit
+        features = (("farm",) if any(item.kind == chain.HUNT for item in plan.items) else ()) + (("catch",) if listed else ())
+        if not permit(self.window, "lists", *features):
+            from src.kibo import guard11
+            self.toast(guard11.waiting("lists", *features) or t("guard11.wait"), "warning")
+            return
         if short := self._set_chain(plan, listed):
             if all(one.key == "wait" for one in short):
                 self._chain_due = plan, listed, self._chain.clock() + DUE_S, self._kept_plan()
@@ -201,6 +207,12 @@ class Chained:
         self._chain.hands_off()
         self._after_chain()
 
+    def _do_chain_confirm_version(self, jobs) -> None:
+        from src.ui.guard11_ui import permit
+        if self._chain.can_confirm():
+            permit(self.window, *jobs)
+            self._after_chain()
+
     def _do_chain_cancel(self, _arg) -> None:
         self._chain.cancel()
         if actions.closing_hunt():
@@ -214,6 +226,12 @@ class Chained:
         self._after_chain()
 
     def _do_chain_go_on(self, _arg) -> None:
+        if self._chain.state in ("stuck", "retry"):
+            from src.kibo import guard11
+            from src.ui.guard11_ui import permit
+            jobs = {job for _, job in self._chain.version_jobs()}
+            if jobs and not guard11.agreed(guard11.current()):
+                permit(self.window, *sorted(jobs))          # 他说不用的也接着做：打奇波跳过，别的照做，抓的只记位置
         self._chain.go_on()
         self._after_chain()
 

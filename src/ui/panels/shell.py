@@ -1801,7 +1801,9 @@ class Shell(Guide, Chained, QObject):
         go, self._from_notice = self._from_notice, None
         self.open_main()
         if go is not None:
-            self.do(go)
+            from src.kibo import kicked
+            with kicked.not_him():
+                self.do(go)
 
     def on_update(self, version) -> None:
         line = launcher_version.words()
@@ -1895,6 +1897,9 @@ class Shell(Guide, Chained, QObject):
         """没开始成，说清楚为什么，把人带到要改的地方。"""
         if why == "risk":
             self._do_show_risk(None)
+        elif why in ("guard11", "guard11_pause"):
+            from src.kibo import guard11
+            self.toast(t("guard11.paused") if why == "guard11_pause" else guard11.for_server(t("guard11.wait")), "warning")
         elif why == "hotkey":
             self.toast(t("start.hotkey_need_note", key=self.state.facts.hotkey) if self.state.facts.hotkey else t("state.need.hotkey_none"), "warning")
             self._do_pick_hotkey(None)

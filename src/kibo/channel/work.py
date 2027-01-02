@@ -1113,6 +1113,9 @@ def warehouse_do(hands, ticket=""):
             raise Halted(f"这批没有放，也没有动游戏：{moves.rooms('；'.join(problems))}。")
     try:
         go(hands, "kibo_house")
+        from src.kibo import guard11
+        if sheet.op == "lock" and (why := guard11.waiting("lock")):
+            raise Halted(why)
         if account.at().tag != who:                 # 游戏刚开起来的，进去了才认得准是哪个号
             raise Halted("现在开着的是另一个游戏号，这张清单不是它的，一只都没动。请重新看一遍奇波仓库。")
         if (high := hands.picture().shape[0]) < moves.LEAST:

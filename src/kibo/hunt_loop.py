@@ -380,6 +380,7 @@ class HuntLoop:
         self.alarm, self._seen, self._peeked = "", "", 0.    # 停着等用户的时候，他的角色出了什么事（给界面看的一句话）；上一眼看到的，连着两眼一样才算；几时看的
         self.tier = self.low = self.high = None              # 现在第几档（None 没读过）、刷的档位、抓的档位
         self._swept = rules.swept is True
+        self.restore_only = False
         self._passed, self._answer, self._checked = set(self.run["passed"]), None, False
         self._quit, self._hold, self._gone, self._held_at = 0, False, "", 0
         self._why, self._options = "你按了停止", ()           # 为什么要停；上一次看清的、能选的几档
@@ -1261,6 +1262,10 @@ class HuntLoop:
         if not r.explained and "explain" not in self._passed:
             return self._ask("explain", "它会自己飞过去、自己打普通奇波，还会改大世界的等级；开了自动捕捉还会用掉星结卡。"
                              "打怪和用卡都不能撤回，长时间挂着也有封号风险。随时可以按停止。", "知道了，开始", "先不了")
+        if self.restore_only:                     # 还账不进打怪、用卡和调低世界等级的流程
+            from src.ui.texts import t
+            self._checked = True
+            return self._clean(t("guard11.restore"))
         if not self._swept and "sweep" not in self._passed:
             return self._ask("sweep", f"今天凌晨 4 点以后还没把两张图扫过一遍。4 点那一批出特殊奇波的机会{self._richer()}，"
                              "先扫图划算得多。", "先去扫图", "不扫了，直接刷")
@@ -1563,6 +1568,11 @@ class HuntLoop:
             rest = self.plan.rest()                          # 玩家问「蝙蝠为什么只有 2 处」：别的几处为什么不去
             self._say(f"开始打。{self._as_is and self._as_is + '。'}{self.forecast.text()}{self._each(begun=False)}" + ("" if self.high > self.low or not self.rules.tiers else
                       f"。抓的时候也在「{TIERS[self.tier - 1]}」，不会另外调高") + (f"。{rest}" if rest else ""))
+        # start 只排队，下一拍 poll 才出发。出发前和重试时都能撤下这趟。
+        from src.kibo import pause_notice
+        if pause_notice.blocked("farm"):
+            from src.ui.texts import t
+            return self._clean(t("guard11.no_spot"))
         if self._doing is None:
             if self.meter.seconds >= self.rules.hours * 3600.:
                 return self._clean(f"到了你设的时长，打了 {span(self.meter.seconds)}")

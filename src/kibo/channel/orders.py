@@ -10,11 +10,13 @@ from difflib import get_close_matches
 
 from src.kibo import kicked
 from src.kibo.game_launcher import ASKS
+from src.ui.texts import t
 
 BOTH = "两图都跑"
 MAPS = {"新芽山谷": "新芽山谷", "弗利斯城邦": "弗利斯城邦", "新芽": "新芽山谷", "弗利斯": "弗利斯城邦", "两图都跑": BOTH, "两张图": BOTH}
 WHY = {"risk": "用户还没有勾选键鼠风险，不能开始。只能由用户自己在软件里勾。", "soon": "刚刚点过开始，等几秒再说。",
        "hotkey": "用户自己的桌面上跑图要先有能用的停止键，请用户在软件里设一个。", "owner": "别的程序正占着软件。", "none": "软件还没准备好，过几秒再试。",
+       "guard11": t("guard11.phone"), "guard11_pause": t("guard11.phone_pause"),
        "admin": "游戏是用管理员身份开的，软件不是，动不了它。请用户用管理员身份重开软件。",
        "update": "软件正在下载新版本，好了会自己重开。重开以后再试。",
        "abroad": "用户玩的是外服，AI 在那边只能看，不能动手。要做什么，请用户自己在软件里点；已经换回国服的，也请他先自己开始一次。",

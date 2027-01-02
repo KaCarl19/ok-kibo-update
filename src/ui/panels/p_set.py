@@ -812,8 +812,12 @@ class SoftwarePanel(Setting):
         self.menu_line, self.desk_line = Line(t("set_adv.icon_menu"), self.menu), Line(t("set_adv.icon_desk"), self.desk)
         self.boot_line, self.opens_line = Line(t("set_adv.boot"), self.boot, t("set_adv.boot_note")), Line(t("set_adv.with_launcher"), self.opens)
         self.update_line = Line(t("set_adv.update_way"), self.update_way)
+        from src.kibo import pause_notice
+        self.pause_notices = flip(lambda on: pause_notice.set_enabled(bool(on)))
+        self.pause_line = Line(t("guard11.setting"), self.pause_notices, t("guard11.setting_help"))
+        self.pause_line.setVisible(bool(pause_notice.URL))
         for line in (Line(t("set_adv.tray"), self.close_way), Line(t("set_adv.start_game"), self.start_game),
-                     Line(t("set_adv.exit_game"), self.exit_game), self.menu_line, self.desk_line, self.boot_line, self.opens_line, self.update_line):
+                     Line(t("set_adv.exit_game"), self.exit_game), self.menu_line, self.desk_line, self.boot_line, self.opens_line, self.update_line, self.pause_line):
             self.box.addWidget(line)
         self.box.addStretch(1)
         self.paint_style()
@@ -850,6 +854,8 @@ class SoftwarePanel(Setting):
         self.sync()
 
     def sync(self) -> None:
+        from src.kibo import pause_notice
+        put(self.pause_notices, pause_notice.enabled())
         basic, seen = options("Basic Options") or {}, self.mode().prefs.data.get("seen")
         asked = isinstance(seen, dict) and seen.get("close_ask") is True
         put(self.close_way, 1 if basic.get(self.TO_TRAY) is True else 2 if asked else 0)

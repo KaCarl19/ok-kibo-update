@@ -17,7 +17,7 @@ from ok.ui.qt.kit.popover import Popover
 from ok.ui.qt.kit.switch import Switch
 from ok.ui.qt.kit.tabs import TabStrip
 
-from src.kibo import catch_skips, tested
+from src.kibo import catch_skips, maintenance, pause_notice, tested
 from src.kibo.catch_skips import could_be
 from src.kibo.place_text import MAPS
 from src.kibo.plain_words import HELP
@@ -518,6 +518,20 @@ class StartPanel(Body):
         self.middle = column = QVBoxLayout(middle)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(look.START_ROW_GAP)
+        self.mark_line = Text(face="small", ink="warn")
+        self.mark_line.hide()
+        column.addWidget(self.mark_line)
+        self.maintenance_line = Text(face="small", ink="warn")
+        self.maintenance_line.hide()
+        column.addWidget(self.maintenance_line)
+        self.pause_note = Text(face="small", ink="warn")
+        self.pause_yes = Link(t("guard11.override"))
+        self.pause_yes.clicked.connect(self._ignore_pause)
+        self.pause_shown = None
+        self.pause_yes.hide()
+        self.pause_note.hide()
+        column.addWidget(self.pause_note)
+        column.addWidget(self.pause_yes)
         for widget in (self.line, self.lead, self.ticks_row, self.options, self.todo, self.game_one, self.game_two, self.risk, self.then_card, self.steps, self.extra, self.month, self.kept,
                        self.others, self.pack, self.stages, self.progress, self.unclear, self.cells, self.high, self.latest, self.note, self.recent, self.rows_tested, self.asked, self.asked_alt, self.cards, self.basics):
             column.addWidget(widget)
@@ -687,6 +701,10 @@ class StartPanel(Body):
         self.full.layout().setSpacing(6 if tight or step == 3 else gap)
         self.middle.setSpacing(6 if tight else {2: 4, 3: 6}.get(step, look.ROW_GAP if self.brief else gap))
         self.basics.layout().setSpacing(6 if tight else gap)
+        if not self.maintenance_line.isHidden() and self.height() < ROOMY_H:
+            self.full.layout().setSpacing(3)
+            self.middle.setSpacing(3)
+            self.basics.layout().setSpacing(3)
         for button in (self.go, self.second):
             button.setFixedHeight(look.BIG_BUTTON_SHORT if tight or self.height() < SHORT_H else look.BIG_BUTTON)
 
@@ -1055,13 +1073,27 @@ class StartPanel(Body):
         self._squeeze()
 
     # ---- 照着画 ----
+    def _ignore_pause(self):
+        if pause_notice.override(self.pause_shown):
+            self.pause_yes.hide()
+            self.pause_note.hide()
+
     def cares(self, feed: Feed):
         facts = feed.facts
         note = catch_note(find()) if facts.on_found == "catch" and feed.view.id in BASICS else ""
         running = (feed.today, facts.next, facts.likely, facts.daily, facts.back) if not feed.advanced and feed.view.id in ("run", "self") else None
-        return feed.view, facts.where, facts.on_found, note, facts.can_back, facts.link, facts.risk, facts.month, feed.tested, facts.desk_new and facts.desk, facts.desk.live, facts.desk.refused, look.color("text"), running
+        return feed.view, facts.where, facts.on_found, note, facts.can_back, facts.link, facts.risk, facts.month, feed.tested, facts.desk_new and facts.desk, facts.desk.live, facts.desk.refused, look.color("text"), running, pause_notice.active(), maintenance.home(), getattr(find(), "guard_mark", "")
 
     def fill(self, feed: Feed) -> None:
+        mark = getattr(find(), "guard_mark", "")
+        self.mark_line.say(t("guard11.pause_mark" if mark == "pause" else "guard11.mark") if mark in ("pause", "version") else "")
+        self.maintenance_line.say(maintenance.home())
+        notice = pause_notice.active()
+        self.pause_shown = notice
+        self.pause_note.setText(notice["message"] if notice else "")
+        self.pause_note.setVisible(bool(notice))
+        self.pause_yes.setText(t("guard11.override" if notice and notice["off"] else "guard11.ack"))
+        self.pause_yes.setVisible(bool(notice))
         before, self.view, self.facts, self.told = self.view, feed.view, feed.facts, feed.tested
         view = self.view
         self.brief = (not feed.advanced and view.id in ("run", "self") and len(view.numbers) == 4

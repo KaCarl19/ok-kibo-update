@@ -551,7 +551,8 @@ def game_in_front() -> bool:
 def refused(why: str) -> str:
     """actions 说没开始，手机上怎么写。要在电脑上点的都写「到电脑上点」。"""
     plain = {"soon": "toast.wait_a_sec", "busy": "toast.one_only", "none": "toast.not_ready", "far": "toast.egg_far", "owner": "toast.remote", "day": "toast.new_day",
-             "wait": "daily.wait", "update": "web.update", "nothing": "web.nothing", "changed": "web.changed"}
+             "wait": "daily.wait", "update": "web.update", "nothing": "web.nothing", "changed": "web.changed",
+             "guard11": "guard11.phone", "guard11_pause": "guard11.phone_pause"}
     if why in plain:
         return t(plain[why])
     asks = {"risk": "web.pc_risk", "cards": "web.pc_cards", "tested": "web.pc_tested", "hotkey": "web.pc_hotkey", "admin": "web.pc_admin"}

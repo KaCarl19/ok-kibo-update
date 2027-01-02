@@ -1,5 +1,6 @@
 """子会话启动流程：看启动器和标题页，决定下一步点哪里。画面判定与操作分开，键鼠由 camera.enter_world 发（docs/spec/start.md）。"""
 from collections import Counter, deque
+from contextvars import ContextVar
 from pathlib import Path
 import logging
 import math
@@ -11,7 +12,7 @@ import unicodedata
 
 from src.kibo import game_screen, game_version, kicked, servers
 from src.kibo.game_locale import GAME_EXES, PAID_WORDS, PRICE, _written_here, canonical, detect, game_exe
-from src.kibo.channel.scenes import LOGIN_HARD, activity
+from src.kibo.channel.scenes import LOGIN_HARD, activity, free_login, intro_reward, login_button
 from src.kibo.run_recorder import keep_newest
 from src.kibo.servers import CN, JA, KO, NAMES, NOT_MADE, Proof, of_game
 
@@ -428,6 +429,75 @@ def _boot_progress(names: list[str]) -> bool:
         r"正在(?:检查|校验)(?:更新|资源|文件)?[.…·]*(?:[（(]\d{1,3}(?:\.\d{1,2})?%[）)])?", rest[0]) is not None)
 
 
+EXTRA_TITLE = False        # 新版两种桌面都验过再开
+LOOSE_S = 8.
+_watching = ContextVar("watching_title", default=None)
+
+
+def loose_entry(boxes, size):
+    """仅容许上方角落多一行字。只交出真实入口，不给猜测的位置。"""
+    names = _normalised_names([canonical(b.name) for b in boxes])
+    text = "".join(names)
+    if (not title_screen(text) or names.count("开始旅程") != 1 or sum(n in ENTRY_WORDS for n in names) != 1
+            or _paid(names) or _startup_matches(names) or _modal(text) or kicked.likely(names)
+            or any(w in text for w in (*_LOGIN_WORDS, *_LAUNCHER_ACTIONS, "公告", "领取", "加载", "连接", "编译"))
+            or any(n.upper() in _CONTROL_GLYPHS for n in names) or looks_abroad(raw_texts(boxes))
+            or any(detect(b.name) in NAMES for b in boxes) or progress_text(boxes)):
+        return None
+    more = [b for n, b in zip(names, boxes) if n != "开始旅程" and not _title_label(n)]
+    if len(more) != 1 or not re.fullmatch(r"[一-龥A-Za-z0-9·：.]{3,24}", more[0].name):
+        return None
+    h, w = size
+    button, line = boxes[names.index("开始旅程")], more[0]
+    if button.name.strip(" ·•∙.。・-—") != "开始旅程" or hasattr(button, "base"):
+        return None
+    try:
+        if (all(0 <= b.x < b.x + b.width <= w and 0 <= b.y < b.y + b.height <= h for b in (button, line))
+                and line.y + line.height <= .25 * h and (line.x + line.width < .35 * w or line.x > .65 * w)
+                and .4 * w <= button.x + button.width / 2 <= .6 * w and .74 * h <= button.y + button.height / 2 <= .90 * h):
+            return button
+    except (AttributeError, TypeError):
+        return None
+
+
+class TitleWatch:
+    """每次等标题独用一份。未满八秒还是原来的说不准，不带点击位置。"""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.first = None
+        self.ready = False
+
+    def saw(self, boxes, size, now):
+        box = loose_entry(boxes, size)
+        if box is None:
+            self.reset()
+            return None
+        here = tuple(n for b in boxes for n in (b.x + b.width / 2, b.y + b.height / 2))
+        key = (size, tuple(b.name for b in boxes))
+        if self.first is None or self.key != key or max(abs(a - b) for a, b in zip(here, self.at)) > 4:
+            self.first, self.key, self.at = now, key, here
+        self.ready = now - self.first >= LOOSE_S
+        return box
+
+    def inspect(self, read, frame, review=False):
+        # 不改相机的接口。仅这一次认字能用计时，仍从相机原有的外服、自动进入、重开次数检查走。
+        self.review, self.target = review, None
+        token = _watching.set(self)
+        try:
+            state, box = read(frame)
+        finally:
+            _watching.reset(token)
+        if self.target is None or state != ("点击" if review else _TITLE_UNCLEAR):
+            self.reset()
+        if review and state == "点击" and not self.ready:
+            return "未知", None
+        if self.ready and not review:
+            return "点击", self.target
+        return state, box
+
+
 def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, size=(1080, 1920), raw=None):
     """raw 是没转过的字，用来认是哪个服；给空的就是已经知道是国服，不用认。不给的只在标题页认，字从 boxes 里取。"""
     abroad = next((one for one in (lang, *(detect(b.name) for b in boxes)) if one in NAMES), None)
@@ -443,8 +513,10 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
     # 自动登录成功后顶部闪过「…欢迎回来」和「切换账号」（2026-12-21 实测）。横幅自己会消失，只等不点；
     # 除这一个按钮外还有别的登录字样，仍按登录页停下。
     welcome = any("欢迎回来" in name for name in names) and names.count("切换账号") == 1
-    login_text = "".join(name for name in names if name != "切换账号") if welcome else joined
-    if activity(names) and not any(word in login_text for word in LOGIN_HARD):       # 游戏里的活跃页：「每日登录」「累计登录 5 天」是任务，不是要登录。盖着要密码、验证码的框的不算
+    login_names = [name for name in names if name != "切换账号"] if welcome else names
+    before_login = "".join(login_names)
+    login_text = free_login(login_names, before_login)
+    if activity(names) and not any(word in login_text for word in LOGIN_HARD) and not any(login_button(n, suffix=False) for n in names):       # 游戏里的活跃页：「每日登录」「累计登录 5 天」是任务，不是要登录。盖着要密码、验证码的框的不算
         return "未知", None
     if any(word in login_text for word in _LOGIN_WORDS):
         return "需要手动登录", None
@@ -462,6 +534,10 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
         return "等待", None
     if _modal(joined):
         return "需要人工确认弹窗", None
+    if intro_reward(joined):
+        return ("遇到氪金画面" if _paid(names) else "需要人工确认弹窗"), None
+    if before_login != login_text:
+        return ("遇到氪金画面" if _paid(names) else "未知"), None
     if welcome and not _paid(names):
         return "等待", None
     close = ("×", "✕", "关闭")
@@ -483,6 +559,11 @@ def decision(boxes, world, allow_paid=False, close_monthly=False, *, lang=None, 
         return ("遇到氪金画面" if paid else refusal(screen=abroad)), None
     if _ambiguous_entry([name for name, box in zip(names, boxes) if not _title_furniture(name, box, size)],
                         launcher=False, on_title=title_screen(text)):
+        watch = _watching.get()
+        if watch is not None and not paid and not world:
+            watch.target = watch.saw(boxes, size, time.monotonic())
+            if watch.review and watch.ready:
+                return "点击", watch.target
         return ("遇到氪金画面" if paid else "需要人工确认标题画面"), None
     # 每日 04:00 月卡奖励「获得 … 点击下方空白处关闭」（2026-12-10 04:00 实拍）：开关打开且无购买字样时点下方空白处。Claude
     if (reward or card) and (not close_monthly or "前往" in joined or _paid(names, exempt="月卡")):
@@ -702,15 +783,27 @@ def look_once(manager):
 def watch_version(manager, leaving, each=lambda opened: None):
     """软件开着时守着：一打开看一眼，每次发现游戏关了再看一眼。在后台线程里叫，leaving 亮了就走。manager() 每次现要，设备会换。
     each(游戏开没开)：每看一回叫一次。"""
-    was = True                                      # 一打开也当成刚关掉
+    from src.kibo import guard11
+    was, closed = None, 0                           # 第一次看见游戏开着的，之前记下的外服版本未必还是这一版
     while not leaving.is_set():
         try:
             now = game_open()
-            if was and not now:
+            if was is not False and not now:
+                closed = 0
+                at, read = time.time(), None
                 game_screen.back()
-                look_once(manager())
+                try:
+                    read = look_once(manager())
+                finally:
+                    guard11.game_closed(at, read=read is not None, initial=was is None)
             elif now:
+                if not was:
+                    guard11.foreign_start(None if was is None else time.time() - 3 * LOOK_S - 2.)
                 game_screen.mind()
+            else:
+                closed += 1
+                if not closed % 2 and game_version.server() in (game_version.JA, game_version.TW):
+                    look_once(manager())           # 关着游戏也会在启动器里更新。仍然只在关着时看
             was = now
             each(now)
         except Exception:
@@ -1532,6 +1625,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
     started = time.monotonic() if began is None else began
     deadline = time.monotonic() + 180
     going = Progress(started)
+    extra = TitleWatch() if EXTRA_TITLE and allow_entry is True and bound_agent is not None else None
     next_front_note = 0
     closed_layers = set()
     handled = set()
@@ -1541,6 +1635,8 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
     home_requested = False
     home_finished = False
     waiting = None
+    extra_window = None
+    notices = 0
     unclear, firm, unsure_from = 0, 0, 0.          # 连着几眼过场时常认错的；其中像登录、弹窗、更新的连着几眼；从什么时候起
     signing = False                             # 等用户登录，还没登好
     doubts, shop, walks = 0, None, 0            # 连着几眼像付费画面，和头一眼的图；走回来过几次
@@ -1571,6 +1667,11 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
         check()
         info = agent.call("window_info")
         _window_state(info, session)
+        if extra:
+            identity = (_waiting_window(info, foreground=False), info.get("foreground")) if info["exists"] else None
+            if identity != extra_window:
+                extra.reset()
+                extra_window = identity
         if waiting is not None and _waiting_window(info, foreground=False) != waiting:
             raise LaunchPaused("等待期间游戏窗口已变化")
         if title_hwnd and (not info["exists"] or info.get("hwnd") != title_hwnd
@@ -1609,6 +1710,8 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
             since, late = ("", 0.), ""          # 开起来又没了：等过了头，别说成还在放剧情
         else:
             frame = agent.frame()
+            if extra and (frame is None or puzzled or closed_layers or home_requested or "标题" in handled):
+                extra.reset()
             if frame is None and outs:          # 那个框一动不动，十来秒才有一张新图
                 frame = still
             if frame is None:
@@ -1628,8 +1731,11 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                         home_confirmation = True
                     else:
                         state, box = inspect(frame)
+                elif extra and not (puzzled or outs or closed_layers or home_requested or "标题" in handled):
+                    state, box = extra.inspect(inspect, frame)
                 else:
                     state, box = inspect(frame)
+                notices = notices + 1 if state == NOTICE_PAGE else 0
                 if state == OUT:                # 和付费画面一样，头一眼起就不按了，连着三眼都是才算
                     outs, still = [*outs, box], frame
                     out = kicked.agree(outs)
@@ -1784,7 +1890,7 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                     unclear, firm = unclear + 1, 0 if state == _TITLE_UNCLEAR else firm + 1
                     if unclear == 1:
                         unsure_from = time.monotonic()
-                    if firm < _TITLE_UNCLEAR_LIMIT and (unclear < _TITLE_UNCLEAR_LIMIT or time.monotonic() - unsure_from < _TITLE_UNCLEAR_S):
+                    if (0 < notices < _TITLE_UNCLEAR_LIMIT or firm < _TITLE_UNCLEAR_LIMIT and (unclear < _TITLE_UNCLEAR_LIMIT or time.monotonic() - unsure_from < _TITLE_UNCLEAR_S)):
                         sleep(1.5)
                         continue
                     login = state == _LOGIN and not closed_layers       # 已经在关奖励了还冒出登录字样，是认错了，照旧停
@@ -1852,7 +1958,10 @@ def prepare(manager, session, check, inspect, click, *, read_text=None, press_la
                         # 家园的确认框还得用认它的办法再认一遍。照一般画面看它只是个不认识的弹窗，家园就永远出不去。
                         def again(image, sure=home_confirmation):
                             target = home_confirm(image) if sure else None
-                            now, there = ("点击", target) if target is not None else inspect(image)
+                            if extra and extra.ready and not sure:
+                                now, there = extra.inspect(inspect, image, review=True)
+                            else:
+                                now, there = ("点击", target) if target is not None else inspect(image)
                             if now == OUT:
                                 kicked.glimpse(puzzled, there)
                             return now, there

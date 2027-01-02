@@ -2129,6 +2129,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if left is not None and left(name):
                 break
             if spent >= COVER_S:
+                if (seen := kicked.sight) is not None:
+                    seen.away(vars(self).get("_entered"))
                 raise Covered(f"要点的地方被其他窗口挡住了，挡着的是「{name}」。请把它挪开或者关掉，再点开始。")
             if spent >= COVER_TELL_S and not vars(self).get("_covered_by"):
                 self._covered_by = name
@@ -2313,6 +2315,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         打群落打着、等重生、等人回答的时候不接，照没定位说：它自己有一套接回来的办法，次数也由它数。"""
         if sample.located:                      # 人在大世界：他点的开始算数了；以后再停在标题页，就是半路被退出来的
             kicked.entered()
+            if vars(self).get("_child") is None and (seen := kicked.sight) is not None:
+                seen.world, seen.lost = True, False
             self._entered = True
             return False
         flying = getattr(self, "_in_navigation", False)
@@ -3062,7 +3066,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         his：登录、更新、付费、弹窗、停在别的页面，连着三眼都是，交还给他；没等到的，直接是要告诉他的那句话。"""
         from ok.task.exceptions import CaptureException
         from src.kibo.channel import lost, pages, scenes
-        from src.kibo.game_launcher import PROGRESS_MOST_S, Progress, progress_text
+        from src.kibo.game_launcher import EXTRA_TITLE, PROGRESS_MOST_S, Progress, TitleWatch, progress_text
         from src.kibo.map_service import newest
         from src.tasks.AIControlTask import look_at
 
@@ -3087,6 +3091,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
         begun, skipped, since = time.monotonic(), vars(self).get("_refresh_paused", 0.), time.time()
         spot, sure, titles, world, odd, blind, gone, told, look, first, calm = None, False, 0, False, 0, None, None, "", None, True, 0        # world：上一眼就在大世界
         going, limit = Progress(0.), LOADING_S
+        extra = TitleWatch() if EXTRA_TITLE else None
+        notices = 0
 
         def spent():
             return time.monotonic() - begun - vars(self).get("_refresh_paused", 0.) + skipped        # 他自己按了暂停的那一段不算
@@ -3097,6 +3103,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             gone = None if here else gone if gone is not None else time.monotonic()
             if gone is not None and time.monotonic() - gone >= LOADING_GONE_S:
                 return "没有找到游戏窗口，游戏可能关掉了。请重新打开游戏，进到大世界，再点开始。", None, None
+            if extra and not there():
+                extra.reset()
             if not there():                             # 不在最前面时框架不给画面，一要就卡住
                 spot, sure, titles, world, odd, blind, since = None, False, 0, False, 0, None, time.time()
                 if here and told != "away":
@@ -3110,6 +3118,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 told = "back"
                 self.log_info("切回来了，接着等游戏加载")
             frame = grab()
+            if extra and (frame is False or frame is None):
+                extra.reset()
             if frame is False:
                 continue
             fresh = frame is not None
@@ -3126,11 +3136,23 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if hud and fresh and (first or world):
                 return "world", None, None
             if not there():                             # 最小化了的，一认字就睡在框架里
+                if extra:
+                    extra.reset()
                 continue
             boxes = () if hud else self.ocr(frame=frame) or ()
             going.see(numbers := progress_text(boxes), spent())       # 头一次进游戏要下载、编译，常常不止 5 分钟
             limit = max(limit, going.until)
             entry = KiboRouteTask._title_entry(self, frame, boxes)
+            if extra:
+                if entry[0] or hud or not fresh or KiboRouteTask._foreign(self):
+                    extra.reset()
+                elif (candidate := extra.saw(boxes, frame.shape[:2], spent())) is not None:
+                    if extra.ready:
+                        w, h = frame.shape[1::-1]
+                        return "title", ((candidate.x + candidate.width / 2) / w, (candidate.y + candidate.height / 2) / h), (w, h)
+                    spot, sure, titles, odd = None, False, 0, 0
+                    self.sleep(1.5)
+                    continue
             if not fresh and (hud or entry[0]):         # 还是先前那一张：是不是大世界、按钮动没动，等新的来了再说
                 self.sleep(1.5)
                 continue
@@ -3154,8 +3176,9 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 quiet = quiet or KiboRouteTask._preparing(seen, look, numbers, going, spent())
                 if KiboRouteTask._abroad(self) or any(game_locale.detect(b.name) in game_locale.SERVERS for b in boxes):       # 外服不替他进，用不着等
                     quiet = False
+                notices = notices + 1 if scene == "notice" or seen.words == ("公告",) else 0
                 odd = 0 if quiet else odd + 1
-                if odd >= 3:
+                if odd >= 3 and not 0 < notices < 3:
                     return "his", None, None
                 if quiet and not told and not world:
                     told, self._let_in = "loading", True
@@ -3208,6 +3231,11 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     self.executor.start()
                 KiboRouteTask._not_ready(self, came)
                 return False
+            if (seen := kicked.sight) is not None and seen.lost:
+                from src.ui.texts import t
+                seen.waiting = True
+                KiboRouteTask._not_ready(self, t("steady.title_wait"))
+                return False
             blocker.clear()
             try:
                 waited = self._game_front() and KiboRouteTask._uncovered(self, *(round(at * whole) for at, whole in zip(spot, size)), left)
@@ -3227,7 +3255,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             KiboRouteTask._not_ready(self, error)
             return False
         self._took_over = True                          # 从这里起他切出去了，就等他回来
-        world = odd = still = looks = 0
+        world = odd = still = looks = notices = 0
         going = Progress(KiboRouteTask._nav_clock(self))
         while looks < ENTER_LOOKS:
             self.sleep(1.5)
@@ -3252,11 +3280,14 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                 self.log_info("点了「开始旅程」，二十来秒了还停在标题页")
                 break
             odd = 0 if scene in (None, "title", "loading", "unknown", *scenes.WORLD) or KiboRouteTask._preparing(seen, look, numbers, going, now) else odd + 1
-            if odd >= 3:                                # 登录、月卡、公告这些，要他自己弄
+            notices = notices + 1 if scene == "notice" or seen and seen.words == ("公告",) else 0
+            if odd >= 3 and not 0 < notices < 3:         # 登录、月卡、公告这些，要他自己弄
                 break
         return True
 
     def _came_in(self):
+        if (seen := kicked.sight) is not None:
+            seen.world, seen.lost = True, False
         kicked.entered()
         with suppress(account.Stuck):                   # 可能是用另一个号登进去的。认不准的，马上还会再认一次，由那里说
             account.entered(self.sleep)
@@ -7808,6 +7839,8 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                     "away" if vars(self).get("_took_over") is not False and not self._game_front() else "")
         while True:
             while waits := why():
+                if waits in ("away", "window") and vars(self).get("_child") is None and (seen := kicked.sight) is not None:
+                    seen.away(vars(self).get("_entered"))
                 begun = time.monotonic()
                 KiboRouteTask._stand(self, "window" if waits == "window" else "")          # 先前在等别的，那一句收回来：停着的时候它什么都不会做
                 if waits == "away" and not told:             # 这里不看月卡：游戏不在最前面，框架不给画面，一要就卡住
@@ -10837,6 +10870,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             del self._feedback_sessions
 
     def _run_route(self):
+        restore, self.guard_restore = vars(self).get("guard_restore") is True, False
         self._out, self._entered, self._box_next, self._covered_by = None, False, -math.inf, ""
         ticket, self.cards = self.cards, ""         # 点头只管这一趟，没跑成也不留给下一趟
         day, self.daily = self.daily if isinstance(self.daily, day_plan.Day) else None, None
@@ -10932,6 +10966,22 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if not KiboRouteTask._leave_title(self):      # 要赶在认是哪个游戏号前面：标题页上没有号
                 return
         KiboRouteTask._say_server(self)
+        # 启动器可能刚换了版本。两种桌面认准服以后再看一遍，单子没人看时不弹窗。
+        from src.kibo import guard11
+        from src.ui.texts import t as guard_text
+        primary = "farm" if hunt else "eggs" if eggs else "chests" if chests else "" if goal else "run"
+        from src.kibo import pause_notice
+        restore = bool(restore and hunt and not (ticket or self._chest_cards or day))
+        if not restore and pause_notice.blocked(*guard11.route(primary, day, self.config.get(EGGS_AFTER) is True)):
+            self.log_info(guard_text("guard11.paused"), notify=True)
+            return
+        if hunt and not restore and not guard11.allowed("farm"):
+            self.log_info(guard11.for_server(guard_text("guard11.wait")), notify=True)
+            return
+        if (ticket or self._chest_cards or getattr(hunt, "special", "") == "capture") and not guard11.allowed("catch"):
+            ticket, self._chest_cards = "", ""
+            self.guard_mark = "pause" if pause_notice.blocked("catch") else "version"
+            self.log_info(guard_text("guard11.pause_mark" if self.guard_mark == "pause" else "guard11.mark"), notify=True)
         city_hands.afresh(self)      # 弗利斯城里是哪一种模式，这一趟自己看过才算
         scan_auto.settle(now=True)   # 游戏是刚才软件自己打开的，到这里才知道是哪个服、哪一版。段数还没数，换得了
         self._last_digit = self._pending_scan = None
@@ -11004,6 +11054,13 @@ class KiboRouteTask(AIControlMixin, BaseTask):
             if (order := self._meet_account(hunt)) is None and hunt:
                 return
             hunt = order
+            if restore:
+                hunt = replace(hunt, special="remind", ticket="", raise_first=False)
+            if getattr(hunt, "special", "") == "capture" and not guard11.allowed("catch"):
+                if not getattr(self, "guard_mark", ""):
+                    self.guard_mark = "pause" if pause_notice.blocked("catch") else "version"
+                    self.log_info(guard_text("guard11.pause_mark" if self.guard_mark == "pause" else "guard11.mark"), notify=True)
+                hunt = replace(hunt, special="remind", ticket="")
             if day and whose and account.at().now != whose:       # 打开游戏才认出换了号：从第几段起、哪些捡完了都是原来那个号的。头一回认出号的不算换
                 why = "现在开着的是另一个游戏号，还剩什么要照它重新算，没有开始。请再点一次。"
                 self.info_set("游戏准备", why)
@@ -11808,7 +11865,7 @@ class KiboRouteTask(AIControlMixin, BaseTask):
                         self.log_info("现在没有要捡的。", notify=True)
                     return
                 if hunt:
-                    broken = hunt_hands.run(self, hunt, nav, state, to_nest)
+                    broken = hunt_hands.run(self, hunt, nav, state, to_nest, **({"restore_only": True} if restore else {}))
                     if broken:                     # 还没开打就停了的，缘故只在日志里，AI 问起来说不出
                         self.info_set("跑图状态", f"没打成：{broken}")
                     return

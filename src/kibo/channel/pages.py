@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from functools import lru_cache, partial
 
@@ -25,6 +25,7 @@ class Word:
     x: float | None = None      # 中心，0–1；不知道就留 None
     y: float | None = None
     raw: str = ""               # 没转过的原字，外服查付费、断线用；没有就看 text
+    bounds: tuple | None = field(default=None, compare=False, repr=False)    # 旧记录只有中心。新画面还要看整个文字框
 
 
 @dataclass(frozen=True)
@@ -56,8 +57,19 @@ class Seen:
 
 def read(boxes, width, height):
     """识字结果（带 name、x、y、width、height）换成 Word。"""
-    return tuple(Word(box.name, (box.x + box.width / 2) / width, (box.y + box.height / 2) / height,
-                      raw if isinstance(raw := getattr(box, "raw_name", None), str) else "") for box in boxes if box.name)
+    # 有空白提示时，没读出字的框也可能挡着点击处。
+    boxes = tuple(boxes)
+    keep = "空白" in "".join(box.name or "" for box in boxes)
+    words = []
+    for box in boxes:
+        if not box.name and not keep:
+            continue
+        bounds = (box.x / width, box.y / height, (box.x + box.width) / width, (box.y + box.height) / height)
+        if box.name or _over_intro(*bounds):
+            raw = getattr(box, "raw_name", None)
+            words.append(Word(box.name or "", (box.x + box.width / 2) / width, (box.y + box.height / 2) / height,
+                              raw if isinstance(raw, str) else "", bounds))
+    return tuple(words)
 
 
 def paper(frame):
@@ -189,10 +201,21 @@ def _paid(v):
 def _login(v):
     # 自动登录成功后顶部会闪过「…欢迎回来」和「切换账号」，自己会消失，不是登录画面
     welcome = "欢迎回来" in v.text and v.names.count("切换账号") == 1
-    text = "".join(name for name in v.names if not (welcome and name == "切换账号"))
+    names = [name for name in v.names if not (welcome and name == "切换账号")]
+    text = "".join(names)
     hard = _any(s.LOGIN_HARD, text)
     inside = v.page or s.activity(v.names)          # 活跃页里的「每日登录」「累计登录 5 天」是任务；要密码、验证码的框盖在上面，照样算
-    return hard or ([] if inside or _offline(v) else _any(s.LOGIN_SOFT, text))
+    # 设置页的「返回登录」是退出入口。盖在设置上的其他登录框仍然拦住。
+    # 已认出的内页可能有任务名，派驻页右侧还有奇波昵称。明确的登录按钮仍然拦住。
+    titled = v.page or v.hud or bool(v.titles & _KNOWN) or s.activity(v.names)
+
+    def button(name, word):
+        nick = _inside(word, (.57, .31, .79, .41), False) and _by_marks("home_station", v)
+        return s.login_button(name, suffix=not (titled or nick))
+
+    if not _offline(v) and any(button(name, word) for name, word in v.rows if name != "返回登录" or "设置" not in v.titles):
+        return hard or ["登录"]
+    return hard or ([] if inside or _offline(v) else _any(s.LOGIN_SOFT, s.free_login(names, text)))
 
 
 _PASSIVE = ("检查中", "正在检查", "正在校验", "校验中")
@@ -208,7 +231,7 @@ def _progress(v):
 def _startup_words(v):
     """更新、下载、修复这类字样。进了游戏以后只认整句。"""
     hits = _any(s.UPDATE_PROMPTS, v.text) + ["本地资源"] * ("本地资源" in v.text and "更新" in v.text)
-    if not v.page:
+    if not v.page and not s.activity(v.names):
         static = _any(s.UPDATE_STATIC, v.text)
         hits += [word for word in s.UPDATE_ACTIONS if word in v.text and not (word == "更新" and static)]
     return hits
@@ -296,6 +319,10 @@ def _modal(text):
 
 
 def _popup(v):
+    if control := s.intro_reward(v.text):
+        return [control]
+    if _any(s.CLOSE_HINT, v.text) and s.free_login(v.names, v.text) != v.text:
+        return ["签到"]
     jump = ["前往"] * ("前往" in v.text and bool(_any(s.CLOSE_HINT, v.text)))      # 带跳转按钮的奖励画面不自动关
     if not v.page and any(word.x is None for word in v.look.words):             # 不知道字写在哪，有那几个字就算
         return _modal(v.text) + jump
@@ -344,6 +371,15 @@ def _title(v):
 def _title_unclear(v):
     names, unclear = _entry(v)
     return ["标题页"] if unclear and (names or len(_any(_LEGAL, v.text)) >= 2) else []
+
+
+def _sign_in(v):
+    """短短四行的签到页像剧情。只让原来的导航按返回，不认任何领奖按钮。"""
+    if (v.look.window == "game" and not v.minimap and not _any((*s.RISKY, *s.MODAL), v.text)
+            and _any(("签到", "已领取", "可领取"), v.text) and re.search("第" + s.DAYS, v.text)
+            and s.free_login(v.names, v.text) != v.text):
+        return ["签到"]
+    return []
 
 
 def _notice(v):
@@ -414,6 +450,7 @@ ORDER = (*((scene, partial(_sent_out, kind=kind)) for kind, scene in _OUT.items(
          ("popup", _title_unclear), *map(_row, ("monthly_card", "reward", "notice")), ("popup", _notice_unclear),
          *map(_row, ("battle_settle", "dialogue", "cutscene", "menu", "wheel", "difficulty", "teleport", "map_filter", "map", "world_map",
                       "capture", "kibo_new")),
+         ("other_page", _sign_in),
          *map(_row, ("bag", "hero", "team", "kibo_filter", "kibo_release", "kibo_house", "mail", "other_page")),
          *map(_row, ("home_hub", "home_manage", "home_building", "home_station", "home_detail", "home_dorm", "home_build", "home")),
          *map(_row, ("boss_battle", "world_glide", "world_swim", "battle", "world_ride", "world_walk")),
@@ -469,6 +506,16 @@ def tier(look, zone=s.TIER_ZONE):
     return hits.pop() if len(hits) == 1 else 0
 
 
+def _over_intro(left, top, right, bottom):
+    return left <= .17 and right >= .07 and top <= .65 and bottom >= .55
+
+
+def intro_covered(words):
+    """首抓介绍页点 (.12, .60)。认字框碰到点击处就不点，旧记录只有中心。"""
+    return any(_over_intro(*word.bounds) if word.bounds is not None else _inside(word, (.07, .55, .17, .65), False)
+               for word in words)
+
+
 def find(look, button, pick=""):
     """按文字找按钮，返回 (点哪里 x, y, 按钮上的字)。必须正好一个对得上、而且知道位置；pick 用来在几个候选里指定一个。
     点空白处的，还要那一块真的空着：上面有字，就说明不是平常那个样子，不点。"""
@@ -484,6 +531,8 @@ def find(look, button, pick=""):
         hits += [(word.x + button.shift[0], word.y + button.shift[1], want) for want in ((pick,) if pick else button.words)
                  if any(want == text if button.exact else want in text for text in texts)][:1]
     if len(hits) != 1 or button.blank and within(look, button.blank):
+        return None
+    if button == s.SCENES["kibo_new"].edges[0].send and intro_covered(look.words):
         return None
     left, top, right, bottom = button.blank or (0., 0., 0., 0.)
     return ((left + right) / 2, (top + bottom) / 2, hits[0][2]) if button.blank else hits[0]

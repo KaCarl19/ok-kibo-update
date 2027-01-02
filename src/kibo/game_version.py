@@ -44,7 +44,19 @@ def note(game_exe, store=None):
         if not (seen and lang) or (seen[0] == servers.FOREIGN) != (lang != CN) or lang == CN and foreign(game_exe):
             return None
         version, store = seen[1], Path(store or STORE)
-        _keep(store, {**_seen(store), lang: {"version": version, "seen_at": round(time.time())}})
+        book, now = _seen(store), time.time()
+        row = {"version": version, "seen_at": now}
+        if lang == CN:
+            from src.kibo.maintenance import JAN_UPDATE
+            cut = JAN_UPDATE[0].timestamp()
+            old = book.get(CN, {})
+            before = old.get("before_update")
+            before = before if type(before) is int else 0
+            # 覆盖旧缓存前先保留维护前见过的最大号。旧版记录没有这一格。
+            if isinstance(old.get("seen_at", 0), (int, float)) and old.get("seen_at", 0) < cut:
+                before = max(before, old.get("version", 0))
+            row["before_update"] = max(before, version if now < cut else 0)
+        _keep(store, {**book, lang: row})
         return version
     except Exception:
         return None

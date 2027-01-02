@@ -14,7 +14,7 @@ from functools import lru_cache, partial
 from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QHideEvent, QIcon, QPainter, QPen, QPixmap, QShowEvent, QWindow
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QSlider, QStackedWidget, QToolTip,
+from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QSlider, QStackedWidget, QToolTip,
                                QVBoxLayout, QWidget)
 from ok import Logger
 from ok.ui.qt.kit.dialogs import Dialog
@@ -882,7 +882,8 @@ class FloatingWindow(KitWindow):
 
     def dialogs(self) -> list:
         """开着的确认框。它们是小窗的子控件，小窗收起时会一起没掉，所以要先答完。"""
-        return [d for d in self.findChildren(Dialog, options=Qt.FindChildOption.FindDirectChildrenOnly) if d.isVisible()]
+        return [d for d in self.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)
+                if isinstance(d, (Dialog, QDialog)) and d.isVisible()]
 
     # -- 事件 --
     def showEvent(self, event) -> None:

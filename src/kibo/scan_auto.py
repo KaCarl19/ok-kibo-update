@@ -123,10 +123,38 @@ def learn() -> str:
             f"比 {scan_range.LOW_M} 米大的飞法还没在真游戏里飞过；要是游戏其实没变远，没看到的地方也会当成看过了")
 
 
-def _get(url) -> object:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _download(url, limit, *, fixed=False):
     request = urllib.request.Request(url, headers={"User-Agent": "ok-kibo"})
-    with urllib.request.urlopen(request, timeout=WAIT_S) as reply:
-        return json.loads(reply.read(MOST).decode("utf-8-sig"))
+    fetch = urllib.request.build_opener(_NoRedirect()).open if fixed else urllib.request.urlopen
+    with fetch(request, timeout=WAIT_S) as reply:
+        return reply.read(limit)
+
+
+def _get(url) -> object:
+    return json.loads(_download(url, MOST).decode("utf-8-sig"))
+
+
+def _notice():
+    from src.kibo import pause_notice
+    pause_notice.refresh(lambda url, limit: _download(url, limit, fixed=True))
+
+
+def _refresh():
+    _notice()
+    fetch()
+
+
+def _watch(wait=None):
+    """沿用启动时的后台线程，范围表只取一次，暂停提醒每半小时再看一次。"""
+    wait = wait or threading.Event().wait
+    _refresh()
+    while not wait(1800):
+        _notice()
 
 
 def fetch(get=_get) -> bool:
@@ -152,4 +180,4 @@ def fetch(get=_get) -> bool:
 def start() -> None:
     """软件打开时叫一次：先照手上的，后台再去取新的。"""
     settle()
-    threading.Thread(target=fetch, name="kibo-scan-range", daemon=True).start()
+    threading.Thread(target=_watch, name="kibo-scan-range", daemon=True).start()

@@ -601,7 +601,7 @@ def loop_for(task, order, plan, port):
 
 # ---- 任务线程上那一圈 ----
 
-def run(task, order, nav, state, fly):
+def run(task, order, nav, state, fly, *, restore_only=False):
     """照单子打，到时间、用户叫停、做不下去了才回来。返回半路停下的缘故，好好结束的是空串。界面、调试从 task.hunt 拿流程：
     question 在等用户答什么、reply() 答、stop() 收好尾再停、pause()、resume()、status() 进度。"""
     task._transfer_failures = 0                         # 上一趟传送失败的次数别算到这一趟头上
@@ -648,6 +648,7 @@ def run(task, order, nav, state, fly):
     from src.kibo.map_service import MapService
     with MapService.icons_only():
         task.hunt = loop = loop_for(task, order, plan, port)
+        loop.restore_only = restore_only
         try:
             if not (here.located and here.region == order.region) and (why := port.cross()):
                 record.say(why := f"没能去到{REGIONS[order.region]}：{why}")

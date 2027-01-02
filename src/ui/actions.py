@@ -66,6 +66,7 @@ class _Run:
     nobody: bool = False               # 最近那次停止不是人点的：暂停着半小时没人理，软件自己停的
     backed_out: float | None = None    # 最近一次数着秒的时候点了「算了」，或者点停止的时候打奇波那一趟本来就在收尾。只有挂机单子看它
     also: dict = field(default_factory=dict)        # 挂机单子开始的那一趟另外借的设置
+    restore: bool = False              # 只按账还编队、世界等级，不打也不用卡
     auto: bool = False                 # 正在开始的这一趟是单子自己开的，不是他点的
 
 
@@ -409,13 +410,13 @@ def hunting():
 
 
 @contextmanager
-def lending(also: dict, auto: bool):
+def lending(also: dict, auto: bool, restore=False):
     """挂机单子开始一样时包在这里面：另外多借 also 这几项设置；auto 是到点、接着做自己开的，不算他亲手点的，号被退出来以后不替他登回去（kicked.not_him）。"""
-    _run.also, _run.auto = also, auto
+    _run.also, _run.auto, _run.restore = also, auto, restore
     try:
         yield
     finally:
-        _run.also, _run.auto = {}, False
+        _run.also, _run.auto, _run.restore = {}, False, False
 
 
 def fly_line(path, window=None, ask: bool = False) -> str:
@@ -816,6 +817,25 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
     if refusal := "soon" if just_started() or _run.due is not None else _refusal(task):
         _take_back(ticket, chests)
         return refusal
+    from src.kibo import guard11
+    from src.ui import guard11_ui
+    source = (borrow or {}).get(SOURCE, task.config.get(SOURCE))
+    primary = {HUNT: "farm", EGGS: "eggs", CHESTS: "chests", GOTO: ""}.get(source, "run")
+    extra = _run.also.get(EGGS_AFTER, (borrow or {}).get(EGGS_AFTER, task.config.get(EGGS_AFTER))) is True
+    features = guard11.route(primary, day, extra) + (("catch",) if ticket or chests else ())
+    if _run.also:
+        features += ("lists",)
+    restore = _run.restore and primary == "farm" and not (ticket or chests or day)
+    if restore:
+        features = ()
+    if features and not guard11_ui.permit(None if _run.also or _run.auto else window, *features):
+        from src.kibo import pause_notice
+        _take_back(ticket, chests)
+        return "guard11_pause" if not _run.also and pause_notice.blocked(*features) else "guard11"
+    # 确认框开着时另一个任务可能已经开始，不能用这张单子盖过去。
+    if refusal := "soon" if just_started() or _run.due is not None else _refusal(task):
+        _take_back(ticket, chests)
+        return refusal
     prepared = prepare() if prepare else None
     _run.started_at = _now()
     borrow, auto = {**(borrow or {}), **_run.also}, _run.auto           # 用自己的桌面要数几秒才真开始，那时候单子早不在这里面了，先记下
@@ -825,7 +845,7 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
         _run.again = () if not (day and again) else (day.runs and tuple((region, 1 if i else day.seg) for i, region in enumerate(day.runs)) or tuple((region, 1) for region in day.chest))
 
     def launch():
-        if _refusal(task):                                     # 数数的时候把勾取消了、别的程序占着了
+        if _refusal(task) or not guard11.allowed(*features):    # 数秒期间勾选、游戏版本或暂停提醒也可能变了
             _run.daily = ()
             _take_back(ticket, chests)
             return
@@ -844,6 +864,7 @@ def _start(window, seg, borrow=None, prepare=None, late=None, ticket="", day=Non
         task.config[FIRST] = seg
         if borrow:
             _borrow(task, borrow)
+        task.guard_mark, task.guard_restore = "", restore
         task.went = None                                       # 上一趟说过的话清掉：这一趟要是没等到游戏就停了，别被当成是它的结果
         getattr(task, "info", {}).clear()
         if borrow.get(SOURCE) == HUNT:

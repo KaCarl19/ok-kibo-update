@@ -1587,6 +1587,15 @@ class BoxesPanel(Reading):
             tell(self, errand.report.text)                     # 做的时候换了游戏号，或者是别的一份界面交代的：这一页别处没写，说一声
 
     def _off(self) -> None:
+        from src.kibo import guard11
+        from src.ui.guard11_ui import permit
+        allowed = self.op != "lock" or permit(self, "lock")
+        if not isValid(self):
+            return
+        if not allowed:
+            self.refused = guard11.waiting("lock") or t("guard11.wait")
+            self.sync()
+            return
         self.refused = ""
         actions.when_ready(self._begin_send)
         self.sync()
@@ -1596,8 +1605,12 @@ class BoxesPanel(Reading):
 
     def _begin_send(self) -> None:
         """点头后才拿凭证。数秒时换号会清掉 agreed，重读或改勾要再看一次。"""
-        from src.kibo import nod
+        from src.kibo import guard11, nod
         if not isValid(self) or self.agreed is None or self.sent is not None:
+            return
+        if self.op == "lock" and not guard11.allowed("lock"):
+            self.refused = guard11.waiting("lock") or t("guard11.wait")
+            self.sync()
             return
         task, self.refused = find("AIControlTask"), self._cannot()
         if (self.behind.busy or changed_at(self.PATH) != self.stamp or self._near() != self.near or not self._allowed(self.op)

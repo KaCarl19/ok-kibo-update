@@ -20,6 +20,8 @@ FULL = (egg_sightings.HAS, egg_sightings.DUE)
 MINUTES = 1.2                 # 一个蛋大约几分钟，连飞过去带捡。照真跑过的：16 个 20 分钟，20 个 23 分钟
 GO = "好，马上开始。想停就点「停止」。"
 REFUSED = {                   # actions.fetch_eggs 没开始成的原因 → 说什么、带他去哪里（line_layer.DOORS）
+    "guard11": (t("guard11.wait"), ""),
+    "guard11_pause": (t("guard11.paused"), ""),
     "risk": ("「我已了解键鼠模拟的封号风险」还没打勾，软件不会替你打。去首页看清楚，同意就自己打勾，再回来点「去捡蛋」。", "risk"),
     "hotkey": ("用你自己的桌面去捡，得先有一个能用的停止键。现在没定，或者被别的软件占了。", "hotkey"),
     "soon": ("慢一点，刚点过。", ""),

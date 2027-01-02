@@ -189,7 +189,7 @@ SETTING = _new(
     PanelSpec("server", "set.server", ServerPanel, tall=96 + 38),
     PanelSpec("notify", "set.notify", NotifyPanel, tall=112 + 38),
     PanelSpec("consent", "set.consent", ConsentPanel, min_h=86, max_h=260 + 38, grow=True),
-    PanelSpec("software", "set_adv.software", SoftwarePanel, modes=ADVANCED, tall=258 + 38),
+    PanelSpec("software", "set_adv.software", SoftwarePanel, modes=ADVANCED, tall=258 + 76),
     PanelSpec("about", "set.about", AboutPanel, tall=454 + 38))
 
 MODS = _new(

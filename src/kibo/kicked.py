@@ -358,6 +358,26 @@ def why():
     return "" if out is None else ANOTHER if another(out) else AGAIN if _back else words(out)
 
 
+@dataclass
+class Sight:
+    """只管这一张单子。自己的桌面丢了画面，分不清是不是有人在别处登录。"""
+    world: bool = False
+    lost: bool = False
+    waiting: bool = False
+
+    def away(self, entered=False):
+        self.world |= bool(entered)
+        self.lost = self.world
+
+    def finish(self):
+        global sight
+        if sight is self:
+            sight = None
+
+
+sight: Sight | None = None
+
+
 def told():
     """上一回是怎么跟他说的：框的缘故，请他自己去点 ×，或者他又点了一次、没进去是为什么。软件刚打开、换了号、都不记得的，说拦着的缘故。"""
     with _lock:
@@ -367,15 +387,20 @@ def told():
     return ended if ended and ended is not True else why()
 
 
+def unattended():
+    """手机、外部控制和自动开始都不等人在电脑上回答问题。"""
+    return _not_him
+
+
 @contextmanager
 def not_him():
     """外面的 AI 叫的开始，走的也是用户那个开始按钮。包在这里面的不算他点的，放行不算数。"""
     global _not_him
-    _not_him = True
+    before, _not_him = _not_him, True
     try:
         yield
     finally:
-        _not_him = False
+        _not_him = before
 
 
 def go_on(going=lambda: True):

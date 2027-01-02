@@ -443,6 +443,7 @@ class _Round:
         how, why = "escaped", "试了好几回都没抓到。"
         try:
             for _ in range(ROUNDS):
+                self._check_pause()
                 left, reason = self.purse.left(self._mark())
                 if not left:
                     raise _Done("left", reason)
@@ -1803,6 +1804,7 @@ class _Round:
     def _aimed(self):
         """挑一张、选上、跟住它，照画面写的成功率再问一次算盘，直到它说就投这张。返回 (卡, 成功率, 张数)。"""
         for _ in range(len(KINDS) + 1):
+            self._check_pause()
             key = self._choose().key
             self._select(key)
             if ready := self._aim(key):
@@ -2033,6 +2035,13 @@ class _Round:
 
     # ---- 投、看结果 ----
 
+    @staticmethod
+    def _check_pause():
+        from src.kibo import pause_notice
+        if pause_notice.blocked("catch"):
+            from src.ui.texts import t
+            raise _Done("left", t("guard11.no_card"))
+
     def _throw(self, key, shown, have):
         """投卡的唯一出口，按左键投卡只有这里。返回 (账上的编号, 卡, 投之前几张)；确定没投出去是 None，可以重新瞄。
         记账要等硬盘，卡起来能有好几秒，所以先记账，再连着几眼认准是它、压住了，才按。"""
@@ -2040,6 +2049,7 @@ class _Round:
             raise _Done("left", "该看清的没有都看清，没有投。")
         known = lambda: (self._kinds(), self._seems(), self.target.code)
         was, named = known(), self._his_card()
+        self._check_pause()
         id, how = self.purse.spend(key, replace(self.target, id=self._mark()), shown, kinds=was[0], seems=was[1], worked=self._worked(key), level=self.level, count=have), "back"        # 不许就抛出来
         until, swaps = self.port.now() + LAST_S, self.swaps
         lone = lambda: self.ways.quick and self.seen - self.company > KEEP_S
@@ -2081,9 +2091,15 @@ class _Round:
                     looks, self.tardy = floor, self.tardy + 1
                     continue
                 if looks >= LOOKS:
-                    if self.port.down("throw", within=self.seen + LATE_S - self.port.now()):
+                    self._check_pause()             # 等记账、重新瞄准期间也可能收到提醒。没按就由下面的 finally 退账
+                    left = self.seen + LATE_S - self.port.now()
+                    if left <= 0:
+                        looks = floor
+                        continue
+                    if self.port.down("throw", within=left):
                         how = ""
                         break
+                    looks = floor                   # 没按成也要重新认，下一眼可能看不清名牌
                     if why := self.port.stopped():  # 把关没放行、助手说没按的，就是没按。发出去了、回话丢了，才说不准
                         if self.port.unsure:
                             how, self.thrown, self.stirred, self.pending, self.pressed_at = "unknown", self.thrown + 1, True, True, self.port.now()
@@ -2563,6 +2579,7 @@ def shut(hands):
     """关掉头一次抓到的介绍页，退回大世界。返回最后停在哪：world 大世界，page 还停在这一页上，空的是说不准，多半在星结界面里。
     点空白也是左键：页面要是刚好关了，露出来的可能是星结界面，那一下就投出一张没记账的卡。所以点之前最后再认一眼，还是这一页才点，还带时限；
     点出去过的，要隔三秒、又看清还停在这一页，才点第二下。只点左边的空白：底下那排按钮里有「一键放生」。"""
+    from src.kibo.channel.pages import intro_covered
     where, clicks, pressed, good = "page", [], -math.inf, []   # 认出了介绍页才来的。good：点之前最后那一眼认没认准
 
     def still(frame):
@@ -2575,7 +2592,7 @@ def shut(hands):
             closing = bool(clicks) and hands.now() - clicks[-1] < AGAIN_S   # 刚点过，它也许正要关：先别说还停在这一页上
             if view.said(text).kind == "page":
                 where = "" if closing else "page"
-                if "空白" in text and not closing:
+                if "空白" in text and not closing and not intro_covered(look.words):
                     if len(clicks) == 2:
                         break
                     good.clear()
@@ -2855,6 +2872,9 @@ def errand(hands, ticket="", kibo="", special="", away=False):
     try:                                            # 凭证只能用一次：都问清楚了、人也站好了，才拿它换卡包
         quick, bank = ready(hands, capture_plan.peek(ticket).listed)
         look = work.twice(hands, hands.look, work.riding, work.riding)
+        from src.kibo import guard11
+        if why := guard11.waiting("catch"):
+            raise work.Halted(why)
         placed = work.clear_of_bosses(hands, look)
         riding = look is not None and work.riding(look) == "空中"
         if riding and not away:
